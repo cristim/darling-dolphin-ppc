@@ -3,28 +3,11 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
-#include "Common/Assert.h"
 #include "Common/CommonTypes.h"
-#include "Common/Logging/Log.h"
-#include "Core/HW/GPFifo.h"
-#include "Core/HW/SystemTimers.h"
+#include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
-#include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
-
-/*
-
-Most of these are together with fctiwx
-mffsx: 800c3624
-mffsx: 80043c98
-mffsx: 8003dd48
-mffsx: 8003dd9c
-mffsx: 80036608
-mffsx: 80036650 (huh?)
-
-*/
 
 static void FPSCRUpdated(PowerPC::PowerPCState& ppc_state)
 {
@@ -133,403 +116,120 @@ void Interpreter::mtcrf(Interpreter& interpreter, UGeckoInstruction inst)
   }
 }
 
+// The supervisor-level registers: the MSR, the segment registers and the supervisor SPRs.
+// The PowerPC runs in user mode only, where these raise a privileged instruction exception.
+
+static void PrivilegedInstruction(PowerPC::PowerPCState& ppc_state)
+{
+  GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
+}
+
 void Interpreter::mfmsr(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  ppc_state.gpr[inst.RD] = ppc_state.msr.Hex;
+  PrivilegedInstruction(interpreter.m_ppc_state);
 }
 
 void Interpreter::mfsr(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  ppc_state.gpr[inst.RD] = ppc_state.sr[inst.SR];
+  PrivilegedInstruction(interpreter.m_ppc_state);
 }
 
 void Interpreter::mfsrin(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  const u32 index = (ppc_state.gpr[inst.RB] >> 28) & 0xF;
-  ppc_state.gpr[inst.RD] = ppc_state.sr[index];
+  PrivilegedInstruction(interpreter.m_ppc_state);
 }
 
 void Interpreter::mtmsr(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  ppc_state.msr.Hex = ppc_state.gpr[inst.RS];
-
-  interpreter.m_system.GetPowerPC().MSRUpdated();
-
-  // FE0/FE1 may have been set
-  CheckFPExceptions(ppc_state);
-
-  interpreter.m_system.GetPowerPC().CheckExceptions();
-  interpreter.m_end_block = true;
+  PrivilegedInstruction(interpreter.m_ppc_state);
 }
-
-// Segment registers. MMU control.
 
 void Interpreter::mtsr(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  const u32 index = inst.SR;
-  const u32 value = ppc_state.gpr[inst.RS];
-  ppc_state.sr[index] = value;
-  interpreter.m_system.GetMMU().SRUpdated();
+  PrivilegedInstruction(interpreter.m_ppc_state);
 }
 
 void Interpreter::mtsrin(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
+  PrivilegedInstruction(interpreter.m_ppc_state);
+}
 
-  const u32 index = (ppc_state.gpr[inst.RB] >> 28) & 0xF;
-  const u32 value = ppc_state.gpr[inst.RS];
-  ppc_state.sr[index] = value;
-  interpreter.m_system.GetMMU().SRUpdated();
+// The user-level SPRs: XER, LR and CTR, VRSAVE (PowerPC 7400) and, for reading, the time base.
+constexpr u32 SPR_VRSAVE = 256;
+
+static u32 SPRIndex(UGeckoInstruction inst)
+{
+  return ((inst.SPR & 0x1F) << 5) | ((inst.SPR >> 5) & 0x1F);
+}
+
+static bool ReadTimeBase(Interpreter& interpreter, u32 index, u32* value)
+{
+  if (index != SPR_TL && index != SPR_TU)
+    return false;
+
+  const u64 time_base = interpreter.GetHost().TimeBase();
+  *value = index == SPR_TL ? u32(time_base) : u32(time_base >> 32);
+  return true;
 }
 
 void Interpreter::mftb(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  [[maybe_unused]] const u32 index = (inst.TBR >> 5) | ((inst.TBR & 0x1F) << 5);
-  DEBUG_ASSERT_MSG(POWERPC, (index == SPR_TL) || (index == SPR_TU), "Invalid mftb");
-  mfspr(interpreter, inst);
+  auto& ppc_state = interpreter.m_ppc_state;
+  u32 value;
+  if (!ReadTimeBase(interpreter, SPRIndex(inst), &value))
+  {
+    GenerateProgramException(ppc_state, ProgramExceptionCause::IllegalInstruction);
+    return;
+  }
+  ppc_state.gpr[inst.RD] = value;
 }
 
 void Interpreter::mfspr(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  const u32 index = ((inst.SPR & 0x1F) << 5) + ((inst.SPR >> 5) & 0x1F);
+  const u32 index = SPRIndex(inst);
 
-  // XER, LR, CTR, and timebase halves are the only ones available in user mode.
-  if (ppc_state.msr.PR && index != SPR_XER && index != SPR_LR && index != SPR_CTR &&
-      index != SPR_TL && index != SPR_TU)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
+  u32 value;
   switch (index)
   {
-  case SPR_DEC:
-    if ((ppc_state.spr[index] & 0x80000000) == 0)  // We are still decrementing
+  case SPR_XER:
+    value = ppc_state.GetXER().Hex;
+    break;
+  case SPR_LR:
+  case SPR_CTR:
+  case SPR_VRSAVE:
+    value = ppc_state.spr[index];
+    break;
+  default:
+    if (!ReadTimeBase(interpreter, index, &value))
     {
-      ppc_state.spr[index] = interpreter.m_system.GetSystemTimers().GetFakeDecrementer();
+      PrivilegedInstruction(ppc_state);
+      return;
     }
     break;
-
-  case SPR_TL:
-  case SPR_TU:
-    interpreter.m_system.GetPowerPC().WriteFullTimeBaseValue(
-        interpreter.m_system.GetSystemTimers().GetFakeTimeBase());
-    break;
-
-  case SPR_WPAR:
-  {
-    // The bottom, read-only bit checks if the buffer is not empty.
-    // GXRedirectWriteGatherPipe and GXRestoreWriteGatherPipe (used for display lists) wait for
-    // this bit to be cleared before writing to SPR_WPAR again (with a value of 0x0c00800 (aka
-    // GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)).
-    // Currently, we always treat the buffer as not empty, as the exact behavior is unclear
-    // (and games that use display lists will hang if the bit doesn't eventually become zero).
-    if (interpreter.m_system.GetGPFifo().IsBNE())
-      ppc_state.spr[index] |= 1;
-    else
-      ppc_state.spr[index] &= ~1;
   }
-  break;
-
-  case SPR_XER:
-    ppc_state.spr[index] = ppc_state.GetXER().Hex;
-    break;
-
-  case SPR_UPMC1:
-    ppc_state.spr[index] = ppc_state.spr[SPR_PMC1];
-    break;
-
-  case SPR_UPMC2:
-    ppc_state.spr[index] = ppc_state.spr[SPR_PMC2];
-    break;
-
-  case SPR_UPMC3:
-    ppc_state.spr[index] = ppc_state.spr[SPR_PMC3];
-    break;
-
-  case SPR_UPMC4:
-    ppc_state.spr[index] = ppc_state.spr[SPR_PMC4];
-    break;
-
-  case SPR_IABR:
-    // A strange quirk: reading back this register on hardware will always have the TE (Translation
-    // enabled) bit set to 0 (despite the bit appearing to function normally when set). This does
-    // not apply to the DABR.
-    ppc_state.gpr[inst.RD] = ppc_state.spr[index] & ~1;
-    return;
-  }
-  ppc_state.gpr[inst.RD] = ppc_state.spr[index];
+  ppc_state.gpr[inst.RD] = value;
 }
 
 void Interpreter::mtspr(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  const u32 index = (inst.SPRU << 5) | (inst.SPRL & 0x1F);
-
-  // XER, LR, and CTR are the only ones available to be written to in user mode
-  if (ppc_state.msr.PR && index != SPR_XER && index != SPR_LR && index != SPR_CTR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  const u32 old_value = ppc_state.spr[index];
-  ppc_state.spr[index] = ppc_state.gpr[inst.RD];
-
-  // Our DMA emulation is highly inaccurate - instead of properly emulating the queue
-  // and so on, we simply make all DMA:s complete instantaneously.
+  const u32 index = SPRIndex(inst);
+  const u32 value = ppc_state.gpr[inst.RD];
 
   switch (index)
   {
-  case SPR_TL:
-  case SPR_TU:
-    PanicAlertFmt("Illegal Write to TL/TU");
-    break;
-
-  case SPR_TL_W:
-    TL(ppc_state) = ppc_state.gpr[inst.RD];
-    interpreter.m_system.GetSystemTimers().TimeBaseSet();
-    break;
-
-  case SPR_TU_W:
-    TU(ppc_state) = ppc_state.gpr[inst.RD];
-    interpreter.m_system.GetSystemTimers().TimeBaseSet();
-    break;
-
-  case SPR_PVR:
-    // PVR is a read-only register so maintain its value.
-    ppc_state.spr[index] = old_value;
-    break;
-
-  case SPR_HID0:  // HID0
-  {
-    UReg_HID0 old_hid0;
-    old_hid0.Hex = old_value;
-    if (HID0(ppc_state).ICE != old_hid0.ICE)
-    {
-      INFO_LOG_FMT(POWERPC, "Instruction Cache Enable (HID0.ICE) = {}", HID0(ppc_state).ICE);
-    }
-    if (HID0(ppc_state).ILOCK != old_hid0.ILOCK)
-    {
-      INFO_LOG_FMT(POWERPC, "Instruction Cache Lock (HID0.ILOCK) = {}", HID0(ppc_state).ILOCK);
-    }
-    if (HID0(ppc_state).ICFI)
-    {
-      HID0(ppc_state).ICFI = 0;
-      INFO_LOG_FMT(POWERPC, "Flush Instruction Cache! ICE={}", HID0(ppc_state).ICE);
-      // this is rather slow
-      // most games do it only once during initialization
-      auto& jit_interface = interpreter.m_system.GetJitInterface();
-      ppc_state.iCache.Reset(jit_interface);
-    }
-  }
-  break;
-
-  case SPR_HID1:
-    // Despite being documented as a read-only register, it actually isn't. Bits
-    // 0-4 (27-31 from a little endian perspective) are modifiable. The rest are not
-    // affected, as those bits are reserved and ignore writes to them.
-    ppc_state.spr[index] &= 0xF8000000;
-    break;
-
-  case SPR_HID2:
-    // TODO: disable write gather pipe if WPE not set
-    // TODO: emulate locked cache and DMA bits.
-    // Only the lower half of the register (upper half from a little endian perspective)
-    // is modifiable, except for the DMAQL field.
-    ppc_state.spr[index] = (ppc_state.spr[index] & 0xF0FF0000) | (old_value & 0x0F000000);
-    break;
-
-  case SPR_HID4:
-    if (old_value != ppc_state.spr[index])
-    {
-      INFO_LOG_FMT(POWERPC, "HID4 updated {:x} {:x}", old_value, ppc_state.spr[index]);
-      interpreter.m_mmu.IBATUpdated();
-      interpreter.m_mmu.DBATUpdated();
-    }
-    break;
-
-  case SPR_WPAR:
-    ASSERT_MSG(POWERPC, ppc_state.spr[SPR_WPAR] == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS,
-               "Gather pipe changed to unexpected address {:08x} @ PC {:08x}",
-               ppc_state.spr[SPR_WPAR], ppc_state.pc);
-    interpreter.m_system.GetGPFifo().ResetGatherPipe();
-    break;
-
-  // Graphics Quantization Registers
-  case SPR_GQR0:
-  case SPR_GQR0 + 1:
-  case SPR_GQR0 + 2:
-  case SPR_GQR0 + 3:
-  case SPR_GQR0 + 4:
-  case SPR_GQR0 + 5:
-  case SPR_GQR0 + 6:
-  case SPR_GQR0 + 7:
-    break;
-
-  case SPR_DMAL:
-    // Locked cache<->Memory DMA
-    // Total fake, we ignore that DMAs take time.
-    if (DMAL(ppc_state).DMA_T)
-    {
-      const u32 mem_address = DMAU(ppc_state).MEM_ADDR << 5;
-      const u32 cache_address = DMAL(ppc_state).LC_ADDR << 5;
-      u32 length = ((DMAU(ppc_state).DMA_LEN_U << 2) | DMAL(ppc_state).DMA_LEN_L);
-
-      if (length == 0)
-        length = 128;
-      if (DMAL(ppc_state).DMA_LD)
-        interpreter.m_mmu.DMA_MemoryToLC(cache_address, mem_address, length);
-      else
-        interpreter.m_mmu.DMA_LCToMemory(mem_address, cache_address, length);
-    }
-    DMAL(ppc_state).DMA_T = 0;
-    break;
-
-  case SPR_L2CR:
-    break;
-
-  case SPR_DEC:
-    // Top bit from 0 to 1
-    if ((old_value >> 31) == 0 && (ppc_state.gpr[inst.RD] >> 31) != 0)
-    {
-      INFO_LOG_FMT(POWERPC, "Software triggered Decrementer exception");
-      ppc_state.Exceptions |= EXCEPTION_DECREMENTER;
-    }
-    interpreter.m_system.GetSystemTimers().DecrementerSet();
-    break;
-
-  // Page table base etc
-  case SPR_SDR:
-    interpreter.m_mmu.SDRUpdated();
-    break;
-
   case SPR_XER:
-    ppc_state.SetXER(UReg_XER{ppc_state.spr[index]});
+    ppc_state.SetXER(UReg_XER{value});
     break;
-
-  case SPR_DBAT0L:
-  case SPR_DBAT0U:
-  case SPR_DBAT1L:
-  case SPR_DBAT1U:
-  case SPR_DBAT2L:
-  case SPR_DBAT2U:
-  case SPR_DBAT3L:
-  case SPR_DBAT3U:
-  case SPR_DBAT4L:
-  case SPR_DBAT4U:
-  case SPR_DBAT5L:
-  case SPR_DBAT5U:
-  case SPR_DBAT6L:
-  case SPR_DBAT6U:
-  case SPR_DBAT7L:
-  case SPR_DBAT7U:
-    if (old_value != ppc_state.spr[index])
-    {
-      INFO_LOG_FMT(POWERPC, "DBAT updated {} {:x} {:x}", index, old_value, ppc_state.spr[index]);
-      interpreter.m_mmu.DBATUpdated();
-    }
+  case SPR_LR:
+  case SPR_CTR:
+  case SPR_VRSAVE:
+    ppc_state.spr[index] = value;
     break;
-
-  case SPR_IBAT0L:
-  case SPR_IBAT0U:
-  case SPR_IBAT1L:
-  case SPR_IBAT1U:
-  case SPR_IBAT2L:
-  case SPR_IBAT2U:
-  case SPR_IBAT3L:
-  case SPR_IBAT3U:
-  case SPR_IBAT4L:
-  case SPR_IBAT4U:
-  case SPR_IBAT5L:
-  case SPR_IBAT5U:
-  case SPR_IBAT6L:
-  case SPR_IBAT6U:
-  case SPR_IBAT7L:
-  case SPR_IBAT7U:
-    if (old_value != ppc_state.spr[index])
-    {
-      INFO_LOG_FMT(POWERPC, "IBAT updated {} {:x} {:x}", index, old_value, ppc_state.spr[index]);
-      interpreter.m_mmu.IBATUpdated();
-    }
+  default:
+    PrivilegedInstruction(ppc_state);
     break;
-
-  case SPR_MMCR0:
-  case SPR_MMCR1:
-    MMCRUpdated(ppc_state);
-    break;
-
-  case SPR_THRM1:
-  case SPR_THRM2:
-  case SPR_THRM3:
-  {
-    // We update both THRM1 and THRM2 when either of the 3 thermal control
-    // registers are updated. THRM1 and THRM2 are independent, but THRM3 has
-    // settings that impact both.
-    //
-    // TODO: Support thermal interrupts when enabled.
-    constexpr u32 SIMULATED_TEMP = 42;  // °C
-
-    auto UpdateThermalReg = [&ppc_state](UReg_THRM12* reg) {
-      if (!THRM3(ppc_state).E || !reg->V)
-      {
-        reg->TIV = 0;
-      }
-      else
-      {
-        reg->TIV = 1;
-        if (reg->TID)
-          reg->TIN = SIMULATED_TEMP < reg->THRESHOLD;
-        else
-          reg->TIN = SIMULATED_TEMP > reg->THRESHOLD;
-      }
-    };
-
-    UpdateThermalReg(&THRM1(ppc_state));
-    UpdateThermalReg(&THRM2(ppc_state));
-    break;
-  }
   }
 }
 

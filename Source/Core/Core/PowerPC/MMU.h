@@ -1,0 +1,68 @@
+// Copyright (C) 2026 Lubos Dolezel
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <bit>
+#include <cstring>
+#include <type_traits>
+
+#include "Common/CommonTypes.h"
+
+namespace PowerPC
+{
+// The guest's memory as one flat, big-endian 4 GiB space: guest address `ea` is host address
+// base + ea. The host maps what is valid; an access to anything else faults on the host, which
+// the host turns into the guest's exception. There is no address translation, cache or MMIO.
+class MMU
+{
+public:
+  explicit MMU(u8* base) : m_base(base) {}
+
+  u8* GetBase() const { return m_base; }
+  u8* HostAddress(u32 address) const { return m_base + address; }
+
+  template <typename T>
+  T Read(u32 address) const
+  {
+    static_assert(std::is_unsigned_v<T>);
+    T value;
+    std::memcpy(&value, HostAddress(address), sizeof(T));
+    return FromBigEndian(value);
+  }
+
+  template <typename T>
+  void Write(T value, u32 address) const
+  {
+    static_assert(std::is_unsigned_v<T>);
+    value = FromBigEndian(value);
+    std::memcpy(HostAddress(address), &value, sizeof(T));
+  }
+
+  // The instruction at `address`. Never 0 for a fetch that worked: 0 is not a valid instruction.
+  u32 Read_Opcode(u32 address) const { return Read<u32>(address); }
+
+  // sthbrx and stwbrx: the value is stored byte-reversed, that is little-endian.
+  void Write_U16_Swap(u32 value, u32 address) const { Write<u16>(std::byteswap(u16(value)), address); }
+  void Write_U32_Swap(u32 value, u32 address) const { Write<u32>(std::byteswap(value), address); }
+
+  // dcbz: a cache block is 32 bytes on the PowerPC 750 and 7400.
+  static constexpr u32 CACHE_BLOCK_SIZE = 32;
+  void ClearDCacheLine(u32 address) const
+  {
+    std::memset(HostAddress(address & ~(CACHE_BLOCK_SIZE - 1)), 0, CACHE_BLOCK_SIZE);
+  }
+
+private:
+  template <typename T>
+  static T FromBigEndian(T value)
+  {
+    if constexpr (sizeof(T) == 1 || std::endian::native == std::endian::big)
+      return value;
+    else
+      return std::byteswap(value);
+  }
+
+  u8* m_base;
+};
+}  // namespace PowerPC

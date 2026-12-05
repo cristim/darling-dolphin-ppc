@@ -7,7 +7,6 @@
 #include <cmath>
 #include <limits>
 
-#include "Common/CPUDetect.h"
 #include "Common/CommonTypes.h"
 #include "Common/FloatUtils.h"
 #include "Core/PowerPC/Gekko.h"
@@ -71,20 +70,13 @@ inline float ForceSingle(const UReg_FPSCR& fpscr, double value)
 
   // Emulate standard conversion to single precision.
 
-  float x = static_cast<float>(value);
-  if (!cpu_info.bFlushToZero && fpscr.NI)
-  {
-    x = Common::FlushToZero(x);
-  }
-  return x;
+  // Non-IEEE mode (FPSCR[NI]) flushes denormals through the host's flush-to-zero mode
+  // (RoundingModeUpdated), which x86-64 and AArch64 have.
+  return static_cast<float>(value);
 }
 
 inline double ForceDouble(const UReg_FPSCR& fpscr, double d)
 {
-  if (!cpu_info.bFlushToZero && fpscr.NI)
-  {
-    d = Common::FlushToZero(d);
-  }
   return d;
 }
 

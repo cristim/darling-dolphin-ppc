@@ -6,40 +6,35 @@
 #include <array>
 
 #include "Common/CommonTypes.h"
-#include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/Gekko.h"
 
-namespace Core
-{
-class BranchWatch;
-class System;
-}  // namespace Core
 namespace PowerPC
 {
+class Host;
 class MMU;
 struct PowerPCState;
 }  // namespace PowerPC
-class PPCSymbolDB;
 
-class Interpreter : public CPUCoreBase
+// One interpreter per guest thread: it runs the thread's PowerPCState on the calling host thread.
+class Interpreter
 {
 public:
-  Interpreter(Core::System& system, PowerPC::PowerPCState& ppc_state, PowerPC::MMU& mmu,
-              Core::BranchWatch& branch_watch, PPCSymbolDB& ppc_symbol_db);
+  Interpreter(PowerPC::PowerPCState& ppc_state, PowerPC::MMU& mmu, PowerPC::Host& host);
   Interpreter(const Interpreter&) = delete;
   Interpreter(Interpreter&&) = delete;
   Interpreter& operator=(const Interpreter&) = delete;
   Interpreter& operator=(Interpreter&&) = delete;
-  ~Interpreter() override;
+  ~Interpreter();
 
-  bool Init() override;
-  void Shutdown() override;
-  void SingleStep() override;
-  int SingleStepInner();
+  // Runs one instruction.
+  void SingleStep();
 
-  void Run() override;
-  void ClearCache() override;
-  const char* GetName() const override;
+  // Runs instructions until Stop() is called (by the host, from a system call or an exception).
+  void Run();
+  void Stop();
+  bool IsStopped() const { return m_stop; }
+
+  PowerPC::Host& GetHost() const { return m_host; }
 
   static void unknown_instruction(Interpreter& interpreter, UGeckoInstruction inst);
 
@@ -48,7 +43,6 @@ public:
   static void bcx(Interpreter& interpreter, UGeckoInstruction inst);
   static void bcctrx(Interpreter& interpreter, UGeckoInstruction inst);
   static void bclrx(Interpreter& interpreter, UGeckoInstruction inst);
-  static void HLEFunction(Interpreter& interpreter, UGeckoInstruction inst);
 
   // Syscall Instruction
   static void sc(Interpreter& interpreter, UGeckoInstruction inst);
@@ -256,8 +250,10 @@ public:
 
 private:
   void CheckExceptions();
+  void SystemCall(UGeckoInstruction inst);
+  template <typename F>
+  void CallHost(F&& f);
 
-  bool HandleFunctionHooking(u32 address);
 
   // flag helper
   static void Helper_UpdateCR0(PowerPC::PowerPCState& ppc_state, u32 value);
@@ -282,16 +278,12 @@ private:
 
   void UpdatePC();
 
-  void Trace(const UGeckoInstruction& inst);
-
-  Core::System& m_system;
   PowerPC::PowerPCState& m_ppc_state;
   PowerPC::MMU& m_mmu;
-  Core::BranchWatch& m_branch_watch;
-  PPCSymbolDB& m_ppc_symbol_db;
+  PowerPC::Host& m_host;
 
   UGeckoInstruction m_prev_inst{};
   u32 m_last_pc = 0;
   bool m_end_block = false;
-  bool m_start_trace = false;
+  bool m_stop = false;
 };

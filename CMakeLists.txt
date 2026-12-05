@@ -1,0 +1,45 @@
+# Copyright (C) 2026 Lubos Dolezel
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+cmake_minimum_required(VERSION 3.20)
+project(darling-dolphin-ppc CXX)
+
+set(DOLPHIN_PPC_SOURCES
+	Source/Core/Common/FloatUtils.cpp
+	Source/Core/Core/PowerPC/ConditionRegister.cpp
+	Source/Core/Core/PowerPC/PowerPC.cpp
+	Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp
+	Source/Core/Core/PowerPC/Interpreter/Interpreter_Branch.cpp
+	Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp
+	Source/Core/Core/PowerPC/Interpreter/Interpreter_Integer.cpp
+	Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStore.cpp
+	Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp
+	Source/Core/Core/PowerPC/Interpreter/Interpreter_Tables.cpp
+)
+
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
+	list(APPEND DOLPHIN_PPC_SOURCES Source/Core/Common/x64FPURoundMode.cpp)
+else()
+	message(FATAL_ERROR "darling-dolphin-ppc: no floating-point mode code for ${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
+# Linked into a shared library (Darling's emulator backend), so position independent.
+add_library(dolphin-ppc STATIC ${DOLPHIN_PPC_SOURCES})
+set_target_properties(dolphin-ppc PROPERTIES
+	CXX_STANDARD 23
+	CXX_STANDARD_REQUIRED ON
+	CXX_EXTENSIONS OFF
+	POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(dolphin-ppc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Source/Core)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
+	# Dolphin's name for the host architecture
+	target_compile_definitions(dolphin-ppc PUBLIC _M_X86_64=1)
+endif()
+
+if (PROJECT_IS_TOP_LEVEL)
+	include(CTest)
+	if (BUILD_TESTING)
+		add_subdirectory(Tests)
+	endif()
+endif()

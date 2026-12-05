@@ -1,0 +1,312 @@
+// Copyright (C) 2026 Lubos Dolezel
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Runs short PowerPC instruction sequences through the interpreter and checks the results against
+// the behaviour the PowerPC architecture defines for user mode ("PowerPC Microprocessor Family:
+// The Programming Environments for 32-Bit Microprocessors").
+
+#include <bit>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+#include "Core/PowerPC/Host.h"
+#include "Core/PowerPC/Interpreter/ExceptionUtils.h"
+#include "Core/PowerPC/Interpreter/Interpreter.h"
+#include "Core/PowerPC/MMU.h"
+#include "Core/PowerPC/PowerPC.h"
+
+namespace
+{
+int s_failures = 0;
+
+#define CHECK_EQ(a, b)                                                                             \
+  do                                                                                               \
+  {                                                                                                \
+    const auto va = (a);                                                                           \
+    const auto vb = (b);                                                                           \
+    if (!(va == vb))                                                                               \
+    {                                                                                              \
+      std::printf("%s:%d: %s == %s failed (0x%llx != 0x%llx)\n", __FILE__, __LINE__, #a, #b,      \
+                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(vb));       \
+      s_failures++;                                                                                \
+    }                                                                                              \
+  } while (0)
+
+// Instruction encodings
+constexpr u32 D(u32 op, u32 rd, u32 ra, s32 d)
+{
+  return (op << 26) | (rd << 21) | (ra << 16) | (u32(d) & 0xffff);
+}
+constexpr u32 X(u32 xo, u32 rd, u32 ra, u32 rb, bool rc = false)
+{
+  return (31u << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | u32(rc);
+}
+constexpr u32 SPRField(u32 spr)
+{
+  return ((spr & 0x1f) << 16) | (((spr >> 5) & 0x1f) << 11);
+}
+constexpr u32 addi(u32 rd, u32 ra, s32 simm) { return D(14, rd, ra, simm); }
+constexpr u32 addis(u32 rd, u32 ra, s32 simm) { return D(15, rd, ra, simm); }
+constexpr u32 li(u32 rd, s32 simm) { return addi(rd, 0, simm); }
+constexpr u32 add(u32 rd, u32 ra, u32 rb) { return X(266, rd, ra, rb); }
+constexpr u32 cmpwi(u32 crf, u32 ra, s32 simm) { return D(11, crf << 2, ra, simm); }
+constexpr u32 lwz(u32 rd, s32 d, u32 ra) { return D(32, rd, ra, d); }
+constexpr u32 lbz(u32 rd, s32 d, u32 ra) { return D(34, rd, ra, d); }
+constexpr u32 stw(u32 rs, s32 d, u32 ra) { return D(36, rs, ra, d); }
+constexpr u32 lfd(u32 fd, s32 d, u32 ra) { return D(50, fd, ra, d); }
+constexpr u32 stfd(u32 fs, s32 d, u32 ra) { return D(54, fs, ra, d); }
+constexpr u32 lwbrx(u32 rd, u32 ra, u32 rb) { return X(534, rd, ra, rb); }
+constexpr u32 stwbrx(u32 rs, u32 ra, u32 rb) { return X(662, rs, ra, rb); }
+constexpr u32 lwarx(u32 rd, u32 ra, u32 rb) { return X(20, rd, ra, rb); }
+constexpr u32 stwcx(u32 rs, u32 ra, u32 rb) { return X(150, rs, ra, rb, true); }
+constexpr u32 dcbz(u32 ra, u32 rb) { return X(1014, 0, ra, rb); }
+constexpr u32 mfspr(u32 rd, u32 spr) { return X(339, rd, 0, 0) | SPRField(spr); }
+constexpr u32 mtspr(u32 spr, u32 rs) { return X(467, rs, 0, 0) | SPRField(spr); }
+constexpr u32 mftb(u32 rd, u32 tbr) { return X(371, rd, 0, 0) | SPRField(tbr); }
+constexpr u32 mfmsr(u32 rd) { return X(83, rd, 0, 0); }
+constexpr u32 rlwinm(u32 ra, u32 rs, u32 sh, u32 mb, u32 me)
+{
+  return (21u << 26) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1);
+}
+constexpr u32 bdnz(s32 offset) { return (16u << 26) | (16u << 21) | (u32(offset) & 0xfffc); }
+constexpr u32 b(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc); }
+constexpr u32 bl(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc) | 1; }
+constexpr u32 fadd(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (21 << 1); }
+constexpr u32 fdivs(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (18 << 1); }
+constexpr u32 fctiwz(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (15 << 1); }
+constexpr u32 BLR = 0x4e800020;
+constexpr u32 SC = 0x44000002;
+constexpr u32 SC1 = 0x44000022;
+constexpr u32 TRAP = 0x7fe00008;
+constexpr u32 SPR_VRSAVE = 256;
+
+constexpr u32 MEMORY_SIZE = 0x10000;
+constexpr u32 CODE = 0x1000;
+constexpr u32 DATA = 0x4000;  // reachable with li
+
+class TestHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    syscalls++;
+    last_sc = inst;
+    last_r0 = ppc_state.gpr[0];
+    // A system call returns its result in r3.
+    ppc_state.gpr[3] = ppc_state.gpr[3] + 1;
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override
+  {
+    exceptions++;
+    last_exception = ppc_state.Exceptions;
+    last_srr1 = ppc_state.spr[SPR_SRR1];
+    exception_pc = ppc_state.pc;
+    ppc_state.Exceptions = 0;
+    ppc_state.npc = ppc_state.pc + 4;
+  }
+
+  u64 TimeBase() override { return 0x0000000123456789ull; }
+
+  int syscalls = 0;
+  u32 last_sc = 0;
+  u32 last_r0 = 0;
+  int exceptions = 0;
+  u32 last_exception = 0;
+  u32 last_srr1 = 0;
+  u32 exception_pc = 0;
+};
+
+struct Machine
+{
+  Machine() : memory(MEMORY_SIZE), mmu(memory.data()), interpreter(state, mmu, host)
+  {
+    state.msr.PR = 1;
+    state.msr.FP = 1;
+  }
+
+  // Runs `code` from CODE until execution reaches its end.
+  void Run(const std::vector<u32>& code, int max_steps = 10000)
+  {
+    for (size_t i = 0; i < code.size(); i++)
+      mmu.Write<u32>(code[i], CODE + u32(i) * 4);
+    state.pc = CODE;
+    const u32 end = CODE + u32(code.size()) * 4;
+    for (int i = 0; i < max_steps && state.pc != end; i++)
+      interpreter.SingleStep();
+    CHECK_EQ(state.pc, end);
+  }
+
+  std::vector<u8> memory;
+  PowerPC::PowerPCState state;
+  PowerPC::MMU mmu;
+  TestHost host;
+  Interpreter interpreter;
+};
+
+void TestIntegerArithmetic()
+{
+  Machine m;
+  m.Run({li(3, 40), li(4, 2), add(5, 3, 4), addis(6, 0, -1), addi(6, 6, 0x1234),
+         rlwinm(7, 5, 8, 16, 23)});
+  CHECK_EQ(m.state.gpr[5], 42u);
+  CHECK_EQ(m.state.gpr[6], 0xffff1234u);
+  CHECK_EQ(m.state.gpr[7], 0x2a00u);
+}
+
+void TestBigEndianMemory()
+{
+  Machine m;
+  m.Run({addis(3, 0, 0x1234), addi(3, 3, 0x5678), li(4, DATA), stw(3, 0, 4), lbz(5, 0, 4),
+         lbz(6, 3, 4), li(7, 0), lwbrx(8, 4, 7), stwbrx(3, 4, 7), lwz(9, 0, 4)});
+  // The most significant byte is at the lowest address
+  CHECK_EQ(m.memory[DATA], 0x78u);  // overwritten by stwbrx below
+  CHECK_EQ(m.state.gpr[5], 0x12u);
+  CHECK_EQ(m.state.gpr[6], 0x78u);
+  CHECK_EQ(m.state.gpr[8], 0x78563412u);
+  CHECK_EQ(m.state.gpr[9], 0x78563412u);
+  CHECK_EQ(m.memory[DATA + 3], 0x12u);
+}
+
+void TestBranches()
+{
+  // Sum of 1..10 with a CTR loop, in a subroutine called with bl.
+  Machine m;
+  m.Run({li(3, 0), li(4, 10), mtspr(SPR_CTR, 4), bl(12), cmpwi(0, 3, 55), b(20),
+         // the subroutine: r3 += ctr until ctr is 0
+         mfspr(5, SPR_CTR), add(3, 3, 5), bdnz(-8), BLR});
+  CHECK_EQ(m.state.gpr[3], 55u);
+  CHECK_EQ(m.state.cr.GetField(0), 2u);  // EQ
+}
+
+void TestSystemCall()
+{
+  Machine m;
+  m.Run({li(0, 4), li(3, 7), SC1, li(0, 1), SC});
+  CHECK_EQ(m.host.syscalls, 2);
+  CHECK_EQ(m.host.last_sc, SC);
+  CHECK_EQ(m.host.last_r0, 1u);
+  CHECK_EQ(m.state.gpr[3], 9u);
+}
+
+void TestSystemCallLevel()
+{
+  Machine m;
+  m.Run({SC1});
+  // The LEV field reaches the host
+  CHECK_EQ((m.host.last_sc >> 5) & 0x7f, 1u);
+}
+
+void TestUnknownInstruction()
+{
+  // Primary opcode 4 is the Gekko's paired singles, which no Mac PowerPC has.
+  Machine m;
+  m.Run({0x10000000, li(3, 1)});
+  CHECK_EQ(m.host.exceptions, 1);
+  CHECK_EQ(m.host.last_exception, u32(EXCEPTION_PROGRAM));
+  CHECK_EQ(m.host.last_srr1, u32(ProgramExceptionCause::IllegalInstruction));
+  CHECK_EQ(m.host.exception_pc, CODE);
+  CHECK_EQ(m.state.gpr[3], 1u);
+}
+
+void TestPrivilegedInstructions()
+{
+  Machine m;
+  m.Run({mfmsr(3), mfspr(4, SPR_SRR0), mtspr(SPR_HID0, 4)});
+  CHECK_EQ(m.host.exceptions, 3);
+  CHECK_EQ(m.host.last_srr1, u32(ProgramExceptionCause::PrivilegedInstruction));
+}
+
+void TestTrap()
+{
+  Machine m;
+  m.Run({TRAP});
+  CHECK_EQ(m.host.exceptions, 1);
+  CHECK_EQ(m.host.last_srr1, u32(ProgramExceptionCause::Trap));
+}
+
+void TestUserSPRs()
+{
+  Machine m;
+  m.Run({li(3, -1), mtspr(SPR_VRSAVE, 3), mfspr(4, SPR_VRSAVE), mftb(5, SPR_TL), mftb(6, SPR_TU),
+         mfspr(7, SPR_TL)});
+  CHECK_EQ(m.host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[4], 0xffffffffu);
+  CHECK_EQ(m.state.gpr[5], 0x23456789u);
+  CHECK_EQ(m.state.gpr[6], 0x1u);
+  CHECK_EQ(m.state.gpr[7], 0x23456789u);
+}
+
+void TestReservation()
+{
+  Machine m;
+  m.Run({li(4, DATA), li(5, 0), lwarx(3, 4, 5), addi(3, 3, 1), stwcx(3, 4, 5)});
+  CHECK_EQ(m.state.cr.GetField(0) & 2, 2u);  // stored
+  CHECK_EQ(m.mmu.Read<u32>(DATA), 1u);
+
+  // The reservation is gone after a store conditional. A store conditional to another address than
+  // the reservation's is left to the implementation by the architecture; here it fails.
+  m.Run({li(4, DATA), li(5, 0), stwcx(3, 4, 5)});
+  CHECK_EQ(m.state.cr.GetField(0) & 2, 0u);
+  m.Run({li(4, DATA), li(5, 0), lwarx(3, 4, 5), li(5, 4), stwcx(3, 4, 5)});
+  CHECK_EQ(m.state.cr.GetField(0) & 2, 0u);
+  CHECK_EQ(m.mmu.Read<u32>(DATA + 4), 0u);
+}
+
+void TestDcbz()
+{
+  // dcbz clears the whole 32-byte block that holds the address.
+  Machine m;
+  std::memset(&m.memory[DATA], 0xff, 96);
+  m.Run({li(4, DATA + 32), li(5, 13), dcbz(4, 5)});
+  CHECK_EQ(m.memory[DATA + 31], 0xffu);
+  CHECK_EQ(m.memory[DATA + 32], 0u);
+  CHECK_EQ(m.memory[DATA + 63], 0u);
+  CHECK_EQ(m.memory[DATA + 64], 0xffu);
+}
+
+void TestFloatingPoint()
+{
+  Machine m;
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.5), DATA);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-2.75), DATA + 8);
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA + 16);
+  m.mmu.Write<u64>(std::bit_cast<u64>(3.0), DATA + 24);
+  m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), fadd(3, 1, 2), stfd(3, 32, 4), lfd(5, 16, 4),
+         lfd(6, 24, 4), fdivs(7, 5, 6), stfd(7, 40, 4), fctiwz(8, 2), stfd(8, 48, 4)});
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 32), std::bit_cast<u64>(-1.25));
+  // fdivs rounds to single precision
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 40), std::bit_cast<u64>(double(1.0f / 3.0f)));
+  // fctiwz truncates; the integer is in the low word
+  CHECK_EQ(u32(m.mmu.Read<u64>(DATA + 48)), u32(-2));
+}
+
+}  // namespace
+
+int main()
+{
+  const std::pair<const char*, void (*)()> tests[] = {
+      {"IntegerArithmetic", TestIntegerArithmetic},
+      {"BigEndianMemory", TestBigEndianMemory},
+      {"Branches", TestBranches},
+      {"SystemCall", TestSystemCall},
+      {"SystemCallLevel", TestSystemCallLevel},
+      {"UnknownInstruction", TestUnknownInstruction},
+      {"PrivilegedInstructions", TestPrivilegedInstructions},
+      {"Trap", TestTrap},
+      {"UserSPRs", TestUserSPRs},
+      {"Reservation", TestReservation},
+      {"Dcbz", TestDcbz},
+      {"FloatingPoint", TestFloatingPoint},
+  };
+  for (const auto& [name, test] : tests)
+  {
+    const int before = s_failures;
+    test();
+    std::printf("%s: %s\n", name, s_failures == before ? "ok" : "FAILED");
+  }
+  return s_failures == 0 ? 0 : 1;
+}

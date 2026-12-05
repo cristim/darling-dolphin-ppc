@@ -10,6 +10,12 @@ they were taken from.
 
 ## Licence
 
-The files taken from Dolphin keep their headers: GPL-2.0-or-later (`LICENSES/GPL-2.0-or-later.txt`), and
-CC0-1.0 for `Common/Align.h`, `Common/BitSet.h` and `Common/TypeUtils.h` (`LICENSES/CC0-1.0.txt`); see
-`COPYING`. Files added for Darling name their own copyright holder and are GPL-2.0-or-later as well.
+GPL-2.0-or-later (`LICENSES/GPL-2.0-or-later.txt`, see `COPYING`). The files taken from Dolphin keep their
+headers; files added for Darling name their own copyright holder.
+
+## Use
+
+The interpreter runs a PowerPC in user mode on a flat, big-endian 4 GiB memory (`Core/PowerPC/MMU.h`), one
+`Interpreter` per guest thread. The program around it implements `PowerPC::Host` (`Core/PowerPC/Host.h`) for
+system calls, exceptions and the time base. CMake builds the static library `dolphin-ppc`; built on its own,
+it also builds the tests in `Tests/` (`ctest`).

@@ -3,20 +3,14 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
-#include "Common/Assert.h"
 #include "Common/CommonTypes.h"
-#include "Common/Logging/Log.h"
-#include "Common/MsgHandler.h"
 #include "Common/Swap.h"
 
-#include "Core/Config/MainSettings.h"
-#include "Core/ConfigManager.h"
+#include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
-#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 static u32 Helper_Get_EA(const PowerPC::PowerPCState& ppcs, const UGeckoInstruction inst)
 {
@@ -282,8 +276,6 @@ void Interpreter::lmw(Interpreter& interpreter, UGeckoInstruction inst)
 
     if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
     {
-      PanicAlertFmt("DSI exception in lmw");
-      NOTICE_LOG_FMT(POWERPC, "DSI exception in lmw");
       return;
     }
     else
@@ -310,8 +302,6 @@ void Interpreter::stmw(Interpreter& interpreter, UGeckoInstruction inst)
     interpreter.m_mmu.Write<u32>(ppc_state.gpr[i], address);
     if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
     {
-      PanicAlertFmt("DSI exception in stmw");
-      NOTICE_LOG_FMT(POWERPC, "DSI exception in stmw");
       return;
     }
   }
@@ -462,52 +452,23 @@ void Interpreter::stwu(Interpreter& interpreter, UGeckoInstruction inst)
 
 void Interpreter::dcba(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  ASSERT_MSG(POWERPC, 0, "dcba - Not implemented - not a Gekko instruction");
+  // Allocating a block is a hint, which can be ignored (PowerPC 7400)
 }
 
 void Interpreter::dcbf(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  const u32 address = Helper_Get_EA_X(ppc_state, inst);
-  if (!ppc_state.m_enable_dcache)
-  {
-    // Some games do not use `icbi` properly, and the JIT does not emulate the ICache accurately.
-    // Therefore, we use this instruction as an heuristic for invalidating the block cache. This is
-    // known to solve a crash after loading an area in games developed by Artificial Mind and
-    // Movement (Monster House, Scooby-Doo! Mystery Mayhem, Scooby-Doo! Unmasked).
-    // Note that this could cause unnecessary invalidation that would result in lengthy stutters. In
-    // the past `dcbi` and `dcbst` invalidated the block cache as well, and games like NBA Live
-    // 2005/06 or Harry Potter and the Prisoner of Azkaban are known to have suffered because of
-    // that (some games like The Last Story were fixed by making `dcbst` do nothing if it was
-    // preceded by `dcbt`/`dcbtst`).
-    // No games are known to be negatively affected with just `dcbf`, but if some were found, then
-    // this behavior would probably need to become an option.
-
-    interpreter.m_system.GetJitInterface().InvalidateICacheLine(address);
-    return;
-  }
-
-  interpreter.m_mmu.FlushDCacheLine(address);
+  // There is no data cache to flush
 }
 
 void Interpreter::dcbi(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  const u32 address = Helper_Get_EA_X(ppc_state, inst);
-  interpreter.m_mmu.InvalidateDCacheLine(address);
+  // Supervisor only
+  GenerateProgramException(interpreter.m_ppc_state, ProgramExceptionCause::PrivilegedInstruction);
 }
 
 void Interpreter::dcbst(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  const u32 address = Helper_Get_EA_X(ppc_state, inst);
-  interpreter.m_mmu.StoreDCacheLine(address);
+  // There is no data cache to store
 }
 
 // These instructions hint that it might be optimal to prefetch the specified cache line into the
@@ -525,68 +486,21 @@ void Interpreter::dcbtst(Interpreter& interpreter, UGeckoInstruction inst)
 void Interpreter::dcbz(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  const u32 dcbz_addr = Helper_Get_EA_X(ppc_state, inst);
-
-  if (!HID0(ppc_state).DCE)
-  {
-    GenerateAlignmentException(ppc_state, dcbz_addr);
-    return;
-  }
-
-  if (!ppc_state.m_enable_dcache)
-  {
-    // Hack to stop dcbz/dcbi over low MEM1 trashing memory. This is not needed if data cache
-    // emulation is enabled.
-    if ((dcbz_addr < 0x80008000) && (dcbz_addr >= 0x80000000) &&
-        Config::Get(Config::MAIN_LOW_DCBZ_HACK))
-    {
-      return;
-    }
-  }
-
-  interpreter.m_mmu.ClearDCacheLine(dcbz_addr & (~31));
+  interpreter.m_mmu.ClearDCacheLine(Helper_Get_EA_X(ppc_state, inst));
 }
 
-// eciwx/ecowx technically should access the specified device
-// We just do it instantly from ppc...and hey, it works! :D
+// eciwx and ecowx need an external access register set up by the supervisor, which a user process
+// does not have: they always fail with a DSI exception.
 void Interpreter::eciwx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  const u32 EA = Helper_Get_EA_X(ppc_state, inst);
-
-  if ((ppc_state.spr[SPR_EAR] & 0x80000000) == 0)
-  {
-    GenerateDSIException(ppc_state, EA);
-    return;
-  }
-
-  if ((EA & 0b11) != 0)
-  {
-    GenerateAlignmentException(ppc_state, EA);
-    return;
-  }
-
-  ppc_state.gpr[inst.RD] = interpreter.m_mmu.Read<u32>(EA);
+  GenerateDSIException(ppc_state, Helper_Get_EA_X(ppc_state, inst));
 }
 
 void Interpreter::ecowx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  const u32 EA = Helper_Get_EA_X(ppc_state, inst);
-
-  if ((ppc_state.spr[SPR_EAR] & 0x80000000) == 0)
-  {
-    GenerateDSIException(ppc_state, EA);
-    return;
-  }
-
-  if ((EA & 0b11) != 0)
-  {
-    GenerateAlignmentException(ppc_state, EA);
-    return;
-  }
-
-  interpreter.m_mmu.Write<u32>(ppc_state.gpr[inst.RS], EA);
+  GenerateDSIException(ppc_state, Helper_Get_EA_X(ppc_state, inst));
 }
 
 void Interpreter::eieio(Interpreter& interpreter, UGeckoInstruction inst)
@@ -599,12 +513,8 @@ void Interpreter::eieio(Interpreter& interpreter, UGeckoInstruction inst)
 
 void Interpreter::icbi(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  // TODO: Raise DSI if translation fails (except for direct-store segments).
   auto& ppc_state = interpreter.m_ppc_state;
-  const u32 address = Helper_Get_EA_X(ppc_state, inst);
-  auto& memory = interpreter.m_system.GetMemory();
-  auto& jit_interface = interpreter.m_system.GetJitInterface();
-  ppc_state.iCache.Invalidate(memory, jit_interface, address);
+  interpreter.m_host.InvalidateInstructionCache(Helper_Get_EA_X(ppc_state, inst));
 }
 
 void Interpreter::lbzux(Interpreter& interpreter, UGeckoInstruction inst)
@@ -715,7 +625,6 @@ void Interpreter::lswx(Interpreter& interpreter, UGeckoInstruction inst)
     // Not64 (Homebrew N64 Emulator for Wii) triggers the following case.
     if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
     {
-      NOTICE_LOG_FMT(POWERPC, "DSI exception in lswx");
       return;
     }
     ppc_state.gpr[reg] |= temp_value;
@@ -914,7 +823,6 @@ void Interpreter::lswi(Interpreter& interpreter, UGeckoInstruction inst)
     const u32 temp_value = interpreter.m_mmu.Read<u8>(EA) << (24 - i);
     if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
     {
-      PanicAlertFmt("DSI exception in lsw.");
       return;
     }
 
@@ -1108,26 +1016,12 @@ void Interpreter::sync(Interpreter& interpreter, UGeckoInstruction inst)
 
 void Interpreter::tlbie(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  // Invalidate TLB entry
-  const u32 address = ppc_state.gpr[inst.RB];
-
-  interpreter.m_mmu.InvalidateTLBEntry(address);
+  // Supervisor only
+  GenerateProgramException(interpreter.m_ppc_state, ProgramExceptionCause::PrivilegedInstruction);
 }
 
 void Interpreter::tlbsync(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-  }
-
-  // Ignored
+  // Supervisor only
+  GenerateProgramException(interpreter.m_ppc_state, ProgramExceptionCause::PrivilegedInstruction);
 }

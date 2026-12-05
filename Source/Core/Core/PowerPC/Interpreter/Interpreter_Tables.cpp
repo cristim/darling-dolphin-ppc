@@ -5,7 +5,6 @@
 
 #include <array>
 
-#include "Common/Assert.h"
 #include "Core/PowerPC/Gekko.h"
 
 namespace
@@ -292,7 +291,8 @@ constexpr std::array<Interpreter::Instruction, 64> s_interpreter_op_table = []()
   table.fill(Interpreter::unknown_instruction);
   for (auto& tpl : s_primary_table)
   {
-    ASSERT(table[tpl.opcode] == Interpreter::unknown_instruction);
+    if (table[tpl.opcode] != Interpreter::unknown_instruction)
+      throw "two instructions with the same opcode";
     table[tpl.opcode] = tpl.fn;
   };
   return table;
@@ -309,7 +309,8 @@ constexpr std::array<Interpreter::Instruction, 1024> s_interpreter_op_table19 = 
   table.fill(Interpreter::unknown_instruction);
   for (auto& tpl : s_table19)
   {
-    ASSERT(table[tpl.opcode] == Interpreter::unknown_instruction);
+    if (table[tpl.opcode] != Interpreter::unknown_instruction)
+      throw "two instructions with the same opcode";
     table[tpl.opcode] = tpl.fn;
   };
   return table;
@@ -319,7 +320,8 @@ constexpr std::array<Interpreter::Instruction, 1024> s_interpreter_op_table31 = 
   table.fill(Interpreter::unknown_instruction);
   for (auto& tpl : s_table31)
   {
-    ASSERT(table[tpl.opcode] == Interpreter::unknown_instruction);
+    if (table[tpl.opcode] != Interpreter::unknown_instruction)
+      throw "two instructions with the same opcode";
     table[tpl.opcode] = tpl.fn;
   };
   return table;
@@ -329,7 +331,8 @@ constexpr std::array<Interpreter::Instruction, 32> s_interpreter_op_table59 = []
   table.fill(Interpreter::unknown_instruction);
   for (auto& tpl : s_table59)
   {
-    ASSERT(table[tpl.opcode] == Interpreter::unknown_instruction);
+    if (table[tpl.opcode] != Interpreter::unknown_instruction)
+      throw "two instructions with the same opcode";
     table[tpl.opcode] = tpl.fn;
   };
   return table;
@@ -339,7 +342,8 @@ constexpr std::array<Interpreter::Instruction, 1024> s_interpreter_op_table63 = 
   table.fill(Interpreter::unknown_instruction);
   for (auto& tpl : s_table63)
   {
-    ASSERT(table[tpl.opcode] == Interpreter::unknown_instruction);
+    if (table[tpl.opcode] != Interpreter::unknown_instruction)
+      throw "two instructions with the same opcode";
     table[tpl.opcode] = tpl.fn;
   };
 
@@ -349,7 +353,8 @@ constexpr std::array<Interpreter::Instruction, 1024> s_interpreter_op_table63 = 
     for (const auto& tpl : s_table63_2)
     {
       const u32 op = fill + tpl.opcode;
-      ASSERT(table[op] == Interpreter::unknown_instruction);
+      if (table[op] != Interpreter::unknown_instruction)
+      throw "two instructions with the same opcode";
       table[op] = tpl.fn;
     }
   }

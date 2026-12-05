@@ -3,15 +3,9 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
-#include "Common/Assert.h"
 #include "Common/CommonTypes.h"
-#include "Core/ConfigManager.h"
-#include "Core/Core.h"
-#include "Core/Debugger/BranchWatch.h"
-#include "Core/HLE/HLE.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 void Interpreter::bx(Interpreter& interpreter, UGeckoInstruction inst)
 {
@@ -25,8 +19,6 @@ void Interpreter::bx(Interpreter& interpreter, UGeckoInstruction inst)
     destination_addr += ppc_state.pc;
   ppc_state.npc = destination_addr;
 
-  if (auto& branch_watch = interpreter.m_branch_watch; branch_watch.GetRecordingActive())
-    branch_watch.HitTrue(ppc_state.pc, destination_addr, inst, ppc_state.msr.IR);
 
   interpreter.m_end_block = true;
 }
@@ -35,7 +27,6 @@ void Interpreter::bx(Interpreter& interpreter, UGeckoInstruction inst)
 void Interpreter::bcx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  auto& branch_watch = interpreter.m_branch_watch;
 
   if ((inst.BO & BO_DONT_DECREMENT_FLAG) == 0)
     CTR(ppc_state)--;
@@ -57,12 +48,6 @@ void Interpreter::bcx(Interpreter& interpreter, UGeckoInstruction inst)
       destination_addr += ppc_state.pc;
     ppc_state.npc = destination_addr;
 
-    if (branch_watch.GetRecordingActive())
-      branch_watch.HitTrue(ppc_state.pc, destination_addr, inst, ppc_state.msr.IR);
-  }
-  else if (branch_watch.GetRecordingActive())
-  {
-    branch_watch.HitFalse(ppc_state.pc, ppc_state.pc + 4, inst, ppc_state.msr.IR);
   }
 
   interpreter.m_end_block = true;
@@ -71,10 +56,7 @@ void Interpreter::bcx(Interpreter& interpreter, UGeckoInstruction inst)
 void Interpreter::bcctrx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  auto& branch_watch = interpreter.m_branch_watch;
 
-  DEBUG_ASSERT_MSG(POWERPC, (inst.BO_2 & BO_DONT_DECREMENT_FLAG) != 0,
-                   "bcctrx with decrement and test CTR option is invalid!");
 
   const u32 condition =
       ((inst.BO_2 >> 4) | (ppc_state.cr.GetBit(inst.BI_2) == ((inst.BO_2 >> 3) & 1))) & 1;
@@ -86,12 +68,6 @@ void Interpreter::bcctrx(Interpreter& interpreter, UGeckoInstruction inst)
     if (inst.LK_3)
       LR(ppc_state) = ppc_state.pc + 4;
 
-    if (branch_watch.GetRecordingActive())
-      branch_watch.HitTrue(ppc_state.pc, destination_addr, inst, ppc_state.msr.IR);
-  }
-  else if (branch_watch.GetRecordingActive())
-  {
-    branch_watch.HitFalse(ppc_state.pc, ppc_state.pc + 4, inst, ppc_state.msr.IR);
   }
 
   interpreter.m_end_block = true;
@@ -100,7 +76,6 @@ void Interpreter::bcctrx(Interpreter& interpreter, UGeckoInstruction inst)
 void Interpreter::bclrx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  auto& branch_watch = interpreter.m_branch_watch;
 
   if ((inst.BO_2 & BO_DONT_DECREMENT_FLAG) == 0)
     CTR(ppc_state)--;
@@ -116,64 +91,18 @@ void Interpreter::bclrx(Interpreter& interpreter, UGeckoInstruction inst)
     if (inst.LK_3)
       LR(ppc_state) = ppc_state.pc + 4;
 
-    if (branch_watch.GetRecordingActive())
-      branch_watch.HitTrue(ppc_state.pc, destination_addr, inst, ppc_state.msr.IR);
-  }
-  else if (branch_watch.GetRecordingActive())
-  {
-    branch_watch.HitFalse(ppc_state.pc, ppc_state.pc + 4, inst, ppc_state.msr.IR);
   }
 
   interpreter.m_end_block = true;
-}
-
-void Interpreter::HLEFunction(Interpreter& interpreter, UGeckoInstruction inst)
-{
-  interpreter.m_end_block = true;
-
-  ASSERT(Core::IsCPUThread());
-  Core::CPUThreadGuard guard(interpreter.m_system);
-
-  HLE::Execute(guard, interpreter.m_ppc_state.pc, inst.hex);
 }
 
 void Interpreter::rfi(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-
-  if (ppc_state.msr.PR)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
-    return;
-  }
-
-  // Restore saved bits from SRR1 to MSR.
-  // Gecko/Broadway can save more bits than explicitly defined in ppc spec
-  const u32 mask = 0x87C0FFFF;
-  ppc_state.msr.Hex = (ppc_state.msr.Hex & ~mask) | (SRR1(ppc_state) & mask);
-  // MSR[13] is set to 0.
-  ppc_state.msr.Hex &= 0xFFFBFFFF;
-  // Here we should check if there are pending exceptions, and if their corresponding enable bits
-  // are set
-  // if above is true, we'd do:
-  // PowerPC::CheckExceptions();
-  // else
-  // set NPC to saved offset and resume
-  ppc_state.npc = SRR0(ppc_state);
-
-  interpreter.m_system.GetPowerPC().MSRUpdated();
-
-  interpreter.m_end_block = true;
+  // Supervisor only
+  GenerateProgramException(interpreter.m_ppc_state, ProgramExceptionCause::PrivilegedInstruction);
 }
 
-// sc isn't really used for anything important in GameCube games (just for a write barrier) so we
-// really don't have to emulate it.
-// We do it anyway, though :P
 void Interpreter::sc(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  auto& ppc_state = interpreter.m_ppc_state;
-
-  ppc_state.Exceptions |= EXCEPTION_SYSCALL;
-  interpreter.m_system.GetPowerPC().CheckExceptions();
-  interpreter.m_end_block = true;
+  interpreter.SystemCall(inst);
 }
