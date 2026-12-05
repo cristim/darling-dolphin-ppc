@@ -8,7 +8,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
-#include <functional>
+#include <memory>
+#include <thread>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -76,6 +77,10 @@ constexpr u32 b(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc); }
 constexpr u32 bl(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc) | 1; }
 constexpr u32 fadd(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (21 << 1); }
 constexpr u32 fdivs(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (18 << 1); }
+constexpr u32 fsqrt(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
+constexpr u32 fsqrts(u32 fd, u32 fb) { return (59u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
+constexpr u32 mffs(u32 fd) { return (63u << 26) | (fd << 21) | (583 << 1); }
+constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
 constexpr u32 fctiwz(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (15 << 1); }
 constexpr u32 BLR = 0x4e800020;
 constexpr u32 SC = 0x44000002;
@@ -122,7 +127,11 @@ public:
 
 struct Machine
 {
-  Machine() : memory(MEMORY_SIZE), mmu(memory.data()), interpreter(state, mmu, host)
+  Machine() : memory(MEMORY_SIZE), mmu(memory.data()), interpreter(state, mmu, host) { Init(); }
+  // Another thread of the process of `other`, which shares its memory
+  explicit Machine(Machine& other) : mmu(other.mmu), interpreter(state, mmu, host) { Init(); }
+
+  void Init()
   {
     state.msr.PR = 1;
     state.msr.FP = 1;
@@ -131,13 +140,23 @@ struct Machine
   // Runs `code` from CODE until execution reaches its end.
   void Run(const std::vector<u32>& code, int max_steps = 10000)
   {
+    Load(code);
+    CHECK_EQ(RunLoaded(code.size(), max_steps), CODE + u32(code.size()) * 4);
+  }
+
+  void Load(const std::vector<u32>& code)
+  {
     for (size_t i = 0; i < code.size(); i++)
       mmu.Write<u32>(code[i], CODE + u32(i) * 4);
+  }
+
+  u32 RunLoaded(size_t length, int max_steps)
+  {
     state.pc = CODE;
-    const u32 end = CODE + u32(code.size()) * 4;
+    const u32 end = CODE + u32(length) * 4;
     for (int i = 0; i < max_steps && state.pc != end; i++)
       interpreter.SingleStep();
-    CHECK_EQ(state.pc, end);
+    return state.pc;
   }
 
   std::vector<u8> memory;
@@ -254,6 +273,43 @@ void TestReservation()
   m.Run({li(4, DATA), li(5, 0), lwarx(3, 4, 5), li(5, 4), stwcx(3, 4, 5)});
   CHECK_EQ(m.state.cr.GetField(0) & 2, 0u);
   CHECK_EQ(m.mmu.Read<u32>(DATA + 4), 0u);
+
+  // A store by someone else between lwarx and stwcx. makes stwcx. fail.
+  m.Run({li(4, DATA), li(5, 0), lwarx(3, 4, 5), li(6, 9), stw(6, 0, 4), addi(3, 3, 1),
+         stwcx(3, 4, 5)});
+  CHECK_EQ(m.state.cr.GetField(0) & 2, 0u);
+  CHECK_EQ(m.mmu.Read<u32>(DATA), 9u);
+}
+
+void TestReservationThreads()
+{
+  // Threads incrementing one word with lwarx and stwcx. lose no increment.
+  constexpr int THREADS = 4;
+  constexpr int INCREMENTS = 30000;  // fits li
+  const std::vector<u32> code = {
+      li(4, DATA), li(5, INCREMENTS), mtspr(SPR_CTR, 5),
+      lwarx(3, 0, 4), addi(3, 3, 1), stwcx(3, 0, 4), bne(-12),  // retry
+      bdnz(-16),
+  };
+
+  Machine first;
+  first.Load(code);
+  std::vector<std::unique_ptr<Machine>> machines;
+  for (int i = 0; i < THREADS; i++)
+    machines.push_back(std::make_unique<Machine>(first));
+
+  std::vector<u32> ends(THREADS);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < THREADS; i++)
+  {
+    threads.emplace_back([&, i] { ends[i] = machines[i]->RunLoaded(code.size(), 100000000); });
+  }
+  for (auto& thread : threads)
+    thread.join();
+
+  for (int i = 0; i < THREADS; i++)
+    CHECK_EQ(ends[i], CODE + u32(code.size()) * 4);
+  CHECK_EQ(first.mmu.Read<u32>(DATA), u32(THREADS * INCREMENTS));
 }
 
 void TestDcbz()
@@ -284,6 +340,23 @@ void TestFloatingPoint()
   CHECK_EQ(u32(m.mmu.Read<u64>(DATA + 48)), u32(-2));
 }
 
+void TestSquareRoot()
+{
+  Machine m;
+  m.mmu.Write<u64>(std::bit_cast<u64>(2.0), DATA);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-4.0), DATA + 8);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-0.0), DATA + 16);
+  m.Run({li(4, DATA), lfd(1, 0, 4), fsqrt(2, 1), stfd(2, 24, 4), fsqrts(3, 1), stfd(3, 32, 4),
+         lfd(5, 16, 4), fsqrt(6, 5), stfd(6, 40, 4), lfd(7, 8, 4), fsqrt(8, 7), stfd(8, 48, 4),
+         mffs(9), stfd(9, 56, 4)});
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 24), std::bit_cast<u64>(1.4142135623730951));
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 32), std::bit_cast<u64>(double(1.4142135f)));
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 40), std::bit_cast<u64>(-0.0));
+  // The square root of a negative number is the default quiet NaN, with FPSCR[VXSQRT] (bit 22)
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 48), 0x7ff8000000000000ull);
+  CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 56)) >> (31 - 22)) & 1, 1u);
+}
+
 }  // namespace
 
 int main()
@@ -299,8 +372,10 @@ int main()
       {"Trap", TestTrap},
       {"UserSPRs", TestUserSPRs},
       {"Reservation", TestReservation},
+      {"ReservationThreads", TestReservationThreads},
       {"Dcbz", TestDcbz},
       {"FloatingPoint", TestFloatingPoint},
+      {"SquareRoot", TestSquareRoot},
   };
   for (const auto& [name, test] : tests)
   {

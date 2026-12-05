@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <type_traits>
@@ -46,6 +47,21 @@ public:
   void Write_U16_Swap(u32 value, u32 address) const { Write<u16>(std::byteswap(u16(value)), address); }
   void Write_U32_Swap(u32 value, u32 address) const { Write<u32>(std::byteswap(value), address); }
 
+  // The word at `address` (aligned) as stored, that is big-endian, read atomically.
+  u32 ReadRaw32(u32 address) const
+  {
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(HostAddress(address)))
+        .load(std::memory_order_acquire);
+  }
+
+  // Stores `desired` at `address` (aligned) if the word there is still `expected`, atomically with
+  // respect to every host thread. Both are as stored, that is big-endian.
+  bool CompareAndSwapRaw32(u32 address, u32 expected, u32 desired) const
+  {
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(HostAddress(address)))
+        .compare_exchange_strong(expected, desired, std::memory_order_acq_rel);
+  }
+
   // dcbz: a cache block is 32 bytes on the PowerPC 750 and 7400.
   static constexpr u32 CACHE_BLOCK_SIZE = 32;
   void ClearDCacheLine(u32 address) const
@@ -53,7 +69,6 @@ public:
     std::memset(HostAddress(address & ~(CACHE_BLOCK_SIZE - 1)), 0, CACHE_BLOCK_SIZE);
   }
 
-private:
   template <typename T>
   static T FromBigEndian(T value)
   {
@@ -63,6 +78,7 @@ private:
       return std::byteswap(value);
   }
 
+private:
   u8* m_base;
 };
 }  // namespace PowerPC

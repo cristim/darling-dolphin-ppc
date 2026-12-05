@@ -3,6 +3,8 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
+#include <atomic>
+
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
 
@@ -505,10 +507,8 @@ void Interpreter::ecowx(Interpreter& interpreter, UGeckoInstruction inst)
 
 void Interpreter::eieio(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  // Basically ensures that loads/stores before this instruction
-  // have completed (in order) before executing the next op.
-  // Prevents real ppc from "smartly" reordering loads/stores
-  // But (at least in interpreter) we do everything realtime anyways.
+  // Orders the loads and stores before it for other threads before the ones after it
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void Interpreter::icbi(Interpreter& interpreter, UGeckoInstruction inst)
@@ -936,8 +936,10 @@ void Interpreter::stwbrx(Interpreter& interpreter, UGeckoInstruction inst)
   interpreter.m_mmu.Write_U32_Swap(ppc_state.gpr[inst.RS], address);
 }
 
-// The following two instructions are for SMP communications. On a single
-// CPU, they cannot fail unless an interrupt happens in between.
+// lwarx and stwcx. between the guest's threads, which are host threads: lwarx remembers the word
+// it loaded, and stwcx. stores only if that word is still in memory, with an atomic compare and
+// swap. A store of the same value by another thread in between goes unnoticed, which the code
+// using lwarx and stwcx. (a compare and swap, an atomic add or a lock) does not depend on.
 
 void Interpreter::lwarx(Interpreter& interpreter, UGeckoInstruction inst)
 {
@@ -950,14 +952,11 @@ void Interpreter::lwarx(Interpreter& interpreter, UGeckoInstruction inst)
     return;
   }
 
-  const u32 temp = interpreter.m_mmu.Read<u32>(address);
-
-  if (!(ppc_state.Exceptions & EXCEPTION_DSI))
-  {
-    ppc_state.gpr[inst.RD] = temp;
-    ppc_state.reserve = true;
-    ppc_state.reserve_address = address;
-  }
+  const u32 raw = interpreter.m_mmu.ReadRaw32(address);
+  ppc_state.gpr[inst.RD] = PowerPC::MMU::FromBigEndian(raw);
+  ppc_state.reserve = true;
+  ppc_state.reserve_address = address;
+  ppc_state.reserve_value = raw;
 }
 
 // Stores Word Conditional indeXed
@@ -972,21 +971,16 @@ void Interpreter::stwcxd(Interpreter& interpreter, UGeckoInstruction inst)
     return;
   }
 
-  if (ppc_state.reserve)
+  // The reservation is gone after any stwcx., whether it stored or not.
+  bool stored = false;
+  if (ppc_state.reserve && address == ppc_state.reserve_address)
   {
-    if (address == ppc_state.reserve_address)
-    {
-      interpreter.m_mmu.Write<u32>(ppc_state.gpr[inst.RS], address);
-      if (!(ppc_state.Exceptions & EXCEPTION_DSI))
-      {
-        ppc_state.reserve = false;
-        ppc_state.cr.SetField(0, 2 | ppc_state.GetXER_SO());
-        return;
-      }
-    }
+    stored = interpreter.m_mmu.CompareAndSwapRaw32(
+        address, ppc_state.reserve_value, PowerPC::MMU::FromBigEndian(ppc_state.gpr[inst.RS]));
   }
+  ppc_state.reserve = false;
 
-  ppc_state.cr.SetField(0, ppc_state.GetXER_SO());
+  ppc_state.cr.SetField(0, (stored ? 2 : 0) | ppc_state.GetXER_SO());
 }
 
 void Interpreter::stwux(Interpreter& interpreter, UGeckoInstruction inst)
@@ -1011,7 +1005,9 @@ void Interpreter::stwx(Interpreter& interpreter, UGeckoInstruction inst)
 
 void Interpreter::sync(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  // ignored
+  // sync and lwsync: the loads and stores before it are done for other threads before the ones
+  // after it
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void Interpreter::tlbie(Interpreter& interpreter, UGeckoInstruction inst)

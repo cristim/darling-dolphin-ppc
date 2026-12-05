@@ -73,8 +73,9 @@ struct PowerPCState
   // The byte count of lswx and stswx, and the compare byte of lscbx
   u16 xer_stringctrl = 0;
 
-  // Reservation monitor for lwarx and its friend stwcxd.
+  // The reservation of lwarx for stwcx.: its address and the word lwarx loaded, as stored in memory.
   u32 reserve_address = 0;
+  u32 reserve_value = 0;
   bool reserve = false;
 
   // The floating-point registers. Only ps0 is used: paired singles are the Gekko's.

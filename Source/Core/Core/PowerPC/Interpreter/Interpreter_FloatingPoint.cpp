@@ -509,6 +509,38 @@ void Interpreter::fdivsx(Interpreter& interpreter, UGeckoInstruction inst)
     ppc_state.UpdateCR1();
 }
 
+void Interpreter::fsqrtx(Interpreter& interpreter, UGeckoInstruction inst)
+{
+  auto& ppc_state = interpreter.m_ppc_state;
+  const FPResult root = NI_sqrt(ppc_state, ppc_state.ps[inst.FB].PS0AsDouble());
+
+  if (ppc_state.fpscr.VE == 0 || root.HasNoInvalidExceptions())
+  {
+    const double result = ForceDouble(ppc_state.fpscr, root.value);
+    ppc_state.ps[inst.FD].SetPS0(result);
+    ppc_state.UpdateFPRFDouble(result);
+  }
+
+  if (inst.Rc)
+    ppc_state.UpdateCR1();
+}
+
+void Interpreter::fsqrtsx(Interpreter& interpreter, UGeckoInstruction inst)
+{
+  auto& ppc_state = interpreter.m_ppc_state;
+  const FPResult root = NI_sqrt(ppc_state, ppc_state.ps[inst.FB].PS0AsDouble());
+
+  if (ppc_state.fpscr.VE == 0 || root.HasNoInvalidExceptions())
+  {
+    const float result = ForceSingle(ppc_state.fpscr, root.value);
+    ppc_state.ps[inst.FD].Fill(result);
+    ppc_state.UpdateFPRFSingle(result);
+  }
+
+  if (inst.Rc)
+    ppc_state.UpdateCR1();
+}
+
 // Single precision only.
 void Interpreter::fresx(Interpreter& interpreter, UGeckoInstruction inst)
 {

@@ -1,7 +1,9 @@
 # Copyright (C) 2026 Lubos Dolezel
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+find_package(Threads REQUIRED)
+
 add_executable(dolphin-ppc-interpreter-test InterpreterTest.cpp)
-target_link_libraries(dolphin-ppc-interpreter-test PRIVATE dolphin-ppc)
+target_link_libraries(dolphin-ppc-interpreter-test PRIVATE dolphin-ppc Threads::Threads)
 set_target_properties(dolphin-ppc-interpreter-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 add_test(NAME interpreter COMMAND dolphin-ppc-interpreter-test)

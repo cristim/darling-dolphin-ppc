@@ -206,6 +206,34 @@ inline FPResult NI_div(PowerPC::PowerPCState& ppc_state, double a, double b)
   return result;
 }
 
+// fsqrt and fsqrts (optional in the architecture; the PowerPC 970 has them)
+inline FPResult NI_sqrt(PowerPC::PowerPCState& ppc_state, double b)
+{
+  if (std::isnan(b))
+  {
+    if (Common::IsSNAN(b))
+    {
+      FPResult result{Common::MakeQuiet(b)};
+      result.SetException(ppc_state, FPSCR_VXSNAN);
+      ppc_state.fpscr.ClearFIFR();
+      return result;
+    }
+    ppc_state.fpscr.ClearFIFR();
+    return FPResult{b};
+  }
+
+  // The square root of -0 is -0
+  if (b < 0.0)
+  {
+    FPResult result{PPC_NAN};
+    result.SetException(ppc_state, FPSCR_VXSQRT);
+    ppc_state.fpscr.ClearFIFR();
+    return result;
+  }
+
+  return FPResult{std::sqrt(b)};
+}
+
 inline FPResult NI_add(PowerPC::PowerPCState& ppc_state, double a, double b)
 {
   FPResult result{a + b};

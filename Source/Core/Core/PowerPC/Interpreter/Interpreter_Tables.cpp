@@ -242,10 +242,11 @@ constexpr std::array<InterpreterOpTemplate, 107> s_table31{{
     {566, Interpreter::tlbsync},  // tlbsync
 }};
 
-constexpr std::array<InterpreterOpTemplate, 9> s_table59{{
+constexpr std::array<InterpreterOpTemplate, 10> s_table59{{
     {18, Interpreter::fdivsx},    // fdivsx // TODO
     {20, Interpreter::fsubsx},    // fsubsx
     {21, Interpreter::faddsx},    // faddsx
+    {22, Interpreter::fsqrtsx},   // fsqrtsx
     {24, Interpreter::fresx},     // fresx
     {25, Interpreter::fmulsx},    // fmulsx
     {28, Interpreter::fmsubsx},   // fmsubsx
@@ -273,10 +274,11 @@ constexpr std::array<InterpreterOpTemplate, 15> s_table63{{
     {711, Interpreter::mtfsfx},   // mtfsfx
 }};
 
-constexpr std::array<InterpreterOpTemplate, 10> s_table63_2{{
+constexpr std::array<InterpreterOpTemplate, 11> s_table63_2{{
     {18, Interpreter::fdivx},     // fdivx
     {20, Interpreter::fsubx},     // fsubx
     {21, Interpreter::faddx},     // faddx
+    {22, Interpreter::fsqrtx},    // fsqrtx
     {23, Interpreter::fselx},     // fselx
     {25, Interpreter::fmulx},     // fmulx
     {26, Interpreter::frsqrtex},  // frsqrtex

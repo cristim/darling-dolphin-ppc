@@ -68,6 +68,8 @@ public:
   static void frspx(Interpreter& interpreter, UGeckoInstruction inst);
   static void faddx(Interpreter& interpreter, UGeckoInstruction inst);
   static void fdivx(Interpreter& interpreter, UGeckoInstruction inst);
+  static void fsqrtx(Interpreter& interpreter, UGeckoInstruction inst);
+  static void fsqrtsx(Interpreter& interpreter, UGeckoInstruction inst);
   static void fmaddx(Interpreter& interpreter, UGeckoInstruction inst);
   static void fmsubx(Interpreter& interpreter, UGeckoInstruction inst);
   static void fmulx(Interpreter& interpreter, UGeckoInstruction inst);
