@@ -547,26 +547,6 @@ void Interpreter::dcbz(Interpreter& interpreter, UGeckoInstruction inst)
   interpreter.m_mmu.ClearDCacheLine(dcbz_addr & (~31));
 }
 
-void Interpreter::dcbz_l(Interpreter& interpreter, UGeckoInstruction inst)
-{
-  auto& ppc_state = interpreter.m_ppc_state;
-  if (!HID2(ppc_state).LCE)
-  {
-    GenerateProgramException(ppc_state, ProgramExceptionCause::IllegalInstruction);
-    return;
-  }
-
-  const u32 address = Helper_Get_EA_X(ppc_state, inst);
-
-  if (!HID0(ppc_state).DCE)
-  {
-    GenerateAlignmentException(ppc_state, address);
-    return;
-  }
-
-  interpreter.m_mmu.ClearDCacheLine(address & (~31));
-}
-
 // eciwx/ecowx technically should access the specified device
 // We just do it instantly from ppc...and hey, it works! :D
 void Interpreter::eciwx(Interpreter& interpreter, UGeckoInstruction inst)

@@ -209,46 +209,6 @@ public:
   static void tlbie(Interpreter& interpreter, UGeckoInstruction inst);
   static void tlbsync(Interpreter& interpreter, UGeckoInstruction inst);
 
-  // Paired Instructions
-  static void psq_l(Interpreter& interpreter, UGeckoInstruction inst);
-  static void psq_lu(Interpreter& interpreter, UGeckoInstruction inst);
-  static void psq_st(Interpreter& interpreter, UGeckoInstruction inst);
-  static void psq_stu(Interpreter& interpreter, UGeckoInstruction inst);
-  static void psq_lx(Interpreter& interpreter, UGeckoInstruction inst);
-  static void psq_stx(Interpreter& interpreter, UGeckoInstruction inst);
-  static void psq_lux(Interpreter& interpreter, UGeckoInstruction inst);
-  static void psq_stux(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_div(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_sub(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_add(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_sel(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_res(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_mul(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_rsqrte(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_msub(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_madd(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_nmsub(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_nmadd(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_neg(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_mr(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_nabs(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_abs(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_sum0(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_sum1(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_muls0(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_muls1(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_madds0(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_madds1(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_cmpu0(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_cmpo0(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_cmpu1(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_cmpo1(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_merge00(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_merge01(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_merge10(Interpreter& interpreter, UGeckoInstruction inst);
-  static void ps_merge11(Interpreter& interpreter, UGeckoInstruction inst);
-  static void dcbz_l(Interpreter& interpreter, UGeckoInstruction inst);
-
   // System Registers Instructions
   static void mcrfs(Interpreter& interpreter, UGeckoInstruction inst);
   static void mffsx(Interpreter& interpreter, UGeckoInstruction inst);
@@ -321,7 +281,6 @@ private:
   static void Helper_StoreString(Interpreter& interpreter, const u32 EA, u32 n, u32 r);
 
   void UpdatePC();
-  bool IsInvalidPairedSingleExecution(UGeckoInstruction inst);
 
   void Trace(const UGeckoInstruction& inst);
 

@@ -17,7 +17,7 @@ struct InterpreterOpTemplate
 };
 }  // namespace
 
-constexpr std::array<InterpreterOpTemplate, 54> s_primary_table{{
+constexpr std::array<InterpreterOpTemplate, 50> s_primary_table{{
     {4, Interpreter::RunTable4},    // RunTable4
     {19, Interpreter::RunTable19},  // RunTable19
     {31, Interpreter::RunTable31},  // RunTable31
@@ -80,57 +80,7 @@ constexpr std::array<InterpreterOpTemplate, 54> s_primary_table{{
     {54, Interpreter::stfd},   // stfd
     {55, Interpreter::stfdu},  // stfdu
 
-    {56, Interpreter::psq_l},    // psq_l
-    {57, Interpreter::psq_lu},   // psq_lu
-    {60, Interpreter::psq_st},   // psq_st
-    {61, Interpreter::psq_stu},  // psq_stu
-
-    // missing: 0, 1, 2, 5, 6, 9, 22, 30, 62, 58
-}};
-
-constexpr std::array<InterpreterOpTemplate, 13> s_table4{{
-    // SUBOP10
-    {0, Interpreter::ps_cmpu0},      // ps_cmpu0
-    {32, Interpreter::ps_cmpo0},     // ps_cmpo0
-    {40, Interpreter::ps_neg},       // ps_neg
-    {136, Interpreter::ps_nabs},     // ps_nabs
-    {264, Interpreter::ps_abs},      // ps_abs
-    {64, Interpreter::ps_cmpu1},     // ps_cmpu1
-    {72, Interpreter::ps_mr},        // ps_mr
-    {96, Interpreter::ps_cmpo1},     // ps_cmpo1
-    {528, Interpreter::ps_merge00},  // ps_merge00
-    {560, Interpreter::ps_merge01},  // ps_merge01
-    {592, Interpreter::ps_merge10},  // ps_merge10
-    {624, Interpreter::ps_merge11},  // ps_merge11
-
-    {1014, Interpreter::dcbz_l},  // dcbz_l
-}};
-
-constexpr std::array<InterpreterOpTemplate, 17> s_table4_2{{
-    {10, Interpreter::ps_sum0},    // ps_sum0
-    {11, Interpreter::ps_sum1},    // ps_sum1
-    {12, Interpreter::ps_muls0},   // ps_muls0
-    {13, Interpreter::ps_muls1},   // ps_muls1
-    {14, Interpreter::ps_madds0},  // ps_madds0
-    {15, Interpreter::ps_madds1},  // ps_madds1
-    {18, Interpreter::ps_div},     // ps_div
-    {20, Interpreter::ps_sub},     // ps_sub
-    {21, Interpreter::ps_add},     // ps_add
-    {23, Interpreter::ps_sel},     // ps_sel
-    {24, Interpreter::ps_res},     // ps_res
-    {25, Interpreter::ps_mul},     // ps_mul
-    {26, Interpreter::ps_rsqrte},  // ps_rsqrte
-    {28, Interpreter::ps_msub},    // ps_msub
-    {29, Interpreter::ps_madd},    // ps_madd
-    {30, Interpreter::ps_nmsub},   // ps_nmsub
-    {31, Interpreter::ps_nmadd},   // ps_nmadd
-}};
-
-constexpr std::array<InterpreterOpTemplate, 4> s_table4_3{{
-    {6, Interpreter::psq_lx},     // psq_lx
-    {7, Interpreter::psq_stx},    // psq_stx
-    {38, Interpreter::psq_lux},   // psq_lux
-    {39, Interpreter::psq_stux},  // psq_stux
+    // missing: 0, 1, 2, 5, 6, 9, 22, 30, 56, 57, 58, 60, 61, 62
 }};
 
 constexpr std::array<InterpreterOpTemplate, 13> s_table19{{
@@ -349,36 +299,8 @@ constexpr std::array<Interpreter::Instruction, 64> s_interpreter_op_table = []()
 }();
 constexpr std::array<Interpreter::Instruction, 1024> s_interpreter_op_table4 = []() consteval {
   std::array<Interpreter::Instruction, 1024> table{};
+  // Primary opcode 4 holds the paired-single instructions on the Gekko, which no other PowerPC has.
   table.fill(Interpreter::unknown_instruction);
-
-  for (u32 i = 0; i < 32; i++)
-  {
-    const u32 fill = i << 5;
-    for (const auto& tpl : s_table4_2)
-    {
-      const u32 op = fill + tpl.opcode;
-      ASSERT(table[op] == Interpreter::unknown_instruction);
-      table[op] = tpl.fn;
-    }
-  }
-
-  for (u32 i = 0; i < 16; i++)
-  {
-    const u32 fill = i << 6;
-    for (const auto& tpl : s_table4_3)
-    {
-      const u32 op = fill + tpl.opcode;
-      ASSERT(table[op] == Interpreter::unknown_instruction);
-      table[op] = tpl.fn;
-    }
-  }
-
-  for (const auto& tpl : s_table4)
-  {
-    const u32 op = tpl.opcode;
-    ASSERT(table[op] == Interpreter::unknown_instruction);
-    table[op] = tpl.fn;
-  }
 
   return table;
 }();

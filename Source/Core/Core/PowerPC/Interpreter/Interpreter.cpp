@@ -24,37 +24,6 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 
-namespace
-{
-// Determines whether or not the given instruction is one where its execution
-// validity is determined by whether or not HID2's LSQE bit is set.
-// In other words, if the instruction is psq_l, psq_lu, psq_st, or psq_stu
-bool IsPairedSingleQuantizedNonIndexedInstruction(UGeckoInstruction inst)
-{
-  const u32 opcode = inst.OPCD;
-  return opcode == 0x38 || opcode == 0x39 || opcode == 0x3C || opcode == 0x3D;
-}
-
-bool IsPairedSingleInstruction(UGeckoInstruction inst)
-{
-  return inst.OPCD == 4 || IsPairedSingleQuantizedNonIndexedInstruction(inst);
-}
-}  // namespace
-
-// Checks if a given instruction would be illegal to execute if it's a paired single instruction.
-//
-// Paired single instructions are illegal to execute if HID2.PSE is not set.
-// It's also illegal to execute psq_l, psq_lu, psq_st, and psq_stu if HID2.PSE is enabled,
-// but HID2.LSQE is not set.
-bool Interpreter::IsInvalidPairedSingleExecution(UGeckoInstruction inst)
-{
-  if (!HID2(m_ppc_state).PSE && IsPairedSingleInstruction(inst))
-    return true;
-
-  return HID2(m_ppc_state).PSE && !HID2(m_ppc_state).LSQE &&
-         IsPairedSingleQuantizedNonIndexedInstruction(inst);
-}
-
 void Interpreter::UpdatePC()
 {
   m_last_pc = m_ppc_state.pc;
@@ -151,12 +120,7 @@ int Interpreter::SingleStepInner()
 
   if (m_prev_inst.hex != 0)
   {
-    if (IsInvalidPairedSingleExecution(m_prev_inst))
-    {
-      GenerateProgramException(m_ppc_state, ProgramExceptionCause::IllegalInstruction);
-      CheckExceptions();
-    }
-    else if (m_ppc_state.msr.FP)
+    if (m_ppc_state.msr.FP)
     {
       RunInterpreterOp(*this, m_prev_inst);
       if ((m_ppc_state.Exceptions & EXCEPTION_DSI) != 0)
