@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
 
@@ -13,15 +14,17 @@
 namespace PowerPC
 {
 // The guest's memory as one flat, big-endian 4 GiB space: guest address `ea` is host address
-// base + ea. The host maps what is valid; an access to anything else faults on the host, which
-// the host turns into the guest's exception. There is no address translation, cache or MMIO.
+// base + ea, where base may be 0 (the guest's memory is the host's low 4 GiB). The host maps what is
+// valid; an access to anything else faults on the host, which the host turns into the guest's
+// exception. There is no address translation, cache or MMIO.
 class MMU
 {
 public:
-  explicit MMU(u8* base) : m_base(base) {}
+  explicit MMU(uintptr_t base) : m_base(base) {}
+  explicit MMU(u8* base) : m_base(reinterpret_cast<uintptr_t>(base)) {}
 
-  u8* GetBase() const { return m_base; }
-  u8* HostAddress(u32 address) const { return m_base + address; }
+  uintptr_t GetBase() const { return m_base; }
+  u8* HostAddress(u32 address) const { return reinterpret_cast<u8*>(m_base + address); }
 
   template <typename T>
   T Read(u32 address) const
@@ -79,6 +82,6 @@ public:
   }
 
 private:
-  u8* m_base;
+  uintptr_t m_base;
 };
 }  // namespace PowerPC

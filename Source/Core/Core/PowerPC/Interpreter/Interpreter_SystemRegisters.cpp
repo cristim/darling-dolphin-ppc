@@ -154,8 +154,10 @@ void Interpreter::mtsrin(Interpreter& interpreter, UGeckoInstruction inst)
   PrivilegedInstruction(interpreter.m_ppc_state);
 }
 
-// The user-level SPRs: XER, LR and CTR, VRSAVE (PowerPC 7400) and, for reading, the time base.
+// The user-level SPRs: XER, LR and CTR, VRSAVE (PowerPC 7400) and, for reading, the time base and
+// SPRG3 (as SPR 259), which the operating system sets for the thread.
 constexpr u32 SPR_VRSAVE = 256;
+constexpr u32 SPR_USPRG3 = 259;
 
 static u32 SPRIndex(UGeckoInstruction inst)
 {
@@ -199,6 +201,9 @@ void Interpreter::mfspr(Interpreter& interpreter, UGeckoInstruction inst)
   case SPR_CTR:
   case SPR_VRSAVE:
     value = ppc_state.spr[index];
+    break;
+  case SPR_USPRG3:
+    value = ppc_state.spr[SPR_SPRG3];
     break;
   default:
     if (!ReadTimeBase(interpreter, index, &value))

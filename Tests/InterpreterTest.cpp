@@ -257,6 +257,13 @@ void TestUserSPRs()
   CHECK_EQ(m.state.gpr[5], 0x23456789u);
   CHECK_EQ(m.state.gpr[6], 0x1u);
   CHECK_EQ(m.state.gpr[7], 0x23456789u);
+
+  // SPRG3 can be read as SPR 259, not written
+  m.state.spr[SPR_SPRG3] = 0xf0001234;
+  m.Run({mfspr(8, 259), mtspr(259, 8)});
+  CHECK_EQ(m.state.gpr[8], 0xf0001234u);
+  CHECK_EQ(m.host.exceptions, 1);
+  CHECK_EQ(m.host.last_srr1, u32(ProgramExceptionCause::PrivilegedInstruction));
 }
 
 void TestReservation()
