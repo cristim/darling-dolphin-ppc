@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "Common/CommonTypes.h"
+#include "Common/FPURoundMode.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -86,6 +87,7 @@ constexpr u32 fsqrt(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 1
 constexpr u32 fsqrts(u32 fd, u32 fb) { return (59u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
 constexpr u32 mffs(u32 fd) { return (63u << 26) | (fd << 21) | (583 << 1); }
 constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
+constexpr u32 mtfsfi(u32 crfd, u32 imm) { return (63u << 26) | (crfd << 23) | (imm << 12) | (134 << 1); }
 constexpr u32 fctiwz(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (15 << 1); }
 constexpr u32 BLR = 0x4e800020;
 constexpr u32 SC = 0x44000002;
@@ -369,6 +371,44 @@ void TestSquareRoot()
   CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 56)) >> (31 - 22)) & 1, 1u);
 }
 
+// FPSCR[RN] must reach the host's own floating-point rounding, which the interpreter's arithmetic
+// uses, and FPSCR[NI] its flush to zero.
+void TestRoundingModes()
+{
+  // 0.75 ulp of 1.0: the modes give a different result for 1.0 + it and for -1.0 - it
+  const double ulp = std::bit_cast<double>(std::bit_cast<u64>(1.0) + 1) - 1.0;
+  const double tiny = 0.75 * ulp;
+  const double one_up = 1.0 + ulp;
+  // RN: nearest, toward zero, toward +infinity, toward -infinity
+  const double expected_pos[] = {one_up, 1.0, one_up, 1.0};
+  const double expected_neg[] = {-one_up, -1.0, -1.0, -one_up};
+
+  Machine m;
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA);
+  m.mmu.Write<u64>(std::bit_cast<u64>(tiny), DATA + 8);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-1.0), DATA + 16);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-tiny), DATA + 24);
+  for (u32 rn = 0; rn < 4; rn++)
+  {
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), lfd(3, 16, 4), lfd(4, 24, 4), mtfsfi(7, rn),
+           fadd(5, 1, 2), fadd(6, 3, 4), stfd(5, 32, 4), stfd(6, 40, 4)});
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 32), std::bit_cast<u64>(expected_pos[rn]));
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 40), std::bit_cast<u64>(expected_neg[rn]));
+  }
+
+  // 1.5 * DBL_MIN - DBL_MIN is a denormal, which non-IEEE mode (NI, FPSCR bit 29) flushes to zero
+  const double min_normal = std::bit_cast<double>(u64(1) << 52);
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.5 * min_normal), DATA);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-min_normal), DATA + 8);
+  for (const u32 ni : {0u, 4u})
+  {
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), mtfsfi(7, ni), fadd(3, 1, 2), stfd(3, 16, 4)});
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 16), ni ? u64(0) : std::bit_cast<u64>(0.5 * min_normal));
+  }
+
+  Common::FPU::LoadDefaultSIMDState();
+}
+
 // Records the exceptions of a guest whose memory has a hole, and stops at an ISI
 class FaultHost final : public PowerPC::Host
 {
@@ -479,6 +519,7 @@ int main()
       {"Dcbz", TestDcbz},
       {"FloatingPoint", TestFloatingPoint},
       {"SquareRoot", TestSquareRoot},
+      {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
   };
   for (const auto& [name, test] : tests)
