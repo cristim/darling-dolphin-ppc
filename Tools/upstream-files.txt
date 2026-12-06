@@ -63,5 +63,3 @@ Source/Core/Core/PowerPC/JitCommon/DivUtils.cpp 4648407e866aef2968228f4f01f9a17c
 Source/Core/Core/PowerPC/JitCommon/DivUtils.h 2cc3f2e494b6c9f77a8f9ab4a791a308a46128c2
 Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.cpp 5d9fe4ed1811dbca8165f16d60ac963d376fc17f
 Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.h 88132bdd6ab5a11fd1fb77d5dd8c99240a279a9a
-Source/Core/Core/PowerPC/PPCTables.cpp 5e17d459eb2e8239fe8c9b9833c770ebe737bac8
-Source/Core/Core/PowerPC/PPCTables.h 847eaf40c2d1ae521043bfe8652eefa60bbee433
