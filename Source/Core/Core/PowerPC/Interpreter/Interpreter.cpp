@@ -3,12 +3,22 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
+#include <csetjmp>
+#include <cstdint>
+
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+
+namespace
+{
+// The interpreter whose guest code the thread is running in Run(); null while the host handles a
+// system call or an exception, so that the host's own faults are not taken for the guest's.
+thread_local Interpreter* t_guest_interpreter = nullptr;
+}  // namespace
 
 void Interpreter::UpdatePC()
 {
@@ -53,20 +63,61 @@ void Interpreter::SingleStep()
 template <typename F>
 void Interpreter::CallHost(F&& f)
 {
+  Interpreter* const guest = t_guest_interpreter;
+  t_guest_interpreter = nullptr;
   Common::FPU::LoadDefaultSIMDState();
   f();
   PowerPC::RoundingModeUpdated(m_ppc_state);
+  t_guest_interpreter = guest;
+}
+
+bool Interpreter::HandleHostFault(const void* host_address)
+{
+  Interpreter* const interpreter = t_guest_interpreter;
+  if (interpreter == nullptr)
+    return false;
+  const uintptr_t base = interpreter->m_mmu.GetBase();
+  const uintptr_t address = reinterpret_cast<uintptr_t>(host_address);
+  if (address < base || address - base > UINT32_MAX)
+    return false;
+  interpreter->m_fault_address = static_cast<u32>(address - base);
+  // The instruction is abandoned where it faulted. A load or store with update has not updated its
+  // base register yet; a multiple or string one may have moved some of its words, as the
+  // architecture allows for a DSI.
+  std::longjmp(interpreter->m_fault_return, 1);
+}
+
+void Interpreter::RaiseHostFault()
+{
+  const u32 address = m_fault_address;
+  if (address - m_ppc_state.pc < sizeof(UGeckoInstruction))
+  {
+    m_ppc_state.Exceptions |= EXCEPTION_ISI;
+  }
+  else
+  {
+    m_ppc_state.Exceptions |= EXCEPTION_DSI;
+    m_ppc_state.spr[SPR_DAR] = address;
+  }
+  CheckExceptions();
+  UpdatePC();
 }
 
 void Interpreter::Run()
 {
   PowerPC::RoundingModeUpdated(m_ppc_state);
+  Interpreter* const outer = t_guest_interpreter;
+  // HandleHostFault comes back here, in the guest's floating-point mode
+  if (setjmp(m_fault_return) != 0)
+    RaiseHostFault();
+  t_guest_interpreter = this;
   while (!m_stop)
   {
     m_end_block = false;
     while (!m_end_block)
       SingleStep();
   }
+  t_guest_interpreter = outer;
   Common::FPU::LoadDefaultSIMDState();
 }
 

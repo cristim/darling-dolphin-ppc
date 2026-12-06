@@ -16,7 +16,7 @@ namespace PowerPC
 // The guest's memory as one flat, big-endian 4 GiB space: guest address `ea` is host address
 // base + ea, where base may be 0 (the guest's memory is the host's low 4 GiB). The host maps what is
 // valid; an access to anything else faults on the host, which the host turns into the guest's
-// exception. There is no address translation, cache or MMIO.
+// exception with Interpreter::HandleHostFault. There is no address translation, cache or MMIO.
 class MMU
 {
 public:

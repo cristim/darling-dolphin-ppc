@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <csetjmp>
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/Gekko.h"
@@ -33,6 +34,13 @@ public:
   void Run();
   void Stop();
   bool IsStopped() const { return m_stop; }
+
+  // For the host's SIGSEGV and SIGBUS handler, which has to be installed with SA_NODEFER. If the
+  // calling thread is running guest code in Run() and `host_address` is in the guest's memory, the
+  // instruction that made the access raises a DSI exception (an ISI one for an instruction fetch),
+  // with DAR set to the guest address, and this does not return. Otherwise it returns false: the
+  // fault is the host's own.
+  static bool HandleHostFault(const void* host_address);
 
   PowerPC::Host& GetHost() const { return m_host; }
 
@@ -279,6 +287,7 @@ private:
   static void Helper_StoreString(Interpreter& interpreter, const u32 EA, u32 n, u32 r);
 
   void UpdatePC();
+  void RaiseHostFault();
 
   PowerPC::PowerPCState& m_ppc_state;
   PowerPC::MMU& m_mmu;
@@ -288,4 +297,8 @@ private:
   u32 m_last_pc = 0;
   bool m_end_block = false;
   bool m_stop = false;
+
+  // Where Run() goes on after a guest access faulted on the host, and the guest address
+  std::jmp_buf m_fault_return;
+  u32 m_fault_address = 0;
 };

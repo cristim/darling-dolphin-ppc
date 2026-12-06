@@ -6,11 +6,14 @@
 // The Programming Environments for 32-Bit Microprocessors").
 
 #include <bit>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <thread>
 #include <vector>
+
+#include <sys/mman.h>
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/Host.h"
@@ -55,6 +58,7 @@ constexpr u32 li(u32 rd, s32 simm) { return addi(rd, 0, simm); }
 constexpr u32 add(u32 rd, u32 ra, u32 rb) { return X(266, rd, ra, rb); }
 constexpr u32 cmpwi(u32 crf, u32 ra, s32 simm) { return D(11, crf << 2, ra, simm); }
 constexpr u32 lwz(u32 rd, s32 d, u32 ra) { return D(32, rd, ra, d); }
+constexpr u32 lwzu(u32 rd, s32 d, u32 ra) { return D(33, rd, ra, d); }
 constexpr u32 lbz(u32 rd, s32 d, u32 ra) { return D(34, rd, ra, d); }
 constexpr u32 stw(u32 rs, s32 d, u32 ra) { return D(36, rs, ra, d); }
 constexpr u32 lfd(u32 fd, s32 d, u32 ra) { return D(50, fd, ra, d); }
@@ -364,6 +368,93 @@ void TestSquareRoot()
   CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 56)) >> (31 - 22)) & 1, 1u);
 }
 
+// Records the exceptions of a guest whose memory has a hole, and stops at an ISI
+class FaultHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override {}
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override
+  {
+    exceptions.push_back(ppc_state.Exceptions);
+    pcs.push_back(ppc_state.pc);
+    dars.push_back(ppc_state.spr[SPR_DAR]);
+    const bool isi = (ppc_state.Exceptions & EXCEPTION_ISI) != 0;
+    ppc_state.Exceptions = 0;
+    ppc_state.npc = ppc_state.pc + 4;
+    if (isi)
+      interpreter->Stop();
+  }
+
+  u64 TimeBase() override { return 0; }
+
+  Interpreter* interpreter = nullptr;
+  std::vector<u32> exceptions;
+  std::vector<u32> pcs;
+  std::vector<u32> dars;
+};
+
+void HostFaultHandler(int sig, siginfo_t* info, void*)
+{
+  if (!Interpreter::HandleHostFault(info->si_addr))
+    std::signal(sig, SIG_DFL);  // not the guest's: the fault happens again and ends the test
+}
+
+void TestHostFault()
+{
+  // Three pages of guest memory, the middle one inaccessible
+  constexpr u32 PAGE = 0x1000;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+  mprotect(memory + PAGE, PAGE, PROT_NONE);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  PowerPC::PowerPCState state;
+  state.msr.PR = 1;
+  state.msr.FP = 1;
+  PowerPC::MMU mmu(memory);
+  FaultHost host;
+  Interpreter interpreter(state, mmu, host);
+  host.interpreter = &interpreter;
+  const std::vector<u32> code = {li(4, PAGE), lwz(3, 0, 4), stw(3, 4, 4), lwzu(6, 8, 4), li(5, 7),
+                                 b(PAGE - 5 * 4)};
+  for (size_t i = 0; i < code.size(); i++)
+    mmu.Write<u32>(code[i], u32(i) * 4);
+  state.gpr[3] = 0x55;
+  state.pc = 0;
+  interpreter.Run();
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+
+  // lwz, stw and lwzu raise a DSI with the guest address in DAR, the branch an ISI at its target
+  CHECK_EQ(host.exceptions.size(), size_t(4));
+  if (host.exceptions.size() == 4)
+  {
+    CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
+    CHECK_EQ(host.pcs[0], 4u);
+    CHECK_EQ(host.dars[0], PAGE);
+    CHECK_EQ(host.exceptions[1], u32(EXCEPTION_DSI));
+    CHECK_EQ(host.dars[1], PAGE + 4);
+    CHECK_EQ(host.exceptions[2], u32(EXCEPTION_DSI));
+    CHECK_EQ(host.dars[2], PAGE + 8);
+    CHECK_EQ(host.exceptions[3], u32(EXCEPTION_ISI));
+    CHECK_EQ(host.pcs[3], PAGE);
+  }
+  // The faulting instructions changed no register; the one after them ran
+  CHECK_EQ(state.gpr[3], 0x55u);
+  CHECK_EQ(state.gpr[4], PAGE);
+  CHECK_EQ(state.gpr[5], 7u);
+  munmap(memory, 3 * PAGE);
+}
+
 }  // namespace
 
 int main()
@@ -383,6 +474,7 @@ int main()
       {"Dcbz", TestDcbz},
       {"FloatingPoint", TestFloatingPoint},
       {"SquareRoot", TestSquareRoot},
+      {"HostFault", TestHostFault},
   };
   for (const auto& [name, test] : tests)
   {
