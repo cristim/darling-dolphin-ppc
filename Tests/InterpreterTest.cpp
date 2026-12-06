@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/Host.h"
@@ -402,12 +403,16 @@ void HostFaultHandler(int sig, siginfo_t* info, void*)
 
 void TestHostFault()
 {
-  // Three pages of guest memory, the middle one inaccessible
-  constexpr u32 PAGE = 0x1000;
+  // Three pages of guest memory, the middle one inaccessible. mprotect works on host pages, which
+  // are 16 KiB on some aarch64 hosts; li takes at most 0x7fff.
+  const u32 PAGE = static_cast<u32>(sysconf(_SC_PAGESIZE));
+  CHECK_EQ(PAGE <= 0x4000, true);
+  if (PAGE > 0x4000)
+    return;
   u8* memory = static_cast<u8*>(
       mmap(nullptr, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   CHECK_EQ(memory != MAP_FAILED, true);
-  mprotect(memory + PAGE, PAGE, PROT_NONE);
+  CHECK_EQ(mprotect(memory + PAGE, PAGE, PROT_NONE), 0);
 
   struct sigaction action = {}, old_segv, old_bus;
   action.sa_sigaction = HostFaultHandler;
