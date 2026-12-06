@@ -65,8 +65,6 @@ Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.cpp 5d9fe4ed1811dbca8165f16d60ac
 Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.h 88132bdd6ab5a11fd1fb77d5dd8c99240a279a9a
 Source/Core/Core/PowerPC/JitCommon/JitBase.cpp b47fffe15b0c3e533d902beda690ffe817cddfe6
 Source/Core/Core/PowerPC/JitCommon/JitBase.h 7cee1a2966fdf7ddc8f40efa40fabb7b396c4429
-Source/Core/Core/PowerPC/JitCommon/JitCache.cpp 35a9b966beaba0f6d5ad46900276f54e3d32e7eb
-Source/Core/Core/PowerPC/JitCommon/JitCache.h 12977813a48d9ee8ec70f4e237fe52d5a092ddd9
 Source/Core/Core/PowerPC/PPCAnalyst.cpp a426bf7b56958bd9aaa79973ba305e3744f1c3cf
 Source/Core/Core/PowerPC/PPCAnalyst.h b152baf0a73c35b7c502de0302931f2db644bd92
 Source/Core/Core/PowerPC/PPCTables.cpp 5e17d459eb2e8239fe8c9b9833c770ebe737bac8
