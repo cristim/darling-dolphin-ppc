@@ -12,18 +12,6 @@
 #include "Common/RangeSet.h"
 #include "Core/PowerPC/PPCTables.h"
 
-class PPCSymbolDB;
-
-namespace Common
-{
-struct Symbol;
-}
-
-namespace Core
-{
-class CPUThreadGuard;
-}
-
 namespace PPCAnalyst
 {
 enum class BranchAction : u8
@@ -220,12 +208,5 @@ private:
   bool m_enable_float_exceptions = false;
   bool m_enable_div_by_zero_exceptions = false;
 };
-
-void FindFunctions(const Core::CPUThreadGuard& guard, u32 startAddr, u32 endAddr,
-                   PPCSymbolDB* func_db);
-bool AnalyzeFunction(const Core::CPUThreadGuard& guard, u32 startAddr, Common::Symbol& func,
-                     u32 max_size = 0);
-bool ReanalyzeFunction(const Core::CPUThreadGuard& guard, u32 start_addr, Common::Symbol& func,
-                       u32 max_size = 0);
 
 }  // namespace PPCAnalyst
