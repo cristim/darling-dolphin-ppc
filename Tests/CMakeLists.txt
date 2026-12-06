@@ -7,3 +7,8 @@ add_executable(dolphin-ppc-interpreter-test InterpreterTest.cpp)
 target_link_libraries(dolphin-ppc-interpreter-test PRIVATE dolphin-ppc Threads::Threads)
 set_target_properties(dolphin-ppc-interpreter-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 add_test(NAME interpreter COMMAND dolphin-ppc-interpreter-test)
+
+add_executable(dolphin-ppc-diff-test DiffTest.cpp)
+target_link_libraries(dolphin-ppc-diff-test PRIVATE dolphin-ppc)
+set_target_properties(dolphin-ppc-diff-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+add_test(NAME difftest COMMAND dolphin-ppc-diff-test)
