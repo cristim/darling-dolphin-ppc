@@ -3,14 +3,9 @@
 
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 
-#include <span>
-#include <sstream>
 #include <utility>
 
-#include <fmt/ostream.h>
-
 #include "Common/CommonTypes.h"
-#include "Common/GekkoDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
@@ -324,10 +319,6 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
 
       m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
 
-#ifdef JIT_LOG_GENERATED_CODE
-      LogGeneratedCode();
-#endif
-
       return;
     }
   }
@@ -443,18 +434,6 @@ std::vector<JitBase::MemoryStats> CachedInterpreter::GetMemoryStats() const
   return {{"free", m_free_ranges.get_stats()}};
 }
 
-std::size_t CachedInterpreter::DisassembleNearCode(const JitBlock& block,
-                                                   std::ostream& stream) const
-{
-  return Disassemble(block, stream);
-}
-
-std::size_t CachedInterpreter::DisassembleFarCode(const JitBlock& block, std::ostream& stream) const
-{
-  stream << "N/A\n";
-  return 0;
-}
-
 void CachedInterpreter::ClearCache()
 {
   m_block_cache.Clear();
@@ -463,23 +442,4 @@ void CachedInterpreter::ClearCache()
   ResetFreeMemoryRanges();
   RefreshConfig();
   Host_JitCacheInvalidation();
-}
-
-void CachedInterpreter::LogGeneratedCode() const
-{
-  std::ostringstream stream;
-
-  stream << "\nPPC Code Buffer:\n";
-  for (const PPCAnalyst::CodeOp& op :
-       std::span{m_code_buffer.data(), code_block.m_num_instructions})
-  {
-    fmt::print(stream, "0x{:08x}\t\t{}\n", op.address,
-               Common::GekkoDisassembler::Disassemble(op.inst.hex, op.address));
-  }
-
-  stream << "\nHost Code:\n";
-  Disassemble(*js.curBlock, stream);
-
-  // TODO C++20: std::ostringstream::view()
-  DEBUG_LOG_FMT(DYNA_REC, "{}", std::move(stream).str());
 }
