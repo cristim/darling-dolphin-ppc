@@ -12,6 +12,8 @@ they were taken from.
 
 GPL-2.0-or-later (`LICENSES/GPL-2.0-or-later.txt`, see `COPYING`). The files taken from Dolphin keep their
 headers; files added for Darling name their own copyright holder.
+Four of the Dolphin files (`Source/Core/Common/Align.h`, `BitSet.h`, `SmallVector.h` and `TypeUtils.h`) are CC0-1.0
+(`LICENSES/CC0-1.0.txt`).
 
 ## Use
 
