@@ -5,7 +5,7 @@
 // the reference core (the interpreter) and a core under test, and compares what a guest can see
 // when the stream ends. A new core plugs in with a Core subclass and one RunDiff call in main().
 //
-//   difftest [--seed S] [--streams N] [--max-len L]
+//   difftest [--seed S] [--streams N] [--max-len L] [--budget-ms MS] [--self-test]
 //
 // A failure prints its seed; `difftest --seed <it> --streams 1 --max-len L` replays it. Guest
 // memory is a 64 KiB window at a fixed low address with the guest's base at 0, as in Darling: a
@@ -22,9 +22,11 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <sys/mman.h>
+#include <sys/time.h>
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/Host.h"
@@ -42,6 +44,7 @@ constexpr u32 MAX_LEN = (DATA - CODE) / 4 - 1;  // the stream and its sc fit bef
 constexpr u32 SC = 0x44000002;
 constexpr u32 SPR_VRSAVE = 256;
 
+u32 g_budget_ms = 100;
 unsigned long long ull(u64 value) { return value; }  // for printf's %llx
 
 [[noreturn]] void Die(const char* message, const char* detail = "")
@@ -55,9 +58,10 @@ enum class Outcome : u32
   None,
   SystemCall,  // reached the sc after the stream
   Exception,   // a program, alignment, DSI or ISI exception
+  Budget,      // still running when the time budget ran out
 };
 
-// What the guest could see when the host was called, 
+// What the guest could see when the host was called, or nothing if the budget ran out
 struct Snapshot
 {
   u32 outcome = u32(Outcome::None);
@@ -136,9 +140,12 @@ struct StreamHost final : PowerPC::Host
     snapshot = std::make_unique<Snapshot>();
     snapshot->outcome = u32(outcome);
     snapshot->sc_word = sc_word;
-    std::memcpy(static_cast<void*>(&snapshot->state), &state, sizeof(state));  // BitFields do not copy
-    snapshot->cr = state.cr.Get();
-    std::memcpy(snapshot->window.data(), window, WINDOW_SIZE);
+    if (outcome != Outcome::Budget)  // where a budget ends a run is not deterministic
+    {
+      std::memcpy(static_cast<void*>(&snapshot->state), &state, sizeof(state));  // BitFields do not copy
+      snapshot->cr = state.cr.Get();
+      std::memcpy(snapshot->window.data(), window, WINDOW_SIZE);
+    }
     stop();
   }
 
@@ -147,13 +154,17 @@ struct StreamHost final : PowerPC::Host
   std::unique_ptr<Snapshot> snapshot;
 };
 
-// A core under test. Run executes from state.pc until the host stops it.
+// A core under test. Run executes from state.pc until the host stops it, or until the budget runs
+// out, when it calls host.Record(state, Outcome::Budget, 0).
 struct Core
 {
   virtual ~Core() = default;
   virtual const char* Name() const = 0;
+  virtual const char* ReplayFlags() const { return ""; }  // for the replay line of a report
   virtual void Run(PowerPC::PowerPCState& state, PowerPC::MMU& mmu, StreamHost& host) = 0;
 };
+
+Interpreter* volatile g_running = nullptr;
 
 struct InterpreterCore : Core
 {
@@ -162,9 +173,82 @@ struct InterpreterCore : Core
   {
     Interpreter interpreter(state, mmu, host);
     host.stop = [&] { interpreter.Stop(); };
+    // The interpreter has no instruction counter, so the budget is a timer that stops it
+    const itimerval budget = {{0, 0}, {g_budget_ms / 1000, g_budget_ms % 1000 * 1000}};
+    const itimerval off = {};
+    g_running = &interpreter;
+    setitimer(ITIMER_REAL, &budget, nullptr);
     interpreter.Run();
+    setitimer(ITIMER_REAL, &off, nullptr);
+    g_running = nullptr;
+    if (!host.snapshot)
+      host.Record(state, Outcome::Budget, 0);
   }
 };
+
+template <class T>
+void Flip(T& field, u64 r)
+{
+  if constexpr (std::is_same_v<T, bool>)
+    field = !field;
+  else
+    field = T(field ^ (T(1) << (r % (8 * sizeof(T)))));
+}
+
+// Self-test only: the interpreter, then one corruption of what it recorded. The targets are listed
+// here by hand, not with VisitFields, so that a comparison deleted from VisitFields goes undetected.
+// Target i % size() is corrupted in the i-th run, and the bit is picked from the initial state.
+struct CorruptingCore final : InterpreterCore
+{
+  using Corruption = std::function<void(Snapshot&, u64)>;
+#define CORRUPT(field) targets.push_back([=](Snapshot& s, u64 r) { Flip(s.field, r); })
+  CorruptingCore()
+  {
+    size_t i = 0;
+    CORRUPT(outcome);
+    CORRUPT(sc_word);
+    CORRUPT(cr);
+    CORRUPT(state.pc);
+    CORRUPT(state.npc);
+    CORRUPT(state.Exceptions);
+    CORRUPT(state.msr.Hex);
+    CORRUPT(state.fpscr.Hex);
+    CORRUPT(state.xer_ca);
+    CORRUPT(state.xer_so_ov);
+    CORRUPT(state.xer_stringctrl);
+    CORRUPT(state.reserve);
+    CORRUPT(state.reserve_address);
+    CORRUPT(state.reserve_value);
+    for (i = 0; i < 32; i++)
+    {
+      CORRUPT(state.gpr[i]);
+      CORRUPT(state.ps[i].ps0);
+    }
+    for (i = 0; i < 1024; i++)
+      CORRUPT(state.spr[i]);
+    targets.push_back([](Snapshot& s, u64 r) { s.window[r % WINDOW_SIZE] ^= u8(1 << (r >> 32) % 8); });
+  }
+#undef CORRUPT
+
+  // The corrupted field is picked by run index, so a replay by seed is not exact
+  const char* Name() const override { return "corrupting (field picked by run index, not by seed)"; }
+  const char* ReplayFlags() const override { return "--self-test "; }
+  void Run(PowerPC::PowerPCState& state, PowerPC::MMU& mmu, StreamHost& host) override
+  {
+    std::mt19937_64 rng(state.gpr[0] | u64(state.gpr[1]) << 32);
+    InterpreterCore::Run(state, mmu, host);
+    targets[runs++ % targets.size()](*host.snapshot, rng());
+  }
+
+  std::vector<Corruption> targets;
+  u64 runs = 0;
+};
+
+void OnBudget(int, siginfo_t*, void*)
+{
+  if (g_running)
+    g_running->Stop();
+}
 
 void OnHostFault(int sig, siginfo_t* info, void*)
 {
@@ -308,9 +392,9 @@ u64 Hash(const u8* bytes, size_t size)  // FNV-1a
 void Report(const Core& test, u64 seed, u32 max_len, const std::vector<u32>& stream,
             const Snapshot& expected, const Snapshot& actual)
 {
-  std::printf("MISMATCH: %s differs from the interpreter\n  seed: 0x%llx\n  replay: difftest --seed "
+  std::printf("MISMATCH: %s differs from the interpreter\n  seed: 0x%llx\n  replay: difftest %s--seed "
               "0x%llx --streams 1 --max-len %u\n  stream:",
-              test.Name(), ull(seed), ull(seed), max_len);
+              test.Name(), ull(seed), test.ReplayFlags(), ull(seed), max_len);
   for (const u32 word : stream)
     std::printf(" %08x", word);
   std::printf("\n");
@@ -346,12 +430,63 @@ u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, u32 max_le
     const auto stream = MakeStream(seed, max_len, generator);
     const auto expected = RunStream(reference, seed, stream);
     const auto actual = RunStream(test, seed, stream);
-    if (Equal(*expected, *actual))
+    const bool reference_timed_out = expected->outcome == u32(Outcome::Budget);
+    const bool test_timed_out = actual->outcome == u32(Outcome::Budget);
+    // A stream that hits the budget is not compared: where it stops is not deterministic
+    if (!reference_timed_out && !test_timed_out && Equal(*expected, *actual))
       continue;
-    if (mismatches++ < max_reports)
+    if (mismatches++ >= max_reports)
+      continue;
+    if (reference_timed_out || test_timed_out)
+      std::printf("FAIL: stream did not finish within the budget (%s)\n  seed: 0x%llx\n  replay: "
+                  "difftest --seed 0x%llx --streams 1 --max-len %u --budget-ms %u\n",
+                  reference_timed_out ? reference.Name() : test.Name(), ull(seed), ull(seed), max_len,
+                  g_budget_ms);
+    else
       Report(test, seed, max_len, stream, *expected, *actual);
   }
   return mismatches;
+}
+
+// The harness relies on a DSI, an ISI and the budget ending a stream and being recorded; an address
+// far outside the window must fault, not reach the host
+bool CheckEndings()
+{
+  InterpreterCore core;
+  const u32 lis_r3_8000 = (15u << 26) | (3 << 21) | 0x8000;
+  const u32 lwz_r4 = (32u << 26) | (4 << 21) | (3 << 16);
+  const u32 stw_r4 = (36u << 26) | (4 << 21) | (3 << 16) | 4;
+  const u32 b_far = (18u << 26) | 0x1000000;
+  const u32 b_self = (18u << 26);
+  const auto load = RunStream(core, 1, {lis_r3_8000, lwz_r4});
+  const auto store = RunStream(core, 1, {lis_r3_8000, stw_r4});
+  const auto fetch = RunStream(core, 1, {b_far});
+  const auto loop = RunStream(core, 1, {b_self});
+  auto is = [](const Snapshot& s, u32 exceptions, u32 dar, u32 pc) {
+    return s.outcome == u32(Outcome::Exception) && s.state.Exceptions == exceptions &&
+           (exceptions != EXCEPTION_DSI || s.state.spr[SPR_DAR] == dar) && s.state.pc == pc;
+  };
+  const bool ok = is(*load, EXCEPTION_DSI, 0x80000000, CODE + 4) &&
+                  is(*store, EXCEPTION_DSI, 0x80000004, CODE + 4) &&
+                  is(*fetch, EXCEPTION_ISI, 0, CODE + 0x1000000) &&
+                  loop->outcome == u32(Outcome::Budget);
+  if (!ok)
+    std::fprintf(stderr, "FAIL: a DSI, an ISI or the budget is not recorded as expected\n");
+  return ok;
+}
+
+u64 ParseNumber(const char* option, const char* text, u64 min, u64 max)
+{
+  char* end = nullptr;
+  errno = 0;
+  const u64 value = std::strtoull(text, &end, 0);
+  if (*text == '\0' || *end != '\0' || errno != 0 || value < min || value > max)
+  {
+    std::fprintf(stderr, "difftest: %s needs a number from %llu to %llu, not '%s'\n", option, ull(min),
+                 ull(max), text);
+    std::exit(2);
+  }
+  return value;
 }
 }  // namespace
 
@@ -360,25 +495,44 @@ int main(int argc, char** argv)
   u64 seed = std::random_device{}() | u64(std::random_device{}()) << 32;
   u64 streams = 20000;
   u32 max_len = 64;
+  bool self_test = false;
   for (int i = 1; i < argc; i++)
   {
     const std::string arg = argv[i];
-    if (arg == "--seed" && i + 1 < argc)
-      seed = std::strtoull(argv[++i], nullptr, 0);
-    else if (arg == "--streams" && i + 1 < argc)
-      streams = std::strtoull(argv[++i], nullptr, 0);
-    else if (arg == "--max-len" && i + 1 < argc)
-      max_len = std::strtoul(argv[++i], nullptr, 0);
+    const char* const value = i + 1 < argc ? argv[i + 1] : "";
+    if (arg == "--self-test")
+      self_test = true;
+    else if (arg == "--seed")
+      seed = ParseNumber("--seed", value, 0, UINT64_MAX), i++;
+    else if (arg == "--streams")
+      streams = ParseNumber("--streams", value, 1, UINT64_MAX), i++;
+    else if (arg == "--max-len")
+      max_len = u32(ParseNumber("--max-len", value, 1, MAX_LEN)), i++;
+    else if (arg == "--budget-ms")
+      g_budget_ms = u32(ParseNumber("--budget-ms", value, 1, 60000)), i++;
     else
-      Die("usage: difftest [--seed S] [--streams N] [--max-len L]");
+      Die("usage: difftest [--seed S] [--streams N] [--max-len L] [--budget-ms MS] [--self-test]");
   }
 
   Install(SIGSEGV, OnHostFault, SA_NODEFER);
   Install(SIGBUS, OnHostFault, SA_NODEFER);
+  Install(SIGALRM, OnBudget, 0);
   MapWindow();
   InterpreterCore reference;
-  std::printf("difftest: seed 0x%llx, %llu streams of 1 to %u instructions\n", ull(seed),
-              ull(streams), max_len);
+  std::printf("difftest: seed 0x%llx, %llu streams of 1 to %u instructions%s\n", ull(seed),
+              ull(streams), max_len, self_test ? " (self-test)" : "");
+  if (!CheckEndings())
+    return 1;
+  if (self_test)
+  {
+    // The harness must catch a core corrupted in every stream, in every compared field in turn
+    CorruptingCore corrupting;
+    const u64 runs = std::max<u64>(streams, corrupting.targets.size());
+    const u64 detected = RunDiff(reference, corrupting, seed, runs, max_len, GeneratePlaceholder, 1);
+    std::printf("self-test: %llu of %llu corrupted streams detected, %zu fields corrupted in turn\n",
+                ull(detected), ull(runs), corrupting.targets.size());
+    return detected == runs ? 0 : 1;
+  }
   InterpreterCore interpreter;  // until another core exists, the interpreter is its own test
   const u64 mismatches = RunDiff(reference, interpreter, seed, streams, max_len, GeneratePlaceholder, 5);
   std::printf("%s: %llu of %llu streams differ\n", interpreter.Name(), ull(mismatches), ull(streams));
