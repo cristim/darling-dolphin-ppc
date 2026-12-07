@@ -6,7 +6,7 @@
 // when the stream ends. A new core plugs in with a Core subclass and one RunDiff call in main().
 //
 //   difftest [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L]
-//            [--budget-ms MS] [--self-test]
+//            [--budget N] [--self-test]
 //
 // --group picks the instruction generator, and --edge runs the group's list of targeted cases
 // instead of random streams. A failure prints a replay line with its group and seed. Guest
@@ -28,7 +28,6 @@
 #include <vector>
 
 #include <sys/mman.h>
-#include <sys/time.h>
 
 #include "Common/CommonTypes.h"
 #include "DiffGroups.h"
@@ -48,7 +47,8 @@ constexpr u32 MAX_LEN = (DATA - CODE) / 4 - 1;  // the stream and its sc fit bef
 constexpr u32 SC = 0x44000002;
 constexpr u32 SPR_VRSAVE = 256;
 
-u32 g_budget_ms = 100;
+// How many instructions a stream may run before a core stops it
+int g_budget = 10000;
 unsigned long long ull(u64 value) { return value; }  // for printf's %llx
 
 [[noreturn]] void Die(const char* message, const char* detail = "")
@@ -62,7 +62,7 @@ enum class Outcome : u32
   None,
   SystemCall,  // reached the sc after the stream
   Exception,   // a program, alignment, DSI or ISI exception
-  Budget,      // still running when the time budget ran out
+  Budget,      // still running when the instruction budget ran out
 };
 
 // What the guest could see when the host was called, or nothing if the budget ran out
@@ -120,7 +120,7 @@ std::string FieldName(const Snapshot& s, size_t index)
   return name;
 }
 
-// The host of a run: snapshots the guest when it is called, which also stops the run
+// The host of a run: snapshots the guest when it is called and stops the run
 struct StreamHost final : PowerPC::Host
 {
   explicit StreamHost(const u8* window) : window(window) {}
@@ -128,6 +128,7 @@ struct StreamHost final : PowerPC::Host
   void SystemCall(PowerPC::PowerPCState& state, u32 inst) override
   {
     Record(state, Outcome::SystemCall, inst);
+    stop();
   }
 
   void Exception(PowerPC::PowerPCState& state) override
@@ -135,6 +136,7 @@ struct StreamHost final : PowerPC::Host
     Record(state, Outcome::Exception, 0);
     state.Exceptions = 0;
     state.npc = state.pc + 4;
+    stop();
   }
 
   u64 TimeBase() override { return 0x0000000123456789ull; }
@@ -144,13 +146,13 @@ struct StreamHost final : PowerPC::Host
     snapshot = std::make_unique<Snapshot>();
     snapshot->outcome = u32(outcome);
     snapshot->sc_word = sc_word;
-    if (outcome != Outcome::Budget)  // where a budget ends a run is not deterministic
+    // A core that counts blocks stops a little past the budget, so the guest's state is not compared
+    if (outcome != Outcome::Budget)
     {
       std::memcpy(static_cast<void*>(&snapshot->state), &state, sizeof(state));  // BitFields do not copy
       snapshot->cr = state.cr.Get();
       std::memcpy(snapshot->window.data(), window, WINDOW_SIZE);
     }
-    stop();
   }
 
   const u8* window;
@@ -158,8 +160,8 @@ struct StreamHost final : PowerPC::Host
   std::unique_ptr<Snapshot> snapshot;
 };
 
-// A core under test. Run executes from state.pc until the host stops it, or until the budget runs
-// out, when it calls host.Record(state, Outcome::Budget, 0).
+// A core under test. Run executes from state.pc until the host stops it, or until g_budget
+// instructions have run, when it calls host.Record(state, Outcome::Budget, 0).
 struct Core
 {
   virtual ~Core() = default;
@@ -168,8 +170,6 @@ struct Core
   virtual void Run(PowerPC::PowerPCState& state, PowerPC::MMU& mmu, StreamHost& host) = 0;
 };
 
-Interpreter* volatile g_running = nullptr;
-
 struct InterpreterCore : Core
 {
   const char* Name() const override { return "interpreter"; }
@@ -177,15 +177,7 @@ struct InterpreterCore : Core
   {
     Interpreter interpreter(state, mmu, host);
     host.stop = [&] { interpreter.Stop(); };
-    // The interpreter has no instruction counter, so the budget is a timer that stops it
-    const itimerval budget = {{0, 0}, {g_budget_ms / 1000, g_budget_ms % 1000 * 1000}};
-    const itimerval off = {};
-    g_running = &interpreter;
-    setitimer(ITIMER_REAL, &budget, nullptr);
-    interpreter.Run();
-    setitimer(ITIMER_REAL, &off, nullptr);
-    g_running = nullptr;
-    if (!host.snapshot)
+    if (interpreter.Run(g_budget) == PowerPC::RunEnd::Budget)
       host.Record(state, Outcome::Budget, 0);
   }
 };
@@ -247,12 +239,6 @@ struct CorruptingCore final : InterpreterCore
   std::vector<Corruption> targets;
   u64 runs = 0;
 };
-
-void OnBudget(int, siginfo_t*, void*)
-{
-  if (g_running)
-    g_running->Stop();
-}
 
 void OnHostFault(int sig, siginfo_t* info, void* context)
 {
@@ -411,12 +397,14 @@ struct CaseSource
   {
     char line[256];
     if (edge_cases)
-      std::snprintf(line, sizeof(line), "difftest %s--group %s --edge --seed 0x%llx",
-                    test.ReplayFlags(), group.name, ull(first_seed));
+      std::snprintf(line, sizeof(line), "difftest %s--group %s --edge --seed 0x%llx --budget %d",
+                    test.ReplayFlags(), group.name, ull(first_seed), g_budget);
     else
       std::snprintf(line, sizeof(line),
-                    "difftest %s--group %s --reuse %u --seed 0x%llx --streams 1 --max-len %u",
-                    test.ReplayFlags(), group.name, options.reuse_percent, ull(seed), max_len);
+                    "difftest %s--group %s --reuse %u --seed 0x%llx --streams 1 --max-len %u "
+                    "--budget %d",
+                    test.ReplayFlags(), group.name, options.reuse_percent, ull(seed), max_len,
+                    g_budget);
     return line;
   }
 };
@@ -497,7 +485,8 @@ u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, const Case
     const bool test_timed_out = actual->outcome == u32(Outcome::Budget);
     // A group that claims its streams reach the sc has emitted what the interpreter rejects
     const bool missed_sc = source.group.reaches_sc && expected->outcome != u32(Outcome::SystemCall);
-    // A stream that hits the budget is not compared: where it stops is not deterministic
+    // A generated stream that hits the budget is a runaway, whichever core it is: the budget is
+    // not a way for a stream to end
     if (!missed_sc && !reference_timed_out && !test_timed_out && Equal(*expected, *actual))
       continue;
     if (mismatches++ >= max_reports)
@@ -511,10 +500,14 @@ u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, const Case
         std::printf(" %08x", word);
       std::printf("\n");
     }
+    else if (reference_timed_out && test_timed_out)
+      std::printf("FAIL: both cores ran out of the budget of %d instructions (a runaway stream)\n"
+                  "  replay: %s\n",
+                  g_budget, source.Replay(test, seed).c_str());
     else if (reference_timed_out || test_timed_out)
-      std::printf("FAIL: stream did not finish within the budget (%s)\n  replay: %s --budget-ms %u\n",
-                  reference_timed_out ? reference.Name() : test.Name(),
-                  source.Replay(test, seed).c_str(), g_budget_ms);
+      std::printf("FAIL: only %s ran out of the budget of %d instructions\n  replay: %s\n",
+                  reference_timed_out ? reference.Name() : test.Name(), g_budget,
+                  source.Replay(test, seed).c_str());
     else
       Report(test, source, seed, test_case, *expected, *actual);
   }
@@ -596,11 +589,11 @@ int main(int argc, char** argv)
       streams = ParseNumber("--streams", value, 1, UINT64_MAX), i++;
     else if (arg == "--max-len")
       max_len = u32(ParseNumber("--max-len", value, 1, MAX_LEN)), i++;
-    else if (arg == "--budget-ms")
-      g_budget_ms = u32(ParseNumber("--budget-ms", value, 1, 60000)), i++;
+    else if (arg == "--budget")
+      g_budget = int(ParseNumber("--budget", value, 1, INT32_MAX)), i++;
     else
       Die("usage: difftest [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
-          "[--budget-ms MS] [--self-test]");
+          "[--budget N] [--self-test]");
   }
   if (edge && !group->edge_cases)
     Die("the group has no edge cases", group->name);
@@ -609,7 +602,6 @@ int main(int argc, char** argv)
 
   Install(SIGSEGV, OnHostFault, SA_NODEFER);
   Install(SIGBUS, OnHostFault, SA_NODEFER);
-  Install(SIGALRM, OnBudget, 0);
   MapWindow();
   InterpreterCore reference;
   const std::vector<Case> edge_cases = edge ? group->edge_cases() : std::vector<Case>();

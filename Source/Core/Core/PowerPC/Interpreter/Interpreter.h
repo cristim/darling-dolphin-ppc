@@ -32,11 +32,14 @@ public:
   // Runs one instruction.
   void SingleStep();
 
-  // Runs instructions until Stop() is called (by the host, from a system call or an exception).
-  // A host callback may call Run() again, on the same state or another: each run has its own
-  // frame, Stop() stops only the innermost run and a host fault goes to its guard.
-  void Run();
-  void Run(PowerPC::Host& host);
+  // Runs instructions until Stop() is called (by the host, from a system call or an exception) or,
+  // if `max_instructions` is above 0, until that many have run (the interpreter counts exactly;
+  // other cores count at block granularity, see RunFrame). A run with a budget owns
+  // PowerPCState::downcount, and puts back the value it found. A host callback may call Run()
+  // again, on the same state or another: each run has its own frame, Stop() stops only the
+  // innermost run and a host fault goes to its guard.
+  PowerPC::RunEnd Run(int max_instructions = 0);
+  PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0);
   // Stops the innermost run; outside a run it does nothing.
   void Stop();
 
@@ -293,7 +296,7 @@ private:
 
   void UpdatePC();
   void RaiseHostFault();
-  void RunFrameLoop(PowerPC::Host* host);
+  PowerPC::RunEnd RunFrameLoop(PowerPC::Host* host, int max_instructions);
 
   PowerPC::PowerPCState& m_ppc_state;
   PowerPC::MMU& m_mmu;

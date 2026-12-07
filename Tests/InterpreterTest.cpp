@@ -779,6 +779,86 @@ void TestCPUContext()
   CHECK_EQ(second.syscalls, 1);
 }
 
+void TestInstructionBudget()
+{
+  // The loop is addi, b: after 101 instructions the addi has run 51 times and the b 50
+  Machine m;
+  m.Load({addi(3, 3, 1), b(-4)});
+  m.state.pc = CODE;
+  m.state.downcount = 77;
+  CHECK_EQ(m.interpreter.Run(101) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(m.state.gpr[3], 51u);
+  CHECK_EQ(m.state.pc, CODE + 4);
+  CHECK_EQ(m.state.downcount, 77);  // put back
+  CHECK_EQ(m.host.syscalls, 0);
+
+  // `b .` is the runaway the harness guards against
+  Machine spin;
+  spin.Load({b(0)});
+  spin.state.pc = CODE;
+  CHECK_EQ(spin.interpreter.Run(10000) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(spin.state.pc, CODE);
+
+  // A run that stops before its budget runs out ends with Stop, and one without a budget has none
+  StopHost stop;
+  Machine stopping;
+  stop.interpreter = &stopping.interpreter;
+  stopping.Load({li(3, 5), SC, li(3, 6)});
+  stopping.state.pc = CODE;
+  CHECK_EQ(stopping.interpreter.Run(stop, 100) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(stopping.state.gpr[3], 5u);
+  stopping.state.pc = CODE;
+  CHECK_EQ(stopping.interpreter.Run(stop) == PowerPC::RunEnd::Stop, true);
+
+  // The sc counts as an instruction: with a host that does not stop on it, a budget of 2 ends
+  // after the sc, before the instruction that follows it
+  Machine counting;
+  counting.Load({li(3, 1), SC, li(4, 2), li(5, 3)});
+  counting.state.pc = CODE;
+  CHECK_EQ(counting.interpreter.Run(2) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(counting.host.syscalls, 1);
+  CHECK_EQ(counting.state.pc, CODE + 8);
+  CHECK_EQ(counting.state.gpr[4], 0u);
+}
+
+// A nested run with a budget of its own, started from the host's system call on the same state
+class NestingHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    const u32 pc = ppc_state.pc, npc = ppc_state.npc;
+    before = ppc_state.downcount;
+    ppc_state.pc = CODE + 0x100;  // b .
+    nested_end = interpreter->Run(*this, 5);
+    after = ppc_state.downcount;
+    ppc_state.pc = pc;
+    ppc_state.npc = npc;
+  }
+  void Exception(PowerPC::PowerPCState& ppc_state) override { interpreter->Stop(); }
+  u64 TimeBase() override { return 0; }
+
+  Interpreter* interpreter = nullptr;
+  PowerPC::RunEnd nested_end = PowerPC::RunEnd::Stop;
+  int before = 0;
+  int after = 0;
+};
+
+void TestNestedBudget()
+{
+  Machine m;
+  NestingHost host;
+  host.interpreter = &m.interpreter;
+  m.Load({li(3, 1), SC, li(4, 2)});  // the zero after them is an illegal instruction
+  m.mmu.Write<u32>(b(0), CODE + 0x100);
+  m.state.pc = CODE;
+  CHECK_EQ(m.interpreter.Run(host, 10) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.nested_end == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(host.after, host.before);
+  CHECK_EQ(host.before, 8);  // the outer run has taken li and sc
+  CHECK_EQ(m.state.gpr[4], 2u);
+}
+
 // What a forked child that ran a function did: the signal that ended it (0 if it exited) and what
 // it wrote to stderr
 struct ChildResult
@@ -877,6 +957,8 @@ int main()
       {"HostFault", TestHostFault},
       {"NestedRun", TestNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
+      {"InstructionBudget", TestInstructionBudget},
+      {"NestedBudget", TestNestedBudget},
       {"CoreSelection", TestCoreSelection},
       {"PanicAbortsWithContext", TestPanicAbortsWithContext},
       {"CPUContext", TestCPUContext},

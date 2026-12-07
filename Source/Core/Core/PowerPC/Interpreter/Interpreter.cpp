@@ -110,23 +110,33 @@ void Interpreter::RaiseHostFault()
   UpdatePC();
 }
 
-void Interpreter::Run()
+PowerPC::RunEnd Interpreter::Run(int max_instructions)
 {
-  RunFrameLoop(m_frame->host);
+  return RunFrameLoop(m_frame->host, max_instructions);
 }
 
-void Interpreter::Run(PowerPC::Host& host)
+PowerPC::RunEnd Interpreter::Run(PowerPC::Host& host, int max_instructions)
 {
-  RunFrameLoop(&host);
+  return RunFrameLoop(&host, max_instructions);
 }
 
-void Interpreter::RunFrameLoop(PowerPC::Host* host)
+PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructions)
 {
   if (host == nullptr)
   {
     std::fprintf(stderr, "Interpreter::Run: no host\n");
     std::abort();
   }
+  if (max_instructions < 0)
+  {
+    std::fprintf(stderr, "Interpreter::Run: negative instruction budget %d\n", max_instructions);
+    std::abort();
+  }
+  const bool has_budget = max_instructions > 0;
+  // A run nested in a host callback must leave the outer run's budget as it found it
+  const int outer_downcount = m_ppc_state.downcount;
+  if (has_budget)
+    m_ppc_state.downcount = max_instructions;
   PowerPC::RoundingModeUpdated(m_ppc_state);
   PowerPC::RunFrame frame;
   frame.host = host;
@@ -141,11 +151,26 @@ void Interpreter::RunFrameLoop(PowerPC::Host* host)
   {
     frame.end_block = false;
     while (!frame.end_block)
+    {
+      if (has_budget)
+      {
+        if (m_ppc_state.downcount <= 0)
+        {
+          frame.budget_exhausted = true;
+          frame.stop = true;
+          break;
+        }
+        m_ppc_state.downcount--;
+      }
       SingleStep();
+    }
   }
   t_guest_interpreter = outer;
   m_frame = outer_frame;
   Common::FPU::LoadDefaultSIMDState();
+  if (has_budget)
+    m_ppc_state.downcount = outer_downcount;
+  return frame.budget_exhausted ? PowerPC::RunEnd::Budget : PowerPC::RunEnd::Stop;
 }
 
 void Interpreter::Stop()
