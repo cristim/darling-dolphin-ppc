@@ -42,6 +42,7 @@ struct CodeOp;
 class Jit64 : public JitBase, public QuantizedMemoryRoutines
 {
 public:
+  Jit64(PowerPC::CPUContext& context, size_t code_size);
   Jit64(const Jit64&) = delete;
   Jit64(Jit64&&) = delete;
   Jit64& operator=(const Jit64&) = delete;
@@ -80,8 +81,13 @@ public:
   const CommonAsmRoutines* GetAsmRoutines() override { return &asm_routines; }
   const char* GetName() const override { return "JIT64"; }
   // Run!
+  PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0) override;
   void Run() override;
   void SingleStep() override;
+
+  // What do_timing calls, with the registers in memory (see JitAsm.cpp). Returns true when the run
+  // is over.
+  static bool Poll(Jit64& jit);
 
   // Utilities for use by opcodes
 
@@ -148,6 +154,7 @@ public:
   using Instruction = void (Jit64::*)(UGeckoInstruction instCode);
   void FallBackToInterpreter(UGeckoInstruction _inst);
   void DoNothing(UGeckoInstruction _inst);
+  void icbi(UGeckoInstruction inst);
 
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
@@ -166,6 +173,7 @@ public:
 
   void extsXx(UGeckoInstruction inst);
 
+  void sc(UGeckoInstruction inst);
 
   void bx(UGeckoInstruction inst);
   void bclrx(UGeckoInstruction _inst);
@@ -238,10 +246,18 @@ public:
   void eieio(UGeckoInstruction inst);
 
 private:
+  static void RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault);
+  // Checks, at the entry of a block translated from pages not known to be read-only, that its code
+  // is unchanged. If not, erases the block and charges a cycle, so that a thread that keeps
+  // rewriting the words cannot repeat this outside the budget.
+  static bool VerifyBlock(Jit64& jit, JitBlock& block);
+
   void CompileInstruction(PPCAnalyst::CodeOp& op);
 
   void FreeRanges();
   void ResetFreeMemoryRanges();
+
+  const size_t m_code_size;
 
   JitBlockCache blocks{*this};
   TrampolineCache trampolines{*this};
@@ -256,4 +272,6 @@ private:
   Common::RangeSizeSet<u8*> m_free_ranges_near;
   Common::RangeSizeSet<u8*> m_free_ranges_far;
 
+  // The instruction being compiled ran in the interpreter
+  bool m_fell_back = false;
 };

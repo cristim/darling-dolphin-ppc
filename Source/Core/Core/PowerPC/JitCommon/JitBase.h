@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <string_view>
 #include <thread>
@@ -136,7 +137,10 @@ protected:
   static constexpr bool bJITPairedOff = false;
   static constexpr bool bJITSystemRegistersOff = false;
   static constexpr bool bJITBranchOff = false;
-  static constexpr bool bJITRegisterCacheOff = false;
+  // On, every instruction is flushed and compiled alone, and constant propagation is off. The
+  // JIT starts like that, with every instruction run by the interpreter; G1 turns it off when
+  // the integer instructions are native.
+  static constexpr bool bJITRegisterCacheOff = true;
   static constexpr bool bJITNoBlockCache = false;
   static constexpr bool m_enable_branch_following = true;
   static constexpr bool m_enable_float_exceptions = false;
@@ -218,6 +222,8 @@ public:
   // True if other threads queued invalidations since the last drain. The poll of a dispatcher, the
   // downcount refill and isync: plan section 3 (isync needs an acquire fence before it).
   bool HasPendingInvalidations() const { return m_invalidations.Pending(); }
+  // The flag itself, for a JIT's dispatcher to test without a call
+  const std::atomic<bool>& GetPendingInvalidationsFlag() const { return m_invalidations.Flag(); }
   // Applies the queued invalidations to this context's cache, on its thread. A plain static
   // function, so that emitted code can call it when the flag is set.
   static void DrainInvalidations(JitBase& jit);

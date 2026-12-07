@@ -9,6 +9,9 @@
 
 #include "Common/MsgHandler.h"
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+#ifdef _M_X86_64
+#include "Core/PowerPC/Jit64/Jit.h"
+#endif
 
 namespace PowerPC
 {
@@ -36,8 +39,18 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
     }
     break;
   case CoreType::JIT:
-    std::fprintf(stderr, "CPUContext: there is no JIT core yet\n");
+#ifdef _M_X86_64
+    m_jit_core = std::make_unique<Jit64>(*this, code_size);
+    if (!m_jit_core->Init())
+    {
+      std::fprintf(stderr, "CPUContext: the JIT failed to start\n");
+      std::abort();
+    }
+    break;
+#else
+    std::fprintf(stderr, "CPUContext: there is no JIT core for this host yet\n");
     std::abort();
+#endif
   }
 }
 

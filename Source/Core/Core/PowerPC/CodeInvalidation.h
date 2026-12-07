@@ -45,6 +45,8 @@ public:
   // True if Take would return something. A cheap load for the owner's poll; the lock is taken only
   // when it is set.
   bool Pending() const { return m_pending.load(std::memory_order_relaxed); }
+  // The flag Pending reads, for emitted code that tests it
+  const std::atomic<bool>& Flag() const { return m_pending; }
 
   // Hands the owner the ranges queued since the last call and clears the flag. The owner applies
   // them to its cache outside the lock. A queue that its owner leaves undrained stays bounded: a
