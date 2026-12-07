@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <string_view>
 #include <thread>
@@ -12,7 +11,6 @@
 
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
-#include "Common/LazyMemoryRegionBitSet.h"
 #include "Core/MachineContext.h"
 #include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/Gekko.h"
@@ -71,8 +69,6 @@ protected:
   static constexpr size_t GUARD_SIZE = 64 * 1024;
   static constexpr size_t GUARD_OFFSET = SAFE_STACK_SIZE - GUARD_SIZE;
 
-  static constexpr size_t INSTRUCTION_BIT_SET_SIZE = (1ULL << 32) / sizeof(UGeckoInstruction);
-
   struct JitOptions
   {
     bool enableBlocklink;
@@ -98,9 +94,6 @@ protected:
     // so just fixup that branch instead of testing for a DSI again.
     bool fixupExceptionHandler;
 
-    bool assumeNoPairedQuantize;
-    BitSet8 constantGqrValid;
-    std::array<u32, 8> constantGqr;
     bool firstFPInstructionFound;
     bool isLastInstruction;
     int skipInstructions;
@@ -109,7 +102,6 @@ protected:
     bool generatingTrampoline = false;
     u8* trampolineExceptionHandler;
 
-    bool mustCheckFifo;
     u32 fifoBytesSinceCheck;
 
     PPCAnalyst::BlockStats st;
@@ -119,10 +111,6 @@ protected:
     BitSet32 fpr_is_store_safe;
 
     JitBlock* curBlock;
-
-    Common::LazyMemoryRegionBitSet fifoWriteAddresses{INSTRUCTION_BIT_SET_SIZE};
-    Common::LazyMemoryRegionBitSet pairedQuantizeAddresses{INSTRUCTION_BIT_SET_SIZE};
-    Common::LazyMemoryRegionBitSet noSpeculativeConstantsAddresses{INSTRUCTION_BIT_SET_SIZE};
   };
 
   PPCAnalyst::CodeBlock code_block;

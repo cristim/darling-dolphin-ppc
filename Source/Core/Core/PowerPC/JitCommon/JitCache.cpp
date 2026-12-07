@@ -53,9 +53,6 @@ void JitBaseBlockCache::Shutdown()
 // is full and when saving and loading states.
 void JitBaseBlockCache::Clear()
 {
-  m_jit.js.fifoWriteAddresses.Clear();
-  m_jit.js.pairedQuantizeAddresses.Clear();
-  m_jit.js.noSpeculativeConstantsAddresses.Clear();
   for (auto& e : block_map)
   {
     DestroyBlock(e.second);
@@ -193,19 +190,6 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
   {
     // destroy JIT blocks
     ErasePhysicalRange(physical_address, length);
-
-    // If the code was actually modified, we need to clear the relevant entries from the
-    // FIFO write address cache, so we don't end up with FIFO checks in places they shouldn't
-    // be (this can clobber flags, and thus break any optimization that relies on flags
-    // being in the right place between instructions).
-    if (!forced)
-    {
-      const size_t start_bit = address / sizeof(UGeckoInstruction);
-      const size_t end_bit = (address + length) / sizeof(UGeckoInstruction);
-      m_jit.js.fifoWriteAddresses.ClearBits(start_bit, end_bit);
-      m_jit.js.pairedQuantizeAddresses.ClearBits(start_bit, end_bit);
-      m_jit.js.noSpeculativeConstantsAddresses.ClearBits(start_bit, end_bit);
-    }
   }
 }
 

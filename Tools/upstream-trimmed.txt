@@ -27,3 +27,5 @@ Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.h 12805de98f73a67a2664e64abb20
 Source/Core/Core/PowerPC/Jit64Common/Jit64AsmCommon.cpp 4e7e6fe0762e5cfc3ac19c32189fe3121ebe118e
 Source/Core/Core/PowerPC/Jit64Common/Jit64AsmCommon.h 8d60b005b35528995fff976575dae433439e6136
 Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.cpp df16c177a231f57cd24abe667c2d970cd595528e
+Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.cpp 5d9fe4ed1811dbca8165f16d60ac963d376fc17f
+Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.h 88132bdd6ab5a11fd1fb77d5dd8c99240a279a9a
