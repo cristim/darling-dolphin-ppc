@@ -187,6 +187,14 @@ s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
+s32 CachedInterpreter::Icbi(PowerPC::PowerPCState& ppc_state, const IcbiOperands& operands)
+{
+  InvalidateICacheLineFromJIT(operands.jit, Helper_Get_EA_X(ppc_state, operands.interpret.inst));
+  if (Interpret(ppc_state, operands.interpret) == 0)
+    return 0;
+  return sizeof(AnyCallback) + sizeof(operands);
+}
+
 s32 CachedInterpreter::WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                            const WriteBrokenBlockNPCOperands& operands)
 {
@@ -312,7 +320,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     {
       const InterpretOperands operands = {interpreter, Interpreter::GetInterpreterOp(op.inst),
                                           js.compilerPC, op.inst, js.downcountAmount};
-      Write(CallbackCast(Interpret), operands);
+      if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 982)  // icbi
+        Write(CallbackCast(Icbi), IcbiOperands{*this, operands});
+      else
+        Write(CallbackCast(Interpret), operands);
 
       if (op.canEndBlock)
         WriteEndBlock();

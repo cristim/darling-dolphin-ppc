@@ -21,10 +21,21 @@
 #include <windows.h>
 #endif
 
-bool JitBlock::OverlapsPhysicalRange(u32 address, u32 length) const
+bool JitBlock::OverlapsPhysicalRange(u32 address, u64 end) const
 {
-  return physical_addresses.overlaps(address, address + length);
+  return physical_addresses.overlaps(address, end);
 }
+
+namespace
+{
+constexpr u64 ADDRESS_SPACE_END = u64{1} << 32;
+
+// The end of [address, address + length) in 64 bits, clipped to the end of the address space
+u64 RangeEnd(u32 address, u32 length)
+{
+  return std::min(u64{address} + length, ADDRESS_SPACE_END);
+}
+}  // namespace
 
 JitBaseBlockCache::JitBaseBlockCache(JitBase& jit) : m_jit{jit}
 {
@@ -104,8 +115,8 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
     valid_block.SetBits(range_start / VALID_BLOCK_CACHE_LINE_SIZE,
                         Common::DivideRoundingUp(range_end, VALID_BLOCK_CACHE_LINE_SIZE));
 
-    for (u32 i = range_start & BLOCK_RANGE_MAP_MASK; i < range_end; i += BLOCK_RANGE_SIZE)
-      block_range_map[i].insert(&block);
+    for (u64 i = range_start & BLOCK_RANGE_MAP_MASK; i < range_end; i += BLOCK_RANGE_SIZE)
+      block_range_map[static_cast<u32>(i)].insert(&block);
   }
 
   if (block_link)
@@ -152,52 +163,50 @@ const u8* JitBaseBlockCache::Dispatch()
 
 void JitBaseBlockCache::InvalidateICacheLine(u32 address)
 {
-  const u32 cache_line_address = address & ~0x1f;
-  InvalidateICacheInternal(cache_line_address, cache_line_address, 32, false);
+  InvalidateICache(address & ~0x1f, 32);
 }
 
-void JitBaseBlockCache::InvalidateICache(u32 address, u32 length, bool forced)
+void JitBaseBlockCache::InvalidateICache(u32 address, u32 length)
 {
-  if (length > 0)
-    InvalidateICacheInternal(address, address, length, forced);
-}
+  if (length == 0)
+    return;
 
-void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 address, u32 length,
-                                                 bool forced)
-{
   // Optimization for the case of invalidating a single cache line, which is used by the dcb*
   // instructions. If the valid_block bit for that cacheline is not set, we can safely skip
   // the remaining invalidation logic.
   bool destroy_block = true;
-  if (length == 32 && (physical_address & 0x1fu) == 0)
+  if (length == 32 && (address & 0x1fu) == 0)
   {
-    if (!valid_block.TestBit(physical_address / VALID_BLOCK_CACHE_LINE_SIZE))
+    if (!valid_block.TestBit(address / VALID_BLOCK_CACHE_LINE_SIZE))
       destroy_block = false;
     else
-      valid_block.ClearBit(physical_address / VALID_BLOCK_CACHE_LINE_SIZE);
+      valid_block.ClearBit(address / VALID_BLOCK_CACHE_LINE_SIZE);
   }
   else if (length > 32)
   {
     // Even if we can't check the set for optimization, we still want to remove all fully covered
     // cache lines from the valid_block set so that later calls don't try to invalidate already
     // cleared regions.
-    const u32 covered_block_start = (physical_address + 0x1f) / VALID_BLOCK_CACHE_LINE_SIZE;
-    const u32 covered_block_end = (physical_address + length) / VALID_BLOCK_CACHE_LINE_SIZE;
+    const u64 covered_block_start = (u64{address} + 0x1f) / VALID_BLOCK_CACHE_LINE_SIZE;
+    const u64 covered_block_end = RangeEnd(address, length) / VALID_BLOCK_CACHE_LINE_SIZE;
     valid_block.ClearBits(covered_block_start, covered_block_end);
   }
 
   if (destroy_block)
   {
     // destroy JIT blocks
-    ErasePhysicalRange(physical_address, length);
+    ErasePhysicalRange(address, length);
   }
 }
 
 void JitBaseBlockCache::ErasePhysicalRange(u32 address, u32 length)
 {
+  const u64 range_end = RangeEnd(address, length);
+
   // Iterate over all macro blocks which overlap the given range.
   auto start = block_range_map.lower_bound(address & BLOCK_RANGE_MAP_MASK);
-  auto end = block_range_map.lower_bound(address + length);
+  auto end = range_end == ADDRESS_SPACE_END ? block_range_map.end() :
+                                              block_range_map.lower_bound(range_end);
   while (start != end)
   {
     // Iterate over all blocks in the macro block.
@@ -205,17 +214,17 @@ void JitBaseBlockCache::ErasePhysicalRange(u32 address, u32 length)
     while (iter != start->second.end())
     {
       JitBlock* block = *iter;
-      if (block->OverlapsPhysicalRange(address, length))
+      if (block->OverlapsPhysicalRange(address, range_end))
       {
         // If the block overlaps, also remove all other occupied slots in the other macro blocks.
         // This will leak empty macro blocks, but they may be reused or cleared later on.
-        for (auto [range_start, range_end] : block->physical_addresses)
+        for (auto [range_start, block_end] : block->physical_addresses)
         {
-          DEBUG_ASSERT(range_start != range_end);
-          for (u32 i = range_start & BLOCK_RANGE_MAP_MASK; i < range_end; i += BLOCK_RANGE_SIZE)
+          DEBUG_ASSERT(range_start != block_end);
+          for (u64 i = range_start & BLOCK_RANGE_MAP_MASK; i < block_end; i += BLOCK_RANGE_SIZE)
           {
             if (i != start->first)
-              block_range_map[i].erase(block);
+              block_range_map[static_cast<u32>(i)].erase(block);
           }
         }
 
@@ -259,8 +268,8 @@ void JitBaseBlockCache::EraseSingleBlock(const JitBlock& block)
 
   for (auto [range_start, range_end] : mutable_block.physical_addresses)
   {
-    for (u32 i = range_start & BLOCK_RANGE_MAP_MASK; i < range_end; i += BLOCK_RANGE_SIZE)
-      block_range_map[i].erase(&mutable_block);
+    for (u64 i = range_start & BLOCK_RANGE_MAP_MASK; i < range_end; i += BLOCK_RANGE_SIZE)
+      block_range_map[static_cast<u32>(i)].erase(&mutable_block);
   }
 
   DestroyBlock(mutable_block);

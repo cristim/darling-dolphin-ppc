@@ -62,7 +62,8 @@ static_assert(std::is_standard_layout_v<JitBlockData>, "JitBlockData must have a
 // address.
 struct JitBlock : public JitBlockData
 {
-  bool OverlapsPhysicalRange(u32 address, u32 length) const;
+  // [address, end) shares a byte with the block. `end` is 64 bits so that a range may end at 4 GiB.
+  bool OverlapsPhysicalRange(u32 address, u64 end) const;
 
   // Information about exits to a known address from this block.
   // This is used to implement block linking.
@@ -78,8 +79,9 @@ struct JitBlock : public JitBlockData
   };
   std::vector<LinkData> linkData;
 
-  // This set stores all physical addresses of all occupied instructions.
-  Common::RangeSet<u32> physical_addresses;
+  // This set stores all physical addresses of all occupied instructions. 64 bits, because the
+  // range of the last word of the address space ends at 4 GiB.
+  Common::RangeSet<u64> physical_addresses;
 };
 
 typedef void (*CompiledCode)();
@@ -116,7 +118,9 @@ public:
   // assembly version.)
   const u8* Dispatch();
 
-  void InvalidateICache(u32 address, u32 length, bool forced);
+  // Drops the blocks that share a byte with [address, address + length). The part of the range
+  // past 4 GiB is ignored, so (0, 0xffffffff) covers every instruction.
+  void InvalidateICache(u32 address, u32 length);
   void InvalidateICacheLine(u32 address);
   void ErasePhysicalRange(u32 address, u32 length);
   void EraseSingleBlock(const JitBlock& block);
@@ -135,7 +139,6 @@ private:
   void LinkBlockExits(JitBlock& block);
   void LinkBlock(JitBlock& block);
   void UnlinkBlock(const JitBlock& block);
-  void InvalidateICacheInternal(u32 physical_address, u32 address, u32 length, bool forced);
 
   JitBlock* MoveBlockIntoFastCache(u32 em_address, CPUEmuFeatureFlags feature_flags);
 

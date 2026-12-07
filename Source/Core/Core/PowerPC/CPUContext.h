@@ -47,7 +47,8 @@ public:
   void SingleStep();
 
   // Drops every translated block, or those of [address, address + length), at any depth of nested
-  // runs. The interpreter has none. The range may not reach the top of the address space.
+  // runs. The interpreter has none. The part of the range past 4 GiB is ignored, so the last page
+  // can be dropped, and (0, 0xffffffff) covers every instruction.
   // SystemCall and Exception are called from the run loop, so either may call both. TimeBase and
   // InvalidateInstructionCache run inside a block: ClearCache aborts there, and InvalidateCode is
   // allowed because it only poisons the entry of a block.

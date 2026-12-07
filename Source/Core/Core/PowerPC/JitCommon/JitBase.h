@@ -179,6 +179,14 @@ public:
   static const u8* Dispatch(JitBase& jit);
   virtual JitBaseBlockCache* GetBlockCache() = 0;
 
+  // icbi: drops the blocks of the 32-byte cache line at `address` from this context. Called from
+  // inside a block, whose code space stays untouched until the next compile, and the block ends
+  // right after the icbi (FL_ENDBLOCK). Static, so that a JIT can call it as a plain function.
+  static void InvalidateICacheLineFromJIT(JitBase& jit, u32 address)
+  {
+    jit.GetBlockCache()->InvalidateICacheLine(address);
+  }
+
   virtual void Jit(u32 em_address) = 0;
 
   virtual void EraseSingleBlock(const JitBlock& block) = 0;

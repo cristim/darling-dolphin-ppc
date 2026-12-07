@@ -72,10 +72,12 @@ private:
 
   struct EndBlockOperands;
   struct InterpretOperands;
+  struct IcbiOperands;
   struct WriteBrokenBlockNPCOperands;
 
   static s32 EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands& operands);
   static s32 Interpret(PowerPC::PowerPCState& ppc_state, const InterpretOperands& operands);
+  static s32 Icbi(PowerPC::PowerPCState& ppc_state, const IcbiOperands& operands);
   static s32 WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                  const WriteBrokenBlockNPCOperands& operands);
 
@@ -98,6 +100,13 @@ struct CachedInterpreter::InterpretOperands
   // The cycles of the block up to and including this instruction, charged if it raises
   u32 downcount;
   u32 : 32;
+};
+
+// icbi drops its own cache line first, then runs the interpreter's op, which tells the host
+struct CachedInterpreter::IcbiOperands
+{
+  CachedInterpreter& jit;
+  InterpretOperands interpret;
 };
 
 struct CachedInterpreter::WriteBrokenBlockNPCOperands

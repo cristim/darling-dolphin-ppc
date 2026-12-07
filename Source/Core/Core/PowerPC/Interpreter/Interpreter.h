@@ -16,6 +16,9 @@ class MMU;
 struct PowerPCState;
 }  // namespace PowerPC
 
+// rA|0 + rB, the address of the indexed loads, stores and cache instructions
+u32 Helper_Get_EA_X(const PowerPC::PowerPCState& ppcs, UGeckoInstruction inst);
+
 // One interpreter per guest thread: it runs the thread's PowerPCState on the calling host thread.
 class Interpreter
 {

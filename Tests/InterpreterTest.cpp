@@ -105,6 +105,7 @@ constexpr u32 stwbrx(u32 rs, u32 ra, u32 rb) { return X(662, rs, ra, rb); }
 constexpr u32 lwarx(u32 rd, u32 ra, u32 rb) { return X(20, rd, ra, rb); }
 constexpr u32 stwcx(u32 rs, u32 ra, u32 rb) { return X(150, rs, ra, rb, true); }
 constexpr u32 dcbz(u32 ra, u32 rb) { return X(1014, 0, ra, rb); }
+constexpr u32 icbi(u32 ra, u32 rb) { return X(982, 0, ra, rb); }
 constexpr u32 mfspr(u32 rd, u32 spr) { return X(339, rd, 0, 0) | SPRField(spr); }
 constexpr u32 mtspr(u32 spr, u32 rs) { return X(467, rs, 0, 0) | SPRField(spr); }
 constexpr u32 mftb(u32 rd, u32 tbr) { return X(371, rd, 0, 0) | SPRField(tbr); }
@@ -176,8 +177,16 @@ public:
 
   u64 TimeBase() override { return 0x0000000123456789ull; }
 
+  void InvalidateInstructionCache(u32 address) override
+  {
+    icbis++;
+    icbi_address = address;
+  }
+
   PowerPC::CPUContext* context = nullptr;
   u32 stop_pc = 0;
+  int icbis = 0;
+  u32 icbi_address = 0;
   int syscalls = 0;
   u32 last_sc = 0;
   u32 last_r0 = 0;
@@ -194,9 +203,12 @@ public:
 
 struct Machine
 {
-  Machine()
-      : memory(MEMORY_SIZE), context(reinterpret_cast<uintptr_t>(memory.data()), g_core),
-        state(context.GetPPCState()), mmu(context.GetMMU())
+  // The memory is the guest's [top - MEMORY_SIZE, top); top 0 is the end of the address space. Code
+  // starts at `code`.
+  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE)
+      : memory(MEMORY_SIZE),
+        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core),
+        state(context.GetPPCState()), mmu(context.GetMMU()), code_start(code)
   {
     Init();
   }
@@ -217,25 +229,25 @@ struct Machine
   void Run(const std::vector<u32>& code, int max_steps = 10000)
   {
     Load(code);
-    CHECK_EQ(RunLoaded(code.size(), max_steps), CODE + u32(code.size()) * 4);
+    CHECK_EQ(RunLoaded(code.size(), max_steps), code_start + u32(code.size()) * 4);
   }
 
   // Writes `code` and an sc after it, which ends RunLoaded. A cached core has translated what was
   // there before.
   void Load(const std::vector<u32>& code)
   {
-    context.InvalidateCode(CODE, u32(code.size() + 1) * 4);
+    context.InvalidateCode(code_start, u32(code.size() + 1) * 4);
     for (size_t i = 0; i < code.size(); i++)
-      mmu.Write<u32>(code[i], CODE + u32(i) * 4);
-    mmu.Write<u32>(SC, CODE + u32(code.size()) * 4);
+      mmu.Write<u32>(code[i], code_start + u32(i) * 4);
+    mmu.Write<u32>(SC, code_start + u32(code.size()) * 4);
   }
 
   // Runs from CODE until pc reaches the end of `length` instructions (a core that counts blocks
   // may run on a little past `max_steps`)
   u32 RunLoaded(size_t length, int max_steps)
   {
-    state.pc = CODE;
-    host.stop_pc = CODE + u32(length) * 4;
+    state.pc = code_start;
+    host.stop_pc = code_start + u32(length) * 4;
     CHECK_EQ(context.Run(host, max_steps) == PowerPC::RunEnd::Stop, true);
     return state.pc;
   }
@@ -245,6 +257,7 @@ struct Machine
   PowerPC::PowerPCState& state;
   PowerPC::MMU& mmu;
   TestHost host;
+  u32 code_start = CODE;
 };
 
 void TestIntegerArithmetic()
@@ -1095,6 +1108,154 @@ void TestTimeBaseInBlock()
   }
 }
 
+// Calls the function at `function` (it returns with blr) and returns its r3. The sc at `end` ends
+// the run, as RunLoaded's does.
+u32 CallFunction(Machine& m, u32 function)
+{
+  constexpr u32 end = CODE + 0x200;
+  m.mmu.Write<u32>(SC, end);
+  m.state.pc = function;
+  m.state.spr[SPR_LR] = end;
+  m.state.gpr[3] = 0;
+  m.host.stop_pc = end;
+  CHECK_EQ(m.context.Run(m.host, 1000) == PowerPC::RunEnd::Stop, true);
+  return m.state.gpr[3];
+}
+
+// Guest code that stores a new first word over a function and icbis its address, with the address
+// as rA|0 + rB in two ways, runs the new word, not the translated old one. The host sees each icbi.
+void TestIcbi()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;  // the start of a cache line
+  Machine m;
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+
+  for (const bool with_ra : {false, true})
+  {
+    const u32 value = with_ra ? 3 : 2;
+    const u32 word = li(3, value);
+    // The address is r6, or r8 + r7 with r8 = CODE
+    m.Run({addis(4, 0, s32(word >> 16)), addi(4, 4, s32(word & 0xffff)), li(6, FUNCTION + 28),
+           li(8, CODE), li(7, FUNCTION + 28 - CODE), stw(4, -28, 6),
+           with_ra ? icbi(8, 7) : icbi(0, 6)});
+    CHECK_EQ(m.host.icbis, with_ra ? 2 : 1);
+    CHECK_EQ(m.host.icbi_address, FUNCTION + 28);
+    CHECK_EQ(CallFunction(m, FUNCTION), value);
+  }
+}
+
+// A block that rewrites its own first word and icbis it: the first call returns the old result, the
+// rest the new one. The block that invalidated itself runs on to its end.
+void TestIcbiSelf()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(stw(4, 0, 6), FUNCTION + 4);
+  m.mmu.Write<u32>(icbi(0, 6), FUNCTION + 8);
+  m.mmu.Write<u32>(BLR, FUNCTION + 12);
+  for (const u32 expect : {1u, 2u, 2u})
+  {
+    m.state.gpr[4] = li(3, 2);
+    m.state.gpr[6] = FUNCTION;
+    CHECK_EQ(CallFunction(m, FUNCTION), expect);
+  }
+}
+
+// The code a host changes and invalidates (the mmap and mprotect hooks do this) is translated again.
+void TestHostInvalidateCode()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+  m.mmu.Write<u32>(li(3, 2), FUNCTION);
+  m.context.InvalidateCode(FUNCTION, 4);
+  CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+}
+
+// A mapping that is unmapped and mapped again at the same address with other code, and invalidated,
+// runs the other code.
+void TestRemappedCode()
+{
+  void* const memory = mmap(nullptr, MEMORY_SIZE, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK_EQ(memory != MAP_FAILED, true);
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  TestHost host;
+  host.context = &context;
+  context.SetHost(&host);
+
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 END = CODE + 0x200;
+  for (u32 value = 1; value <= 2; value++)
+  {
+    if (value == 2)
+    {
+      CHECK_EQ(munmap(memory, MEMORY_SIZE), 0);
+      CHECK_EQ(mmap(memory, MEMORY_SIZE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == memory,
+               true);
+      context.InvalidateCode(0, MEMORY_SIZE);
+    }
+    context.GetMMU().Write<u32>(li(3, value), FUNCTION);
+    context.GetMMU().Write<u32>(BLR, FUNCTION + 4);
+    context.GetMMU().Write<u32>(SC, END);
+    context.GetPPCState().pc = FUNCTION;
+    context.GetPPCState().spr[SPR_LR] = END;
+    host.stop_pc = END;
+    CHECK_EQ(context.Run(host, 1000) == PowerPC::RunEnd::Stop, true);
+    CHECK_EQ(context.GetPPCState().gpr[3], value);
+  }
+  munmap(memory, MEMORY_SIZE);
+}
+
+// Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
+// last page (the commpage is at 0xffff8000) and a block whose last word is 0xfffffffc.
+void TestTopOfAddressSpace()
+{
+  constexpr u32 PAGE = 0xffff8000;
+  constexpr u32 LAST = 0xfffffff8;
+  constexpr u32 RETURN_TO = 0xffff1000;
+  constexpr u32 OTHER = 0xffff1100;
+  Machine m(0, 0xffff2000);
+  m.mmu.Write<u32>(SC, RETURN_TO);
+  m.mmu.Write<u32>(b(0), RETURN_TO + 4);  // a stale run spins here, until its budget ends
+  m.mmu.Write<u32>(SC, OTHER);
+
+  // Runs from `from` with the return address RETURN_TO until the sc at `stop`
+  const auto call = [&](u32 from, u32 stop)
+  {
+    m.state.pc = from;
+    m.state.spr[SPR_LR] = RETURN_TO;
+    m.host.stop_pc = stop;
+    CHECK_EQ(m.context.Run(m.host, 1000) == PowerPC::RunEnd::Stop, true);
+    CHECK_EQ(m.state.pc, stop);
+  };
+
+  m.mmu.Write<u32>(li(3, 1), PAGE);
+  m.mmu.Write<u32>(BLR, PAGE + 4);
+  call(PAGE, RETURN_TO);
+  CHECK_EQ(m.state.gpr[3], 1u);
+  m.mmu.Write<u32>(li(3, 2), PAGE);
+  m.context.InvalidateCode(PAGE, 0x8000);
+  call(PAGE, RETURN_TO);
+  CHECK_EQ(m.state.gpr[3], 2u);
+
+  // The last word changes from blr to bctr, and only that word is invalidated
+  m.mmu.Write<u32>(li(4, 1), LAST);
+  m.mmu.Write<u32>(BLR, LAST + 4);
+  call(LAST, RETURN_TO);
+  CHECK_EQ(m.state.gpr[4], 1u);
+  m.mmu.Write<u32>(0x4e800420, LAST + 4);
+  m.context.InvalidateCode(LAST + 4, 4);
+  m.state.spr[SPR_CTR] = OTHER;
+  call(LAST, OTHER);
+}
+
 void TestCoreSelection()
 {
   using PowerPC::CoreType;
@@ -1177,6 +1338,11 @@ int main()
       {"NestedBudget", TestNestedBudget},
       {"CPUContext", TestCPUContext},
       {"TimeBaseInBlock", TestTimeBaseInBlock},
+      {"TopOfAddressSpace", TestTopOfAddressSpace},
+      {"Icbi", TestIcbi},
+      {"IcbiSelf", TestIcbiSelf},
+      {"HostInvalidateCode", TestHostInvalidateCode},
+      {"RemappedCode", TestRemappedCode},
   };
   for (const PowerPC::CoreType core :
        {PowerPC::CoreType::Interpreter, PowerPC::CoreType::CachedInterpreter})

@@ -126,7 +126,8 @@ struct CodeBlock
   BitSet32 m_gpr_inputs;
 
   // Which memory locations are occupied by this block.
-  Common::RangeSet<u32> m_physical_addresses;
+  // 64 bits: the range of the word at 0xfffffffc ends at 4 GiB.
+  Common::RangeSet<u64> m_physical_addresses;
 };
 
 class PPCAnalyzer
