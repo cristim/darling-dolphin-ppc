@@ -26,6 +26,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
 #include "Common/MsgHandler.h"
+#include "Core/PowerPC/CodeInvalidation.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/CodeProtection.h"
@@ -131,6 +132,8 @@ constexpr u32 bc(u32 bo, u32 bi, s32 offset)
   return (16u << 26) | (bo << 21) | (bi << 16) | (u32(offset) & 0xfffc);
 }
 constexpr u32 bge(s32 offset) { return bc(4, 0, offset); }
+constexpr u32 beq(s32 offset) { return bc(12, 2, offset); }
+constexpr u32 sync() { return X(598, 0, 0, 0); }
 constexpr u32 cmpw(u32 crf, u32 ra, u32 rb) { return X(0, crf << 2, ra, rb); }
 constexpr u32 isync() { return (19u << 26) | (150 << 1); }
 constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
@@ -1437,7 +1440,7 @@ void TestVerifiedCode()
 // and the sc at CODE + 0x200 that ends the run (on the first page).
 void TestUnverifiedCode()
 {
-  if (!Cached())
+  if (!BlockBased())
     return;
   constexpr int RX = PROT_READ | PROT_EXEC;
   constexpr int RWX = PROT_READ | PROT_WRITE | PROT_EXEC;
@@ -1484,7 +1487,7 @@ void TestUnverifiedCode()
 // a count far past the budget instead of hanging.
 void TestVerifyRaceBudget()
 {
-  if (!Cached())
+  if (!BlockBased())
     return;
   constexpr int BUDGET = 1000;
   Machine m;
@@ -1625,6 +1628,179 @@ void TestCollidingBlocks()
   CHECK_EQ(context.GetBlockCount(), BlockBased() ? size_t{2} : size_t{0});
 }
 
+// Another thread's rewrite of code this thread has translated runs after this thread's isync. The
+// reader calls a function, tells the writer, and waits for the writer's flag. The writer, once told,
+// rewrites the function's first word, invalidates it (an icbi, or the host's InvalidateCode as the
+// loader's hooks do), and sets the flag. The reader's isync, then a call to the function, run the
+// new word. The code pages are reported read-only, so that no block verifies its words and only the
+// invalidation can drop one.
+void TestCrossThreadRewrite()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 READER = 0x2000;
+  constexpr u32 READY = DATA;
+  constexpr u32 FLAG = DATA + 4;
+  const auto word = [](Machine& m, u32 address) {
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(m.mmu.HostAddress(address)));
+  };
+
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_READ | PROT_EXEC);
+  for (const bool with_icbi : {true, false})
+  {
+    Machine writer;
+    Machine reader(writer);
+    reader.code_start = READER;
+    writer.mmu.Write<u32>(li(3, 1), FUNCTION);
+    writer.mmu.Write<u32>(BLR, FUNCTION + 4);
+    const u32 new_word = li(3, 2);
+    // The reader's r10 is the first call's result, and r3 the second's
+    const std::vector<u32> reader_code = {
+        bl(FUNCTION - READER),
+        addi(10, 3, 0),
+        li(8, DATA),
+        li(4, 1),
+        stw(4, 0, 8),  // READY
+        lwz(4, 4, 8),  // loop: FLAG
+        cmpwi(0, 4, 0),
+        beq(-8),
+        isync(),
+        bl(FUNCTION - (READER + 9 * 4)),
+    };
+    reader.Load(reader_code);
+    writer.Load({addis(4, 0, s32(new_word >> 16)), addi(4, 4, s32(new_word & 0xffff)),
+                 li(6, FUNCTION), stw(4, 0, 6), icbi(0, 6), sync(), li(7, 1), li(8, DATA),
+                 stw(7, 4, 8)});
+
+    u32 reader_end = 0;
+    std::thread reader_thread([&] { reader_end = reader.RunLoaded(reader_code.size(), 1 << 30); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (word(reader, READY).load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    CHECK_EQ(word(reader, READY).load(std::memory_order_acquire) != 0, true);
+
+    if (with_icbi)
+    {
+      writer.RunLoaded(9, 1000);
+    }
+    else
+    {
+      writer.mmu.Write<u32>(new_word, FUNCTION);
+      writer.context.InvalidateCode(FUNCTION, 4);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      word(writer, FLAG).store(std::byteswap(u32{1}), std::memory_order_relaxed);
+    }
+    reader_thread.join();
+    CHECK_EQ(reader_end, READER + u32(reader_code.size()) * 4);
+    CHECK_EQ(reader.state.gpr[10], 1u);
+    CHECK_EQ(reader.state.gpr[3], 2u);
+  }
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_NONE);
+}
+
+// Threads that make a context, run on it and end, while another thread invalidates: no context stays
+// registered, and every run sees the function.
+void TestContextsComeAndGo()
+{
+  if (!BlockBased())
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr int THREADS = 100;
+  Machine invalidator;
+  invalidator.mmu.Write<u32>(li(3, 1), FUNCTION);
+  invalidator.mmu.Write<u32>(BLR, FUNCTION + 4);
+  const size_t registered = PowerPC::InvalidationQueue::RegisteredCount();
+
+  for (int i = 0; i < THREADS; i++)
+  {
+    std::atomic<bool> ended{false};
+    u32 result = 0;
+    std::thread worker([&] {
+      // Set after the context is gone, so that the invalidations overlap its destruction
+      struct Ended
+      {
+        std::atomic<bool>& flag;
+        ~Ended() { flag = true; }
+      } on_exit{ended};
+      Machine m(invalidator);
+      result = CallFunction(m, FUNCTION);
+    });
+    while (!ended)
+    {
+      invalidator.context.InvalidateCode(FUNCTION, 4);
+      std::this_thread::yield();
+    }
+    worker.join();
+    CHECK_EQ(result, 1u);
+  }
+  CHECK_EQ(PowerPC::InvalidationQueue::RegisteredCount(), registered);
+}
+
+// A fork's child, with another thread's context left behind, invalidates and runs the new code
+void TestForkInvalidate()
+{
+  if (!BlockBased())
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+
+  std::atomic<bool> other_ready{false};
+  std::atomic<bool> release{false};
+  std::thread other([&] {
+    Machine other_machine(m);
+    other_ready = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!release && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+  });
+  while (!other_ready)
+    std::this_thread::yield();
+
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    alarm(10);
+    m.mmu.Write<u32>(li(3, 2), FUNCTION);
+    m.context.InvalidateCode(FUNCTION, 4);
+    _exit(CallFunction(m, FUNCTION) == 2u ? 0 : 1);
+  }
+  int status = 0;
+  CHECK_EQ(waitpid(pid, &status, 0), pid);
+  CHECK_EQ(WIFEXITED(status) && WEXITSTATUS(status) == 0, true);
+  release = true;
+  other.join();
+}
+
+// A context that is not run while others queue more invalidations than its queue holds drops every
+// block, not only the ones in the ranges it saw. The function is outside all of them. The code pages
+// are reported read-only, so no block verifies its words.
+void TestInvalidationOverflow()
+{
+  if (!BlockBased())
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_READ | PROT_EXEC);
+  Machine invalidator;
+  Machine m(invalidator);
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+  m.mmu.Write<u32>(li(3, 2), FUNCTION);
+
+  // Fewer than the queue holds, and elsewhere: the translated function stays
+  for (u32 i = 0; i < PowerPC::InvalidationQueue::MAX_RANGES; i++)
+    invalidator.context.InvalidateCode(0x20000 + i * 64, 32);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+
+  for (u32 i = 0; i <= PowerPC::InvalidationQueue::MAX_RANGES; i++)
+    invalidator.context.InvalidateCode(0x20000 + i * 64, 32);
+  CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+}
+
 // Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
 // last page (the commpage is at 0xffff8000) and a block whose last word is 0xfffffffc.
 void TestTopOfAddressSpace()
@@ -1759,6 +1935,10 @@ int main()
       {"IcbiSelf", TestIcbiSelf},
       {"HostInvalidateCode", TestHostInvalidateCode},
       {"RemappedCode", TestRemappedCode},
+      {"CrossThreadRewrite", TestCrossThreadRewrite},
+      {"ContextsComeAndGo", TestContextsComeAndGo},
+      {"ForkInvalidate", TestForkInvalidate},
+      {"InvalidationOverflow", TestInvalidationOverflow},
       {"VerifiedCode", TestVerifiedCode},
       {"UnverifiedCode", TestUnverifiedCode},
       {"UnmappedCode", TestUnmappedCode},

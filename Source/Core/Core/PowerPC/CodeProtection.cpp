@@ -10,6 +10,8 @@
 
 #include <sys/mman.h>
 
+#include "Core/PowerPC/CodeInvalidation.h"
+
 namespace PowerPC
 {
 namespace
@@ -27,9 +29,9 @@ constexpr u32 PAGES_PER_WORD = 32 / STATE_BITS;
 constexpr u64 PAGE_COUNT = u64{1} << (32 - PAGE_SHIFT);
 
 // 2 bits for each of the 1M pages: 256 KiB, all unknown. Readers use relaxed loads; writers hold
-// the mutex, so two of them never lose each other's bits of a shared word.
+// CodeLock(), so two of them never lose each other's bits of a shared word, and a fork never lands
+// in the middle of one.
 std::array<std::atomic<u32>, PAGE_COUNT / PAGES_PER_WORD> s_pages;
-std::mutex s_write_mutex;
 }  // namespace
 
 void ProtectCode(u32 address, u32 length, int prot)
@@ -41,7 +43,7 @@ void ProtectCode(u32 address, u32 length, int prot)
   const u64 first = address >> PAGE_SHIFT;
   const u64 end = std::min(((u64{address} + length - 1) >> PAGE_SHIFT) + 1, PAGE_COUNT);
 
-  std::lock_guard lock(s_write_mutex);
+  std::lock_guard lock(CodeLock());
   for (u64 page = first; page < end; page++)
   {
     const u32 shift = (page % PAGES_PER_WORD) * STATE_BITS;

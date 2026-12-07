@@ -13,6 +13,7 @@
 #include "Common/CommonTypes.h"
 #include "Core/MachineContext.h"
 #include "Core/PowerPC/CPUCoreBase.h"
+#include "Core/PowerPC/CodeInvalidation.h"
 #include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitAsmCommon.h"
@@ -208,13 +209,25 @@ public:
   static const u8* Dispatch(JitBase& jit);
   virtual JitBaseBlockCache* GetBlockCache() = 0;
 
-  // icbi: drops the blocks of the 32-byte cache line at `address` from this context. Called from
-  // inside a block, whose code space stays untouched until the next compile, and the block ends
-  // right after the icbi (FL_ENDBLOCK). Static, so that a JIT can call it as a plain function.
+  // Drops the blocks that share a byte with the range: from this context's cache at once, and from
+  // every other context's at its next poll (DrainInvalidations). Call it on this context's thread,
+  // after the new code is written and, for a page that becomes writable, after ProtectCode. Like the
+  // drain, it is allowed inside a block, whose code space stays untouched until the next compile.
+  void InvalidateCode(u32 address, u32 length);
+
+  // icbi: InvalidateCode of the 32-byte cache line at `address`. The block ends right after the icbi
+  // (FL_ENDBLOCK). Static, so that a JIT can call it as a plain function.
   static void InvalidateICacheLineFromJIT(JitBase& jit, u32 address)
   {
-    jit.GetBlockCache()->InvalidateICacheLine(address);
+    jit.InvalidateCode(address & ~0x1fu, 32);
   }
+
+  // True if other threads queued invalidations since the last drain. The poll of a dispatcher, the
+  // downcount refill and isync: plan section 3 (isync needs an acquire fence before it).
+  bool HasPendingInvalidations() const { return m_invalidations.Pending(); }
+  // Applies the queued invalidations to this context's cache, on its thread. A plain static
+  // function, so that emitted code can call it when the flag is set.
+  static void DrainInvalidations(JitBase& jit);
 
   virtual void Jit(u32 em_address) = 0;
 
@@ -252,6 +265,7 @@ public:
   PowerPC::MMU& m_mmu;
 
 private:
+  PowerPC::InvalidationQueue m_invalidations;
   PowerPC::TranslationCounts m_translation_counts;
   // The thread this context runs on (plan section 3: one context per host thread).
   const std::thread::id m_thread = std::this_thread::get_id();
