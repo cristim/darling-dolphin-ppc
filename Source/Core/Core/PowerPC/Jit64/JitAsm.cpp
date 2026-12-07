@@ -9,13 +9,8 @@
 #include "Common/CommonTypes.h"
 #include "Common/x64ABI.h"
 #include "Common/x64Emitter.h"
-#include "Core/Config/MainSettings.h"
-#include "Core/CoreTiming.h"
-#include "Core/HW/CPU.h"
-#include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Jit64/Jit.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
-#include "Core/System.h"
 
 using namespace Gen;
 
@@ -30,22 +25,12 @@ void Jit64AsmRoutineManager::Init()
   WriteProtect(true);
 }
 
-void Jit64AsmRoutineManager::Regenerate()
-{
-  UnWriteProtect(false);
-  ResetCodePtr();
-  Generate();
-  WriteProtect(true);
-}
-
 // PLAN: no more block numbers - crazy opcodes just contain offset within
 // dynarec buffer
 // At this offset - 4, there is an int specifying the block number.
 
 void Jit64AsmRoutineManager::Generate()
 {
-  const bool enable_debugging = Config::IsDebuggingEnabled();
-
   enter_code = AlignCode16();
   // We need to own the beginning of RSP, so we do an extra stack adjustment
   // for the shadow region before calls in this function.  This call will
@@ -65,16 +50,12 @@ void Jit64AsmRoutineManager::Generate()
 
   const u8* outerLoop = GetCodePtr();
   ABI_PushRegistersAndAdjustStack({}, 0);
-  ABI_CallFunction(CoreTiming::GlobalAdvance);
   ABI_PopRegistersAndAdjustStack({}, 0);
 
   // When we've just entered the jit we need to update the membase
-  // GlobalAdvance also checks exceptions after which we need to
-  // update the membase so it makes sense to do this here.
   MOV(64, R(RMEM), PPCSTATE(mem_ptr));
 
   // skip the sync and compare first time
-  FixupBranch skipToRealDispatch = J(enable_debugging ? Jump::Near : Jump::Short);
 
   dispatcher_mispredicted_blr = GetCodePtr();
   AND(32, PPCSTATE(pc), Imm32(0xFFFFFFFC));
@@ -91,107 +72,34 @@ void Jit64AsmRoutineManager::Generate()
 
   dispatcher_no_timing_check = GetCodePtr();
 
-  auto& system = m_jit.m_system;
-
   SetJumpTarget(skipToRealDispatch);
 
   dispatcher_no_check = GetCodePtr();
 
   // The following is a translation of JitBaseBlockCache::Dispatch into assembly.
-  const bool assembly_dispatcher = true;
-  if (assembly_dispatcher)
   {
-    if (m_jit.GetBlockCache()->GetEntryPoints())
     {
-      MOV(32, R(RSCRATCH2), PPCSTATE(feature_flags));
-      SHL(64, R(RSCRATCH2), Imm8(32));
-
-      MOV(32, R(RSCRATCH_EXTRA), PPCSTATE(pc));
-      OR(64, R(RSCRATCH_EXTRA), R(RSCRATCH2));
-
-      u64 icache = reinterpret_cast<u64>(m_jit.GetBlockCache()->GetEntryPoints());
-      MOV(64, R(RSCRATCH2), Imm64(icache));
-      // The entry points map is indexed by ((feature_flags << 30) | (pc >> 2)).
-      // The map contains 8-byte pointers and that means we need to shift feature_flags
-      // left by 33 bits and pc left by 1 bit to get the correct offset in the map.
-      MOV(64, R(RSCRATCH), MComplex(RSCRATCH2, RSCRATCH_EXTRA, SCALE_2, 0));
     }
     else
     {
-      // Fast block number lookup.
-      // ((PC >> 2) & mask) * sizeof(JitBlock*) = (PC & (mask << 2)) * 2
-      MOV(32, R(RSCRATCH), PPCSTATE(pc));
-      // Keep a copy for later.
-      MOV(32, R(RSCRATCH_EXTRA), R(RSCRATCH));
-      u64 icache = reinterpret_cast<u64>(m_jit.GetBlockCache()->GetFastBlockMapFallback());
-      AND(32, R(RSCRATCH), Imm32(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_MASK << 2));
-      if (icache <= INT_MAX)
-      {
-        MOV(64, R(RSCRATCH), MScaled(RSCRATCH, SCALE_2, static_cast<s32>(icache)));
-      }
-      else
-      {
-        MOV(64, R(RSCRATCH2), Imm64(icache));
-        MOV(64, R(RSCRATCH), MComplex(RSCRATCH2, RSCRATCH, SCALE_2, 0));
-      }
     }
 
     // Check if we found a block.
     TEST(64, R(RSCRATCH), R(RSCRATCH));
     FixupBranch not_found = J_CC(CC_Z);
-    FixupBranch state_mismatch;
 
-    if (!m_jit.GetBlockCache()->GetEntryPoints())
-    {
-      // Check block.feature_flags.
-      MOV(32, R(RSCRATCH2), PPCSTATE(feature_flags));
-      // Also check the block.effectiveAddress. RSCRATCH_EXTRA still has the PC.
-      SHL(64, R(RSCRATCH_EXTRA), Imm8(32));
-      OR(64, R(RSCRATCH2), R(RSCRATCH_EXTRA));
 
-      static_assert(offsetof(JitBlockData, feature_flags) + 4 ==
-                    offsetof(JitBlockData, effectiveAddress));
 
-      CMP(64, R(RSCRATCH2),
-          MDisp(RSCRATCH, static_cast<s32>(offsetof(JitBlockData, feature_flags))));
 
-      state_mismatch = J_CC(CC_NE);
-      // Success; branch to the block we found.
-      JMPptr(MDisp(RSCRATCH, static_cast<s32>(offsetof(JitBlockData, normalEntry))));
-    }
-    else
-    {
-      // Success; branch to the block we found.
-      JMPptr(R(RSCRATCH));
-    }
 
     SetJumpTarget(not_found);
-    if (!m_jit.GetBlockCache()->GetEntryPoints())
-    {
-      SetJumpTarget(state_mismatch);
-    }
 
     // Failure, fallback to the C++ dispatcher for calling the JIT.
   }
 
-  // There is no point in calling the dispatcher in the fast lookup table
-  // case, since the assembly dispatcher would already have found a block.
-  if (!assembly_dispatcher || !m_jit.GetBlockCache()->GetEntryPoints())
-  {
-    // Ok, no block, let's call the slow dispatcher
-    ABI_PushRegistersAndAdjustStack({}, 0);
-    MOV(64, R(ABI_PARAM1), Imm64(reinterpret_cast<u64>(&m_jit)));
-    ABI_CallFunction(JitBase::Dispatch);
-    ABI_PopRegistersAndAdjustStack({}, 0);
 
-    TEST(64, R(ABI_RETURN), R(ABI_RETURN));
-    FixupBranch no_block_available = J_CC(CC_Z);
 
-    // Jump to the block
-    JMPptr(R(ABI_RETURN));
 
-    SetJumpTarget(no_block_available);
-  }
 
   // We reset the stack because Jit might clear the code cache.
   // Also if we are in the middle of disabling BLR optimization on windows
@@ -205,23 +113,14 @@ void Jit64AsmRoutineManager::Generate()
   ABI_CallFunction(JitTrampoline);
   ABI_PopRegistersAndAdjustStack({}, 0);
 
-  // If jitting triggered an ISI exception, MSR.DR may have changed
-  MOV(64, R(RMEM), PPCSTATE(mem_ptr));
 
   JMP(dispatcher_no_check);
 
   SetJumpTarget(bail);
   do_timing = GetCodePtr();
 
-  // make sure npc contains the next pc (needed for exception checking in CoreTiming::Advance)
   MOV(32, R(RSCRATCH), PPCSTATE(pc));
   MOV(32, PPCSTATE(npc), R(RSCRATCH));
-
-  // Check the state pointer to see if we are exiting
-  // Gets checked on at the end of every slice
-  MOV(64, R(RSCRATCH), ImmPtr(system.GetCPU().GetStatePtr()));
-  CMP(32, MatR(RSCRATCH), Imm32(std::to_underlying(CPU::State::Running)));
-  J_CC(CC_E, outerLoop);
 
   // Landing pad for drec space
   dispatcher_exit = GetCodePtr();

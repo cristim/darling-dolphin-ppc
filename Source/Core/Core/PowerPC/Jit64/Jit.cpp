@@ -15,15 +15,9 @@
 #endif
 
 #include "Common/CommonTypes.h"
-#include "Common/HostDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Common/x64ABI.h"
-#include "Core/Core.h"
-#include "Core/CoreTiming.h"
-#include "Core/HW/CPU.h"
-#include "Core/HW/Memmap.h"
-#include "Core/Host.h"
 #include "Core/MachineContext.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -34,11 +28,9 @@
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
 #include "Core/PowerPC/Jit64Common/TrampolineCache.h"
 #include "Core/PowerPC/JitCommon/ConstantPropagation.h"
-#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 using namespace Gen;
 using namespace PowerPC;
@@ -111,9 +103,6 @@ using namespace PowerPC;
     and such, but it's currently limited to integer ops only. This can definitely be made better.
 */
 
-Jit64::Jit64(Core::System& system)
-    : JitBase(system), QuantizedMemoryRoutines(*this),
-      m_disassembler(HostDisassembler::Factory(HostDisassembler::Platform::x86_64))
 {
 }
 
@@ -121,159 +110,24 @@ Jit64::~Jit64() = default;
 
 bool Jit64::HandleFault(uintptr_t access_address, SContext* ctx)
 {
-  const uintptr_t stack_guard = reinterpret_cast<uintptr_t>(m_stack_guard);
-  // In the trap region?
-  if (m_enable_blr_optimization && access_address >= stack_guard &&
-      access_address < stack_guard + GUARD_SIZE)
-  {
-    return HandleStackFault();
-  }
-
-  // This generates some fairly heavy trampolines, but it doesn't really hurt.
-  // Only instructions that access I/O will get these, and there won't be that
-  // many of them in a typical program/game.
-
-  auto& memory = m_system.GetMemory();
-
-  if (memory.IsAddressInFastmemArea(reinterpret_cast<u8*>(access_address)))
-  {
-    auto& ppc_state = m_system.GetPPCState();
-    const uintptr_t memory_base = reinterpret_cast<uintptr_t>(
-        ppc_state.msr.DR ? memory.GetLogicalBase() : memory.GetPhysicalBase());
-
-    if (access_address < memory_base || access_address >= memory_base + 0x1'0000'0000)
-    {
-      WARN_LOG_FMT(DYNA_REC,
-                   "Jit64 address calculation overflowed! Please report if this happens a lot. "
-                   "PC {:#018x}, access address {:#018x}, memory base {:#018x}, MSR.DR {}",
-                   ctx->CTX_PC, access_address, memory_base, ppc_state.msr.DR);
-    }
-
-    return BackPatch(ctx);
-  }
-
   return false;
-}
-
-bool Jit64::BackPatch(SContext* ctx)
-{
-  u8* codePtr = reinterpret_cast<u8*>(ctx->CTX_PC);
-
-  if (!IsInSpace(codePtr))
-    return false;  // this will become a regular crash real soon after this
-
-  // Find the block
-  auto block_it = m_back_patch_info.lower_bound(codePtr);
-  if (block_it == m_back_patch_info.end())
-  {
-    PanicAlertFmt("BackPatch: no block returned for address {}", fmt::ptr(codePtr));
-    return false;
-  }
-  // Then find the entry
-  auto entry_it = std::ranges::find_if(block_it->second, [codePtr](auto& entry) {
-    return codePtr < entry.start + entry.len && codePtr >= entry.start;
-  });
-  if (entry_it == block_it->second.end())
-  {
-    PanicAlertFmt("BackPatch: entry for address {} not found in block", fmt::ptr(codePtr));
-    return false;
-  }
-
-  TrampolineInfo& entry = *entry_it;
-
-  // In the trampoline code, we jump back into the block at the beginning
-  // of the next instruction. The next instruction comes immediately
-  // after the backpatched operation, or BACKPATCH_SIZE bytes after the start
-  // of the backpatched operation, whichever comes last. (The JIT inserts NOPs
-  // into the original code if necessary to ensure there is enough space
-  // to insert the backpatch jump.)
-
-  js.generatingTrampoline = true;
-  js.trampolineExceptionHandler = entry.exception_handler_at_loc;
-  js.compilerPC = entry.pc;
-
-  // Generate the trampoline.
-  const u8* trampoline = trampolines.GenerateTrampoline(entry);
-  js.generatingTrampoline = false;
-  js.trampolineExceptionHandler = nullptr;
-
-  // Patch the original memory operation.
-  XEmitter emitter(entry.start, entry.start + entry.len);
-  emitter.JMP(trampoline);
-  // NOPs become dead code
-  const u8* end = entry.start + entry.len;
-  for (const u8* i = emitter.GetCodePtr(); i < end; ++i)
-    emitter.INT3();
-
-  // Rewind time to just before the start of the write block. If we swapped memory
-  // before faulting (eg: the store+swap was not an atomic op like MOVBE), let's
-  // swap it back so that the swap can happen again (this double swap isn't ideal but
-  // only happens the first time we fault).
-  if (entry.nonAtomicSwapStoreSrc != Gen::INVALID_REG)
-  {
-    u64* ptr = ContextRN(ctx, entry.nonAtomicSwapStoreSrc);
-    switch (entry.accessSize << 3)
-    {
-    case 8:
-      // No need to swap a byte
-      break;
-    case 16:
-      *ptr = Common::swap16(static_cast<u16>(*ptr));
-      break;
-    case 32:
-      *ptr = Common::swap32(static_cast<u32>(*ptr));
-      break;
-    case 64:
-      *ptr = Common::swap64(static_cast<u64>(*ptr));
-      break;
-    default:
-      DEBUG_ASSERT(false);
-      break;
-    }
-  }
-
-  // This is special code to undo the LEA in SafeLoadToReg if it clobbered the address
-  // register in the case where reg_value shared the same location as opAddress.
-  if (entry.offsetAddedToAddress)
-  {
-    u64* ptr = ContextRN(ctx, entry.op_arg.GetSimpleReg());
-    *ptr = static_cast<u32>(*ptr - entry.offset);
-  }
-
-  // Delete the entry
-  block_it->second.erase(entry_it);
-  if (block_it->second.empty())
-    m_back_patch_info.erase(block_it);
-
-  ctx->CTX_PC = reinterpret_cast<u64>(trampoline);
-
-  return true;
 }
 
 bool Jit64::Init()
 {
-  if (!CheckValidity())
-    return false;
-
   InitFastmemArena();
 
   RefreshConfig();
 
   EnableBlockLink();
 
-  jo.optimizeGatherPipe = true;
   jo.accurateSinglePrecision = true;
   js.fastmemLoadStore = false;
   js.compilerPC = 0;
 
   const size_t routines_size = asm_routines.CODE_SIZE;
-  const size_t trampolines_size = jo.memcheck ? TRAMPOLINE_CODE_SIZE_MMU : TRAMPOLINE_CODE_SIZE;
-  const size_t farcode_size = jo.memcheck ? FARCODE_SIZE_MMU : FARCODE_SIZE;
   const size_t constpool_size = m_const_pool.CONST_POOL_SIZE;
-  AllocCodeSpace(CODE_SIZE + routines_size + trampolines_size + farcode_size + constpool_size);
   AddChildCodeSpace(&asm_routines, routines_size);
-  AddChildCodeSpace(&trampolines, trampolines_size);
-  AddChildCodeSpace(&m_far_code, farcode_size);
   m_const_pool.Init(AllocChildCodeSpace(constpool_size), constpool_size);
   ResetCodePtr();
 
@@ -312,9 +166,7 @@ void Jit64::ClearCache()
   ClearCodeSpace();
   Clear();
   RefreshConfig();
-  asm_routines.Regenerate();
   ResetFreeMemoryRanges();
-  Host_JitCacheInvalidation();
 }
 
 void Jit64::FreeRanges()
@@ -346,9 +198,6 @@ void Jit64::Shutdown()
 {
   FreeCodeSpace();
 
-  auto& memory = m_system.GetMemory();
-  memory.ShutdownFastmemArena();
-
   blocks.Shutdown();
   m_far_code.Shutdown();
   m_const_pool.Shutdown();
@@ -362,15 +211,9 @@ void Jit64::FallBackToInterpreter(UGeckoInstruction inst)
   fpr.Flush(BitSet32(0xFFFFFFFF), RegCache::FlushMode::Full,
             RegCache::IgnoreDiscardedRegisters::Yes);
 
-  if (js.op->canEndBlock)
-  {
-    MOV(32, PPCSTATE(pc), Imm32(js.compilerPC));
-    MOV(32, PPCSTATE(npc), Imm32(js.compilerPC + 4));
-  }
 
   Interpreter::Instruction instr = Interpreter::GetInterpreterOp(inst);
   ABI_PushRegistersAndAdjustStack({}, 0);
-  ABI_CallFunctionPC(instr, &m_system.GetInterpreter(), inst.hex);
   ABI_PopRegistersAndAdjustStack({}, 0);
 
   // If the instruction wrote to any registers which were marked as discarded,
@@ -381,45 +224,20 @@ void Jit64::FallBackToInterpreter(UGeckoInstruction inst)
   // We must also update constant propagation
   m_constant_propagation.ClearGPRs(js.op->regsOut);
 
-  if (js.op->opinfo->flags & FL_SET_MSR)
-    EmitUpdateMembase();
 
   if (js.op->canEndBlock)
   {
     if (js.isLastInstruction)
     {
-      MOV(32, R(RSCRATCH), PPCSTATE(npc));
-      MOV(32, PPCSTATE(pc), R(RSCRATCH));
-      WriteExceptionExit();
     }
     else
     {
-      MOV(32, R(RSCRATCH), PPCSTATE(npc));
       CMP(32, R(RSCRATCH), Imm32(js.compilerPC + 4));
       FixupBranch c = J_CC(CC_Z);
-      MOV(32, PPCSTATE(pc), R(RSCRATCH));
-      WriteExceptionExit();
       SetJumpTarget(c);
     }
   }
-  else if (ShouldHandleFPExceptionForInstruction(js.op))
-  {
-    TEST(32, PPCSTATE(Exceptions), Imm32(EXCEPTION_PROGRAM));
-    FixupBranch exception = J_CC(CC_NZ, Jump::Near);
 
-    SwitchToFarCode();
-    SetJumpTarget(exception);
-
-    RCForkGuard gpr_guard = gpr.Fork();
-    RCForkGuard fpr_guard = fpr.Fork();
-
-    gpr.Flush();
-    fpr.Flush();
-
-    MOV(32, PPCSTATE(pc), Imm32(js.op->address));
-    WriteExceptionExit();
-    SwitchToNearCode();
-  }
 }
 
 void Jit64::DoNothing(UGeckoInstruction _inst)
@@ -452,68 +270,6 @@ void Jit64::FakeBLCall(u32 after)
 void Jit64::EmitUpdateMembase()
 {
   MOV(64, R(RMEM), PPCSTATE(mem_ptr));
-}
-
-void Jit64::MSRUpdated(const OpArg& msr, X64Reg scratch_reg)
-{
-  ASSERT(!msr.IsSimpleReg(scratch_reg));
-
-  constexpr u32 dr_bit = 1 << UReg_MSR{}.DR.StartBit();
-
-  // Update mem_ptr
-  auto& memory = m_system.GetMemory();
-  if (msr.IsImm())
-  {
-    MOV(64, R(RMEM),
-        ImmPtr(UReg_MSR(msr.Imm32()).DR ? memory.GetLogicalBase() : memory.GetPhysicalBase()));
-  }
-  else
-  {
-    MOV(64, R(RMEM), ImmPtr(memory.GetLogicalBase()));
-    MOV(64, R(scratch_reg), ImmPtr(memory.GetPhysicalBase()));
-    TEST(32, msr, Imm32(dr_bit));
-    CMOVcc(64, RMEM, R(scratch_reg), CC_Z);
-  }
-  MOV(64, PPCSTATE(mem_ptr), R(RMEM));
-
-  // Update feature_flags
-  static_assert(UReg_MSR{}.DR.StartBit() == 4);
-  static_assert(UReg_MSR{}.IR.StartBit() == 5);
-  static_assert(FEATURE_FLAG_MSR_DR == 1 << 0);
-  static_assert(FEATURE_FLAG_MSR_IR == 1 << 1);
-  const u32 other_feature_flags = m_ppc_state.feature_flags & ~0x3;
-  if (msr.IsImm())
-  {
-    MOV(32, PPCSTATE(feature_flags), Imm32(other_feature_flags | ((msr.Imm32() >> 4) & 0x3)));
-  }
-  else
-  {
-    MOV(32, R(scratch_reg), msr);
-    SHR(32, R(scratch_reg), Imm8(4));
-    AND(32, R(scratch_reg), Imm32(0x3));
-    if (other_feature_flags != 0)
-      OR(32, R(scratch_reg), Imm32(other_feature_flags));
-    MOV(32, PPCSTATE(feature_flags), R(scratch_reg));
-  }
-
-  // Call PageTableUpdatedFromJit if needed
-  if (!msr.IsImm() || UReg_MSR(msr.Imm32()).DR)
-  {
-    gpr.Flush();
-    fpr.Flush();
-    FixupBranch dr_unset;
-    if (!msr.IsImm())
-    {
-      TEST(32, msr, Imm32(dr_bit));
-      dr_unset = J_CC(CC_Z);
-    }
-    CMP(8, PPCSTATE(pagetable_update_pending), Imm8(0));
-    FixupBranch update_not_pending = J_CC(CC_E);
-    ABI_CallFunctionP(&PowerPC::MMU::PageTableUpdatedFromJit, &m_system.GetMMU());
-    SetJumpTarget(update_not_pending);
-    if (!msr.IsImm())
-      SetJumpTarget(dr_unset);
-  }
 }
 
 void Jit64::WriteExit(u32 destination, bool bl, u32 after)
@@ -626,65 +382,23 @@ void Jit64::WriteBLRExit()
   RET();
 }
 
-void Jit64::WriteRfiExitDestInRSCRATCH()
 {
-  MOV(32, PPCSTATE(pc), R(RSCRATCH));
-  MOV(32, PPCSTATE(npc), R(RSCRATCH));
-  Cleanup();
-  ABI_PushRegistersAndAdjustStack({}, 0);
-  ABI_CallFunctionP(PowerPC::CheckExceptionsFromJIT, &m_system.GetPowerPC());
-  ABI_PopRegistersAndAdjustStack({}, 0);
-  EmitUpdateMembase();
-  SUB(32, PPCSTATE(downcount), Imm32(js.downcountAmount));
-  JMP(asm_routines.dispatcher);
 }
 
 void Jit64::WriteExceptionExit()
 {
   Cleanup();
-  MOV(32, R(RSCRATCH), PPCSTATE(pc));
-  MOV(32, PPCSTATE(npc), R(RSCRATCH));
-  ABI_PushRegistersAndAdjustStack({}, 0);
-  ABI_CallFunctionP(PowerPC::CheckExceptionsFromJIT, &m_system.GetPowerPC());
-  ABI_PopRegistersAndAdjustStack({}, 0);
-  EmitUpdateMembase();
   SUB(32, PPCSTATE(downcount), Imm32(js.downcountAmount));
-  JMP(asm_routines.dispatcher);
-}
-
-void Jit64::WriteExternalExceptionExit()
-{
-  Cleanup();
-  MOV(32, R(RSCRATCH), PPCSTATE(pc));
-  MOV(32, PPCSTATE(npc), R(RSCRATCH));
-  ABI_PushRegistersAndAdjustStack({}, 0);
-  ABI_CallFunctionP(PowerPC::CheckExternalExceptionsFromJIT, &m_system.GetPowerPC());
-  ABI_PopRegistersAndAdjustStack({}, 0);
-  EmitUpdateMembase();
-  SUB(32, PPCSTATE(downcount), Imm32(js.downcountAmount));
-  JMP(asm_routines.dispatcher);
 }
 
 void Jit64::Run()
 {
-  ProtectStack();
-  m_system.GetJitInterface().UpdateMembase();
 
-  CompiledCode pExecAddr = (CompiledCode)asm_routines.enter_code;
-  pExecAddr();
 
-  UnprotectStack();
 }
 
 void Jit64::SingleStep()
 {
-  ProtectStack();
-  m_system.GetJitInterface().UpdateMembase();
-
-  CompiledCode pExecAddr = (CompiledCode)asm_routines.enter_code;
-  pExecAddr();
-
-  UnprotectStack();
 }
 
 void Jit64::Jit(u32 em_address)
@@ -696,9 +410,7 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 {
   CleanUpAfterStackFault();
 
-  if (trampolines.IsAlmostFull() || SConfig::GetInstance().bJITNoBlockCache)
   {
-    if (!SConfig::GetInstance().bJITNoBlockCache)
     {
       WARN_LOG_FMT(DYNA_REC, "flushing trampoline code cache, please report if this happens a lot");
     }
@@ -715,12 +427,7 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 
   if (code_block.m_memory_exception)
   {
-    // Address of instruction could not be translated
-    m_ppc_state.npc = nextPC;
     m_ppc_state.Exceptions |= EXCEPTION_ISI;
-    m_system.GetPowerPC().CheckExceptions();
-    m_system.GetJitInterface().UpdateMembase();
-    WARN_LOG_FMT(POWERPC, "ISI exception at {:#010x}", nextPC);
     return;
   }
 
@@ -756,7 +463,6 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
         m_back_patch_info.emplace(near_start, m_back_patch_info_temp);
       }
 
-      blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
       return;
     }
   }
@@ -836,7 +542,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     js.fpr_is_store_safe = op.fprIsStoreSafeBeforeInst;
     js.instructionsLeft = (code_block.m_num_instructions - 1) - i;
     const GekkoOPInfo* opinfo = op.opinfo;
-    js.downcountAmount += opinfo->num_cycles;
     js.fastmemLoadStore = false;
     js.fixupExceptionHandler = false;
 
@@ -850,32 +555,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     }
     else
     {
-      if ((opinfo->flags & FL_USE_FPU) && !js.firstFPInstructionFound)
-      {
-        // This instruction uses FPU - needs to add FP exception bailout
-        TEST(32, PPCSTATE(msr), Imm32(1 << 13));  // Test FP enabled bit
-        FixupBranch b1 = J_CC(CC_Z, Jump::Near);
-
-        SwitchToFarCode();
-        SetJumpTarget(b1);
-        {
-          RCForkGuard gpr_guard = gpr.Fork();
-          RCForkGuard fpr_guard = fpr.Fork();
-
-          gpr.Flush();
-          fpr.Flush();
-
-          // If a FPU exception occurs, the exception handler will read
-          // from PC.  Update PC with the latest value in case that happens.
-          MOV(32, PPCSTATE(pc), Imm32(op.address));
-          OR(32, PPCSTATE(Exceptions), Imm32(EXCEPTION_FPU_UNAVAILABLE));
-          WriteExceptionExit();
-        }
-        SwitchToNearCode();
-
-        js.firstFPInstructionFound = true;
-      }
-
       if (bJITRegisterCacheOff)
       {
         gpr.Flush();
@@ -932,43 +611,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       }
 
       js.fpr_is_store_safe = op.fprIsStoreSafeAfterInst;
-
-      if (jo.memcheck && (opinfo->flags & FL_LOADSTORE))
-      {
-        // If we have a fastmem loadstore, we can omit the exception check and let fastmem handle
-        // it.
-        FixupBranch memException;
-        ASSERT_MSG(DYNA_REC, !(js.fastmemLoadStore && js.fixupExceptionHandler),
-                   "Fastmem loadstores shouldn't have exception handler fixups (PC={:x})!",
-                   op.address);
-        if (!js.fastmemLoadStore && !js.fixupExceptionHandler)
-        {
-          TEST(32, PPCSTATE(Exceptions), Imm32(EXCEPTION_DSI));
-          memException = J_CC(CC_NZ, Jump::Near);
-        }
-
-        SwitchToFarCode();
-        if (!js.fastmemLoadStore)
-        {
-          SetJumpTarget(js.fixupExceptionHandler ? js.exceptionHandler : memException);
-        }
-        else
-        {
-          m_back_patch_info_temp.back().exception_handler_at_loc = GetWritableCodePtr();
-        }
-
-        RCForkGuard gpr_guard = gpr.Fork();
-        RCForkGuard fpr_guard = fpr.Fork();
-
-        BitSet32 gpr_revertable = gpr.RegistersRevertable();
-        BitSet32 fpr_revertable = fpr.RegistersRevertable();
-        gpr.Flush(~gpr_revertable);
-        fpr.Flush(~fpr_revertable);
-
-        MOV(32, PPCSTATE(pc), Imm32(op.address));
-        WriteExceptionExit();
-        SwitchToNearCode();
-      }
 
       gpr.Commit();
       fpr.Commit();
@@ -1036,8 +678,6 @@ BitSet32 Jit64::CallerSavedRegistersInUse(BitSet32 additional_registers) const
 void Jit64::EnableBlockLink()
 {
   jo.enableBlocklink = true;
-  if (SConfig::GetInstance().bJITNoBlockLinking)
-    jo.enableBlocklink = false;
 }
 
 void Jit64::EnableOptimization()

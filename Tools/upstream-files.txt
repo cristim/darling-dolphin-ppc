@@ -68,9 +68,7 @@ Source/Core/Core/PowerPC/Jit64Common/FarCodeCache.cpp 0128508b7538fa1193ebac980f
 Source/Core/Core/PowerPC/Jit64Common/FarCodeCache.h 08cfe3f8abca16bf8a162ed46915d885e480fdf4
 Source/Core/Core/PowerPC/Jit64Common/Jit64Constants.h 39e16c7eeab6482ff4e01340ad9890028183fa64
 Source/Core/Core/PowerPC/Jit64Common/Jit64PowerPCState.h 692129e0abb6f4a04eb75a2a6018261cc296d9c4
-Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.h 0caf134eb061f113dd3302a270d4c40ad523db12
 Source/Core/Core/PowerPC/Jit64Common/TrampolineInfo.h c230abe992f0540a748ab34e24b91142f552d247
-Source/Core/Core/PowerPC/Jit64/JitAsm.h 4db3c8f47724470a29825e331e342ddb70da6cfe
 Source/Core/Core/PowerPC/Jit64/Jit_FloatingPoint.cpp 86f9e4917877a644123558f58a46a136b8d68838
 Source/Core/Core/PowerPC/Jit64/RegCache/FPURegCache.cpp b89bf31a32e09a01419c693157cfe09430e22eb1
 Source/Core/Core/PowerPC/Jit64/RegCache/FPURegCache.h 1aa0c0a1a745f1030f157aa94a396be683b817d0

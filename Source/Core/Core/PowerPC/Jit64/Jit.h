@@ -33,7 +33,6 @@
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 
-class HostDisassembler;
 namespace PPCAnalyst
 {
 struct CodeBlock;
@@ -43,7 +42,6 @@ struct CodeOp;
 class Jit64 : public JitBase, public QuantizedMemoryRoutines
 {
 public:
-  explicit Jit64(Core::System& system);
   Jit64(const Jit64&) = delete;
   Jit64(Jit64&&) = delete;
   Jit64& operator=(const Jit64&) = delete;
@@ -54,7 +52,6 @@ public:
   void Shutdown() override;
 
   bool HandleFault(uintptr_t access_address, SContext* ctx) override;
-  bool BackPatch(SContext* ctx);
 
   void EnableOptimization();
   void EnableBlockLink();
@@ -89,15 +86,12 @@ public:
   // Utilities for use by opcodes
 
   void EmitUpdateMembase();
-  void MSRUpdated(const Gen::OpArg& msr, Gen::X64Reg scratch_reg);
   void FakeBLCall(u32 after);
   void WriteExit(u32 destination, bool bl = false, u32 after = 0);
   void JustWriteExit(u32 destination, bool bl, u32 after);
   void WriteExitDestInRSCRATCH(bool bl = false, u32 after = 0);
   void WriteBLRExit();
   void WriteExceptionExit();
-  void WriteExternalExceptionExit();
-  void WriteRfiExitDestInRSCRATCH();
 
   bool Cleanup();
 
@@ -172,8 +166,6 @@ public:
 
   void extsXx(UGeckoInstruction inst);
 
-  void sc(UGeckoInstruction _inst);
-  void rfi(UGeckoInstruction _inst);
 
   void bx(UGeckoInstruction inst);
   void bclrx(UGeckoInstruction _inst);
@@ -182,7 +174,6 @@ public:
 
   void mtspr(UGeckoInstruction inst);
   void mfspr(UGeckoInstruction inst);
-  void mtmsr(UGeckoInstruction inst);
   void mfmsr(UGeckoInstruction inst);
   void mftb(UGeckoInstruction inst);
   void mtcrf(UGeckoInstruction inst);
@@ -265,5 +256,4 @@ private:
   Common::RangeSizeSet<u8*> m_free_ranges_near;
   Common::RangeSizeSet<u8*> m_free_ranges_far;
 
-  std::unique_ptr<HostDisassembler> m_disassembler;
 };
