@@ -19,6 +19,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
+#include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -705,6 +706,50 @@ void TestFaultAfterNestedRun()
   CHECK_EQ(state.pc, 6u * 4);
 }
 
+// A system call stops the run it is made in
+class StopHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { interpreter->Stop(); }
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  Interpreter* interpreter = nullptr;
+};
+
+void TestCPUContext()
+{
+  std::vector<u8> memory(MEMORY_SIZE);
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()));
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  CHECK_EQ(state.msr.PR, 1u);
+  CHECK_EQ(state.msr.FP, 1u);
+  CHECK_EQ(state.mem_ptr == memory.data(), true);
+  CHECK_EQ(context.GetMMU().GetBase(), reinterpret_cast<uintptr_t>(memory.data()));
+
+  // The host can be swapped between steps; Run(host) uses its own for that run only
+  TestHost first, second;
+  StopHost stop;
+  stop.interpreter = &context.GetInterpreter();
+  const std::vector<u32> code = {li(3, 1), SC, SC, li(4, 4), SC};
+  for (size_t i = 0; i < code.size(); i++)
+    context.GetMMU().Write<u32>(code[i], CODE + u32(i) * 4);
+  state.pc = CODE;
+  context.SetHost(&first);
+  context.GetInterpreter().SingleStep();
+  context.GetInterpreter().SingleStep();
+  CHECK_EQ(first.syscalls, 1);
+  context.SetHost(&second);
+  context.GetInterpreter().SingleStep();
+  CHECK_EQ(second.syscalls, 1);
+  context.GetInterpreter().Run(stop);
+  CHECK_EQ(&context.GetHost() == &second, true);
+  CHECK_EQ(state.gpr[3], 3u);
+  CHECK_EQ(state.gpr[4], 4u);
+  CHECK_EQ(first.syscalls, 1);
+  CHECK_EQ(second.syscalls, 1);
+}
+
 }  // namespace
 
 int main()
@@ -729,6 +774,7 @@ int main()
       {"HostFault", TestHostFault},
       {"NestedRun", TestNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
+      {"CPUContext", TestCPUContext},
   };
   for (const auto& [name, test] : tests)
   {

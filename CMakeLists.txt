@@ -7,6 +7,7 @@ project(darling-dolphin-ppc CXX)
 set(DOLPHIN_PPC_SOURCES
 	Source/Core/Common/FloatUtils.cpp
 	Source/Core/Core/PowerPC/ConditionRegister.cpp
+	Source/Core/Core/PowerPC/CPUContext.cpp
 	Source/Core/Core/PowerPC/PowerPC.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_Branch.cpp
