@@ -2,3 +2,5 @@
 # Format: <path> <git blob sha1 of the upstream original>. Checked by Tools/check-deletions-only.sh,
 # which allows deleted lines only.
 Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h 9a07cc61d59339ccc8e59946d475e287b7bd7997
+Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.cpp 5d9fe4ed1811dbca8165f16d60ac963d376fc17f
+Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.h 88132bdd6ab5a11fd1fb77d5dd8c99240a279a9a
