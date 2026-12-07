@@ -3,22 +3,31 @@
 
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
-#include "Core/CoreTiming.h"
-#include "Core/HW/CPU.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 namespace
 {
 constexpr size_t CODE_SIZE = 1024 * 1024 * 32;
+// The cycles between two polls of the dispatcher, which is where the invalidations of other
+// threads will be drained (plan section 3): the most a linked loop can delay them
+constexpr int DOWNCOUNT_SLICE = 1000;
+
+[[noreturn]] void AbortInBlock(const char* what)
+{
+  std::fprintf(stderr, "CachedInterpreter: %s from inside a block\n", what);
+  std::abort();
+}
 }  // namespace
 
 CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context)
@@ -30,9 +39,6 @@ CachedInterpreter::~CachedInterpreter() = default;
 
 bool CachedInterpreter::Init()
 {
-  if (!CheckValidity())
-    return false;
-
   RefreshConfig();
 
   AllocCodeSpace(CODE_SIZE);
@@ -61,58 +67,100 @@ void CachedInterpreter::ExecuteOneBlock()
   if (!normal_entry)
   {
     Jit(m_ppc_state.pc);
-    return;
+    normal_entry = m_block_cache.Dispatch();
+    if (!normal_entry)  // an ISI at pc
+    {
+      m_ppc_state.downcount -= 1;  // so that a host that retries cannot outrun the budget
+      return;
+    }
   }
 
   auto& ppc_state = m_ppc_state;
+  PowerPC::RunFrame& frame = m_context.GetInterpreter().GetFrame();
+  frame.in_block = true;
   while (true)
   {
     const auto callback = *reinterpret_cast<const AnyCallback*>(normal_entry);
     const u8* payload = normal_entry + sizeof(callback);
-    // Direct dispatch to the most commonly used callbacks for better performance
-    if (callback == AnyCallbackCast(Interpret<false>)) [[likely]]
-    {
-      Interpret<false>(ppc_state, *reinterpret_cast<const InterpretOperands*>(payload));
-      normal_entry = payload + sizeof(InterpretOperands);
-    }
-    else if (callback == AnyCallbackCast(Interpret<true>))
-    {
-      Interpret<true>(ppc_state, *reinterpret_cast<const InterpretOperands*>(payload));
-      normal_entry = payload + sizeof(InterpretOperands);
-    }
+    // Direct dispatch to the most commonly used callback for better performance
+    s32 distance;
+    if (callback == AnyCallbackCast(Interpret)) [[likely]]
+      distance = Interpret(ppc_state, *reinterpret_cast<const InterpretOperands*>(payload));
     else
+      distance = callback(ppc_state, payload);
+    if (distance == 0)
+      break;
+    normal_entry += distance;
+  }
+  frame.in_block = false;
+}
+
+// SystemCall and Exception are called here, between blocks and never from a callback, so that
+// guest code they run (a nested run) can compile blocks and clear the cache while no block of this
+// run is executing. TimeBase and InvalidateInstructionCache are called from callbacks (mftb,
+// icbi): the in_block flag makes a run or ClearCache from them abort.
+void CachedInterpreter::SingleStep()
+{
+  if (m_context.GetInterpreter().GetFrame().in_block)
+    AbortInBlock("SingleStep was called");
+  ExecuteOneBlock();
+  if (m_ppc_state.Exceptions != 0)
+  {
+    // A block that raised one left pc at the instruction; the host says where to go on
+    m_context.GetInterpreter().CheckExceptions();
+    m_ppc_state.pc = m_ppc_state.npc;
+  }
+}
+
+// Takes the cycles the blocks since the last refill used off the budget, and hands out the next
+// slice of it. Returns false if the budget is spent.
+bool CachedInterpreter::RefillDowncount(PowerPC::RunFrame& frame)
+{
+  if (frame.has_budget)
+  {
+    // downcount is at or below 0 by the last block's overshoot
+    frame.budget_left -= frame.downcount_granted - m_ppc_state.downcount;
+    if (frame.budget_left <= 0)
     {
-      if (const auto distance = callback(ppc_state, payload))
-        normal_entry += distance;
-      else
-        break;
+      frame.budget_exhausted = true;
+      frame.stop = true;
+      return false;
     }
   }
+  frame.downcount_granted =
+      frame.has_budget ? static_cast<int>(std::min<s64>(DOWNCOUNT_SLICE, frame.budget_left)) :
+                         DOWNCOUNT_SLICE;
+  m_ppc_state.downcount = frame.downcount_granted;
+  return true;
+}
+
+void CachedInterpreter::RunBlocks(PowerPC::RunFrame& frame, bool after_fault)
+{
+  if (after_fault)
+    m_ppc_state.downcount -= 1;  // the faulting instruction's block did not reach its cost
+  else
+    m_ppc_state.downcount = 0;
+  while (!frame.stop)
+  {
+    if (m_ppc_state.downcount <= 0 && !RefillDowncount(frame))
+      break;
+    SingleStep();
+  }
+}
+
+void CachedInterpreter::RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault)
+{
+  static_cast<CachedInterpreter*>(core)->RunBlocks(frame, after_fault);
 }
 
 void CachedInterpreter::Run()
 {
-  auto& core_timing = m_system.GetCoreTiming();
-
-  const CPU::State* state_ptr = m_system.GetCPU().GetStatePtr();
-  while (*state_ptr == CPU::State::Running)
-  {
-    // Start new timing slice
-    // NOTE: Exceptions may change PC
-    core_timing.Advance();
-
-    do
-    {
-      ExecuteOneBlock();
-    } while (m_ppc_state.downcount > 0 && *state_ptr == CPU::State::Running);
-  }
+  Run(m_context.GetHost());
 }
 
-void CachedInterpreter::SingleStep()
+PowerPC::RunEnd CachedInterpreter::Run(PowerPC::Host& host, int max_instructions)
 {
-  // Enter new timing slice
-  m_system.GetCoreTiming().Advance();
-  ExecuteOneBlock();
+  return m_context.GetInterpreter().RunFrameLoop(&host, max_instructions, RunLoop, this);
 }
 
 s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands& operands)
@@ -122,35 +170,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlock
   return 0;
 }
 
-template <bool write_pc>
 s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
                                  const InterpretOperands& operands)
 {
-  if constexpr (write_pc)
-  {
-    ppc_state.pc = operands.current_pc;
-    ppc_state.npc = operands.current_pc + 4;
-  }
+  // What the interpreter's SingleStep sets before an instruction. A fault or an exception in it
+  // reports pc, so every op writes it, not only the last one of the block.
+  ppc_state.pc = operands.current_pc;
+  ppc_state.npc = operands.current_pc + 4;
   operands.func(operands.interpreter, operands.inst);
-  return sizeof(AnyCallback) + sizeof(operands);
-}
-
-template <bool write_pc>
-s32 CachedInterpreter::InterpretAndCheckExceptions(
-    PowerPC::PowerPCState& ppc_state, const InterpretAndCheckExceptionsOperands& operands)
-{
-  if constexpr (write_pc)
+  if (ppc_state.Exceptions != 0) [[unlikely]]
   {
-    ppc_state.pc = operands.current_pc;
-    ppc_state.npc = operands.current_pc + 4;
-  }
-  operands.func(operands.interpreter, operands.inst);
-
-  if ((ppc_state.Exceptions & (EXCEPTION_DSI | EXCEPTION_PROGRAM)) != 0)
-  {
-    ppc_state.pc = operands.current_pc;
+    // Leave the block with pc at this instruction. The run loop calls the host.
     ppc_state.downcount -= operands.downcount;
-    operands.power_pc.CheckExceptions();
     return 0;
   }
   return sizeof(AnyCallback) + sizeof(operands);
@@ -161,20 +192,6 @@ s32 CachedInterpreter::WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
 {
   const auto& [current_pc] = operands;
   ppc_state.npc = current_pc;
-  return sizeof(AnyCallback) + sizeof(operands);
-}
-
-s32 CachedInterpreter::CheckFPU(PowerPC::PowerPCState& ppc_state, const CheckHaltOperands& operands)
-{
-  const auto& [power_pc, current_pc, downcount] = operands;
-  if (!ppc_state.msr.FP)
-  {
-    ppc_state.pc = current_pc;
-    ppc_state.downcount -= downcount;
-    ppc_state.Exceptions |= EXCEPTION_FPU_UNAVAILABLE;
-    power_pc.CheckExceptions();
-    return 0;
-  }
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
@@ -225,11 +242,8 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
       analyzer.Analyze(em_address, &code_block, &m_code_buffer, m_code_buffer.size());
   if (code_block.m_memory_exception)
   {
-    // Address of instruction could not be translated
-    m_ppc_state.npc = nextPC;
+    // The first instruction cannot be read. The run loop takes the ISI, at pc.
     m_ppc_state.Exceptions |= EXCEPTION_ISI;
-    m_system.GetPowerPC().CheckExceptions();
-    WARN_LOG_FMT(POWERPC, "ISI exception at {:#010x}", nextPC);
     return;
   }
 
@@ -278,7 +292,6 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.curBlock = b;
 
   auto& interpreter = m_context.GetInterpreter();
-  auto& power_pc = m_system.GetPowerPC();
 
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
   {
@@ -287,7 +300,9 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
     js.compilerPC = op.address;
     js.instructionsLeft = (code_block.m_num_instructions - 1) - i;
-    js.downcountAmount += op.opinfo->num_cycles;
+    // An illegal instruction costs 0 in PPCTables; every op costs at least the cycle that a
+    // retrying host would otherwise get for free
+    js.downcountAmount += std::max(1u, op.opinfo->num_cycles);
     if (op.opinfo->flags & FL_LOADSTORE)
       ++js.numLoadStoreInst;
     if (op.opinfo->flags & FL_USE_FPU)
@@ -295,31 +310,9 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
     if (!op.skip)
     {
-      if (!js.firstFPInstructionFound && (op.opinfo->flags & FL_USE_FPU) != 0)
-      {
-        Write(CheckFPU, {power_pc, js.compilerPC, js.downcountAmount});
-        js.firstFPInstructionFound = true;
-      }
-
-      // Instruction may cause a DSI Exception or Program Exception.
-      if ((jo.memcheck && (op.opinfo->flags & FL_LOADSTORE) != 0) ||
-          (!op.canEndBlock && ShouldHandleFPExceptionForInstruction(&op)))
-      {
-        const InterpretAndCheckExceptionsOperands operands = {
-            {interpreter, Interpreter::GetInterpreterOp(op.inst), js.compilerPC, op.inst},
-            power_pc,
-            js.downcountAmount};
-        Write(op.canEndBlock ? CallbackCast(InterpretAndCheckExceptions<true>) :
-                               CallbackCast(InterpretAndCheckExceptions<false>),
-              operands);
-      }
-      else
-      {
-        const InterpretOperands operands = {interpreter, Interpreter::GetInterpreterOp(op.inst),
-                                            js.compilerPC, op.inst};
-        Write(op.canEndBlock ? CallbackCast(Interpret<true>) : CallbackCast(Interpret<false>),
-              operands);
-      }
+      const InterpretOperands operands = {interpreter, Interpreter::GetInterpreterOp(op.inst),
+                                          js.compilerPC, op.inst, js.downcountAmount};
+      Write(CallbackCast(Interpret), operands);
 
       if (op.canEndBlock)
         WriteEndBlock();
@@ -352,6 +345,8 @@ std::vector<JitBase::MemoryStats> CachedInterpreter::GetMemoryStats() const
 
 void CachedInterpreter::ClearCache()
 {
+  if (m_context.GetInterpreter().GetFrame().in_block)
+    AbortInBlock("ClearCache was called");
   m_block_cache.Clear();
   m_block_cache.ClearRangesToFree();
   ClearCodeSpace();

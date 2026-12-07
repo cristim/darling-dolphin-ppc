@@ -43,6 +43,21 @@ public:
   // Stops the innermost run; outside a run it does nothing.
   void Stop();
 
+  // The run of a core that has its own loop (the cached interpreter): Run's frame, fault guard and
+  // budget bookkeeping, with `loop` in place of the interpreter's. `loop` runs guest code until
+  // frame.stop. A host fault ends the instruction that made it, raises the DSI or ISI, and calls
+  // `loop` again with after_fault set: it keeps what it needs in the frame and PowerPCState.
+  using RunLoop = void (*)(void* core, PowerPC::RunFrame& frame, bool after_fault);
+  PowerPC::RunEnd RunFrameLoop(PowerPC::Host* host, int max_instructions, RunLoop loop = nullptr,
+                               void* core = nullptr);
+
+  // The frame of the innermost run (a base frame outside any)
+  PowerPC::RunFrame& GetFrame() { return *m_frame; }
+
+  // Passes the pending exceptions to the host (a system call, or any other exception), which says
+  // where execution goes on (npc). Called from a core's run loop, never from inside a block.
+  void CheckExceptions();
+
   // The interpreter's part of PowerPC::HandleHostFault, which the host's SIGSEGV and SIGBUS handler
   // calls (installed with SA_NODEFER). If the calling thread is running guest code in Run() and
   // `host_address` is in the guest's memory, the instruction that made the access raises a DSI
@@ -269,7 +284,6 @@ public:
   static u32 Helper_Carry(u32 value1, u32 value2);
 
 private:
-  void CheckExceptions();
   template <typename F>
   void CallHost(F&& f);
 
@@ -296,7 +310,6 @@ private:
 
   void UpdatePC();
   void RaiseHostFault();
-  PowerPC::RunEnd RunFrameLoop(PowerPC::Host* host, int max_instructions);
 
   PowerPC::PowerPCState& m_ppc_state;
   PowerPC::MMU& m_mmu;
