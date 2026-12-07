@@ -49,9 +49,20 @@ constexpr std::array<JitArm64OpTemplate, 25> s_primary_table{{
     {36, &JitArm64::stX},  // stw
 }};
 
-constexpr std::array<JitArm64OpTemplate, 0> s_table19{};
+constexpr std::array<JitArm64OpTemplate, 9> s_table19{{
+    {257, &JitArm64::crXXX},  // crand
+    {129, &JitArm64::crXXX},  // crandc
+    {289, &JitArm64::crXXX},  // creqv
+    {225, &JitArm64::crXXX},  // crnand
+    {33, &JitArm64::crXXX},   // crnor
+    {449, &JitArm64::crXXX},  // cror
+    {417, &JitArm64::crXXX},  // crorc
+    {193, &JitArm64::crXXX},  // crxor
 
-constexpr std::array<JitArm64OpTemplate, 48> s_table31{{
+    {0, &JitArm64::mcrf},  // mcrf
+}};
+
+constexpr std::array<JitArm64OpTemplate, 51> s_table31{{
     {266, &JitArm64::addx},     // addx
     {778, &JitArm64::addx},     // addox
     {10, &JitArm64::addcx},     // addcx
@@ -100,6 +111,10 @@ constexpr std::array<JitArm64OpTemplate, 48> s_table31{{
     {792, &JitArm64::srawx},   // srawx
     {824, &JitArm64::srawix},  // srawix
     {24, &JitArm64::slwx},     // slwx
+
+    {19, &JitArm64::mfcr},    // mfcr
+    {144, &JitArm64::mtcrf},  // mtcrf
+    {512, &JitArm64::mcrxr},  // mcrxr
 
     {982, &JitArm64::icbi},  // icbi
 }};
