@@ -158,10 +158,12 @@ struct Analysis
   u32 next_address;
 };
 
-std::unique_ptr<Analysis> Analyze(const PowerPC::MMU& mmu, u32 address)
+std::unique_ptr<Analysis> Analyze(const PowerPC::MMU& mmu, u32 address, bool branch_merge = false)
 {
   PPCAnalyst::PPCAnalyzer analyzer(mmu);
   analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  if (branch_merge)
+    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_MERGE);
   analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
   analyzer.SetBranchFollowingEnabled(true);
 
@@ -226,6 +228,34 @@ void TestFirstWordUnmapped()
   const auto analysis = Analyze(mmu, BLOCK + 8);
   CHECK_EQ(analysis->block.m_num_instructions, 0u);
   CHECK_EQ(analysis->block.m_memory_exception, true);
+}
+
+constexpr u32 MCRXR_CR5 = 31u << 26 | 5u << 23 | 512u << 1;
+
+// Moving compares next to their branch (Jit64's branch merging) keeps the order of a compare and an
+// earlier instruction that changes XER[SO], which the compare copies into its CR field
+void TestCompareStaysAfterMcrxr()
+{
+  GuestMemory memory;
+  FaultHandler handler;
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
+  constexpr u32 START = 0x100;
+
+  // An instruction the compare does not depend on: the compare moves down to the branch
+  mmu.Write<u32>(cmpwi(4, 3, 0), START);
+  mmu.Write<u32>(addi(5, 5, 1), START + 4);
+  mmu.Write<u32>(bc(BEQ_BO, 4 * 4 + 2, 8), START + 8);
+  auto analysis = Analyze(mmu, START, true);
+  CHECK_EQ(analysis->code[0].inst.hex, addi(5, 5, 1));
+  CHECK_EQ(analysis->code[1].inst.hex, cmpwi(4, 3, 0));
+
+  // mcrxr into another field: the compare reads the SO that mcrxr has cleared, so it stays after it
+  mmu.Write<u32>(MCRXR_CR5, START);
+  mmu.Write<u32>(cmpwi(4, 3, 0), START + 4);
+  analysis = Analyze(mmu, START, true);
+  CHECK_EQ(analysis->code[0].inst.hex, MCRXR_CR5);
+  CHECK_EQ(analysis->code[1].inst.hex, cmpwi(4, 3, 0));
 }
 
 constexpr u32 PRIMARY_SHIFT = 26;
@@ -327,6 +357,7 @@ int main()
   TestBlockEndsBeforeUnmappedPage();
   TestBranchesIntoUnmappedPage();
   TestFirstWordUnmapped();
+  TestCompareStaysAfterMcrxr();
   if (s_failures != 0)
   {
     std::fprintf(stderr, "%d check(s) failed\n", s_failures);
