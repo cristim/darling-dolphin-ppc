@@ -115,7 +115,7 @@ void CachedInterpreter::RunBlocks(PowerPC::RunFrame& frame, bool after_fault)
   }
 }
 
-void CachedInterpreter::RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault)
+void CachedInterpreter::RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault)
 {
   static_cast<CachedInterpreter*>(core)->RunBlocks(frame, after_fault);
 }

@@ -94,6 +94,12 @@ bool Interpreter::HandleHostFault(const void* host_address)
   std::longjmp(interpreter->m_frame->fault_return, 1);
 }
 
+JitBase* Interpreter::RunningJit()
+{
+  const Interpreter* const interpreter = t_guest_interpreter;
+  return interpreter == nullptr ? nullptr : interpreter->m_frame->jit;
+}
+
 void Interpreter::RaiseHostFault()
 {
   const u32 address = m_frame->fault_address;
@@ -121,7 +127,7 @@ PowerPC::RunEnd Interpreter::Run(PowerPC::Host& host, int max_instructions)
 }
 
 PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructions, RunLoop loop,
-                                          void* core)
+                                          JitBase* core)
 {
   if (host == nullptr)
   {
@@ -147,6 +153,7 @@ PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructi
   PowerPC::RoundingModeUpdated(m_ppc_state);
   PowerPC::RunFrame frame;
   frame.host = host;
+  frame.jit = core;
   frame.has_budget = has_budget;
   frame.budget_left = max_instructions;
   PowerPC::RunFrame* const outer_frame = m_frame;

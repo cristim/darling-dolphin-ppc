@@ -10,10 +10,13 @@
 #include <type_traits>
 
 #include "Common/CommonTypes.h"
+#include "Common/TypeUtils.h"
 #include "Core/PowerPC/HostFault.h"
 
 namespace PowerPC
 {
+struct PowerPCState;
+
 struct TryReadInstResult
 {
   bool valid = false;
@@ -28,10 +31,16 @@ struct TryReadInstResult
 class MMU
 {
 public:
-  explicit MMU(uintptr_t base) : m_base(base) {}
-  explicit MMU(u8* base) : m_base(reinterpret_cast<uintptr_t>(base)) {}
+  // `ppc_state` is the state of the thread that uses this view: the accesses of the JIT's slow path
+  // raise a DSI in it when the host faults.
+  MMU(uintptr_t base, PowerPCState& ppc_state) : m_base(base), m_ppc_state(ppc_state) {}
+  MMU(u8* base, PowerPCState& ppc_state)
+      : m_base(reinterpret_cast<uintptr_t>(base)), m_ppc_state(ppc_state)
+  {
+  }
 
   uintptr_t GetBase() const { return m_base; }
+  PowerPCState& GetPPCState() const { return m_ppc_state; }
   u8* HostAddress(u32 address) const { return reinterpret_cast<u8*>(m_base + address); }
 
   template <typename T>
@@ -67,6 +76,7 @@ public:
   // sthbrx and stwbrx: the value is stored byte-reversed, that is little-endian.
   void Write_U16_Swap(u32 value, u32 address) const { Write<u16>(std::byteswap(u16(value)), address); }
   void Write_U32_Swap(u32 value, u32 address) const { Write<u32>(std::byteswap(value), address); }
+  void Write_U64_Swap(u64 value, u32 address) const { Write<u64>(std::byteswap(value), address); }
 
   // The word at `address` (aligned) as stored, that is big-endian, read atomically.
   u32 ReadRaw32(u32 address) const
@@ -101,5 +111,18 @@ public:
 
 private:
   uintptr_t m_base;
+  PowerPCState& m_ppc_state;
 };
+
+// What the JIT's slow path of a guest access calls. An access that faults on the host does not
+// return a value or store one: it sets EXCEPTION_DSI in the state of the MMU and the guest address
+// that faulted in DAR (the value the interpreter reports), and the JIT leaves the block for it.
+void ClearDCacheLineFromJit(MMU& mmu, u32 address);
+template <std::unsigned_integral T>
+Common::MakeAtLeastU32<T> ReadFromJit(MMU& mmu, u32 address);
+template <std::unsigned_integral T>
+void WriteFromJit(MMU& mmu, Common::MakeAtLeastU32<T> var, u32 address);
+void WriteU16SwapFromJit(MMU& mmu, u32 var, u32 address);
+void WriteU32SwapFromJit(MMU& mmu, u32 var, u32 address);
+void WriteU64SwapFromJit(MMU& mmu, u64 var, u32 address);
 }  // namespace PowerPC

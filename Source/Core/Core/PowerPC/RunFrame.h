@@ -7,6 +7,8 @@
 
 #include "Common/CommonTypes.h"
 
+class JitBase;
+
 namespace PowerPC
 {
 class Host;
@@ -24,6 +26,8 @@ enum class RunEnd
 struct RunFrame
 {
   Host* host = nullptr;
+  // The block-based core that runs this frame, for the host fault handler; null for the interpreter
+  JitBase* jit = nullptr;
   bool stop = false;
   bool end_block = false;
 

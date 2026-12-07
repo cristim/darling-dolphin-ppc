@@ -53,7 +53,7 @@ public:
   const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
 
 private:
-  static void RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault);
+  static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
   void RunBlocks(PowerPC::RunFrame& frame, bool after_fault);
   void ExecuteOneBlock();
 

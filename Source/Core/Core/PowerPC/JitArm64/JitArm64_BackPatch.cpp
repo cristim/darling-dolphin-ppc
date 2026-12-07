@@ -21,7 +21,6 @@
 #include "Core/PowerPC/JitArmCommon/BackPatch.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 using namespace Arm64Gen;
 
@@ -74,33 +73,6 @@ void JitArm64::EmitBackpatchRoutine(u32 flags, MemAccessMode mode, ARM64Reg RS, 
   {
     ARM64Reg memory_base = MEM_REG;
     ARM64Reg memory_offset = addr;
-
-    if (!jo.fastmem)
-    {
-      const ARM64Reg temp = emitting_routine ? ARM64Reg::W3 : ARM64Reg::W30;
-
-      memory_base = EncodeRegTo64(temp);
-      memory_offset = ARM64Reg::W0;
-
-      LSR(temp, addr, PowerPC::BAT_INDEX_SHIFT);
-      LDR(memory_base, MEM_REG, ArithOption(temp, true));
-
-      if (emit_slow_access)
-      {
-        FixupBranch pass = CBNZ(memory_base);
-        slow_access_fixup = B();
-        SetJumpTarget(pass);
-      }
-
-      AND(memory_offset, addr, LogicalImm(PowerPC::BAT_PAGE_SIZE - 1, GPRSize::B64));
-    }
-    else if (emit_slow_access && emitting_routine)
-    {
-      const ARM64Reg temp1 = flags & BackPatchInfo::FLAG_STORE ? ARM64Reg::W1 : ARM64Reg::W3;
-      const ARM64Reg temp2 = ARM64Reg::W0;
-
-      slow_access_fixup = CheckIfSafeAddress(addr, temp1, temp2);
-    }
 
     if ((flags & BackPatchInfo::FLAG_STORE) && (flags & BackPatchInfo::FLAG_FLOAT))
     {
