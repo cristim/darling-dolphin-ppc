@@ -134,6 +134,7 @@ public:
   void lXX(UGeckoInstruction inst);
   void stX(UGeckoInstruction inst);
   void lmw(UGeckoInstruction inst);
+  void ExitIfMisalignedMultiple(Arm64Gen::ARM64Reg addr_reg);
   void stmw(UGeckoInstruction inst);
   void dcbz(UGeckoInstruction inst);
   void eieio(UGeckoInstruction inst);
