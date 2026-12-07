@@ -12,3 +12,9 @@ Source/Core/Core/PowerPC/PPCAnalyst.cpp a426bf7b56958bd9aaa79973ba305e3744f1c3cf
 Source/Core/Core/PowerPC/PPCAnalyst.h b152baf0a73c35b7c502de0302931f2db644bd92
 Source/Core/Core/PowerPC/PPCTables.cpp 5e17d459eb2e8239fe8c9b9833c770ebe737bac8
 Source/Core/Core/PowerPC/PPCTables.h 847eaf40c2d1ae521043bfe8652eefa60bbee433
+Source/Core/Core/PowerPC/JitArm64/JitArm64_Tables.cpp 438d1ffc15df121162172351e3900097cfb59cb0
+Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp d215b8007f8d758d8f10ebd3bc03fb1d011aff3f
+Source/Core/Core/PowerPC/JitArm64/Jit.cpp 25a5cb58795b34566d6af5b01fe20767b184dee6
+Source/Core/Core/PowerPC/JitArm64/Jit.h ebbae0205d63283e5b6462b14cae69736bffab28
+Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp 6e8c7e31f15331539f47103133df7d7efc93fceb
+Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp c4d3c887365af82cc6d2c3ae989a36e6293d6adb

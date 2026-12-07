@@ -16,6 +16,10 @@ add_test(NAME difftest-int-edge COMMAND dolphin-ppc-diff-test --group int --edge
 add_test(NAME difftest-cached COMMAND dolphin-ppc-diff-test --core cached --group int --streams 20000)
 add_test(NAME difftest-int-edge-cached COMMAND dolphin-ppc-diff-test --core cached --group int --edge)
 add_test(NAME difftest-self COMMAND dolphin-ppc-diff-test --self-test)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+	add_test(NAME difftest-jit COMMAND dolphin-ppc-diff-test --core jit --group int --streams 20000)
+	add_test(NAME difftest-int-edge-jit COMMAND dolphin-ppc-diff-test --core jit --group int --edge)
+endif()
 
 add_executable(dolphin-ppc-jitbase-test JitBaseTest.cpp)
 target_link_libraries(dolphin-ppc-jitbase-test PRIVATE dolphin-ppc)

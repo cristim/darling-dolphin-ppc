@@ -212,27 +212,6 @@ void JitArm64::UpdateRoundingMode()
   ABI_PopRegisters(gprs_to_save);
 }
 
-void JitArm64::mtmsr(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITSystemRegistersOff);
-  FALLBACK_IF(jo.fp_exceptions);
-
-  const bool imm_value = gpr.IsImm(inst.RS);
-  if (imm_value)
-    MSRUpdated(gpr.GetImm(inst.RS));
-
-  STR(IndexType::Unsigned, gpr.R(inst.RS), PPC_REG, PPCSTATE_OFF(msr));
-
-  if (!imm_value)
-    MSRUpdated(gpr.R(inst.RS));
-
-  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-  fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-
-  WriteExceptionExit(js.compilerPC + 4, true);
-}
-
 void JitArm64::mfmsr(UGeckoInstruction inst)
 {
   INSTRUCTION_START

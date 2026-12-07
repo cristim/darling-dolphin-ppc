@@ -6,16 +6,10 @@
 #include <optional>
 
 #include "Common/Arm64Emitter.h"
-#include "Common/CPUDetect.h"
 #include "Common/CommonTypes.h"
-#include "Common/Config/Config.h"
 #include "Common/SmallVector.h"
 #include "Common/StringUtil.h"
 
-#include "Core/Config/SessionSettings.h"
-#include "Core/ConfigManager.h"
-#include "Core/Core.h"
-#include "Core/CoreTiming.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
 #include "Core/PowerPC/PPCTables.h"
@@ -82,7 +76,7 @@ void JitArm64::fp_arith(UGeckoInstruction inst)
   const bool negate_b = op5 == 28 || op5 == 30;
 
   const bool output_is_single = inst.OPCD == 59;
-  const bool nonfused_requested = fma && !Config::Get(Config::SESSION_USE_FMA);
+  const bool nonfused_requested = fma && !m_use_fma;
   const bool error_free_transformation_requested = fma && m_accurate_fmadds;
   const bool round_c = use_c && output_is_single && !js.op->fprIsSingle[c];
 
@@ -497,7 +491,7 @@ void JitArm64::FloatCompare(UGeckoInstruction inst, bool upper)
   // Workaround: Perform the comparison using a double operation instead. This ensures that denormal
   // singles behave correctly in comparisons, but we still have a problem with denormal doubles.
   const bool input_ftz_workaround =
-      !cpu_info.bAFP && (!js.fpr_is_store_safe[a] || !js.fpr_is_store_safe[b]);
+      !m_host_afp && (!js.fpr_is_store_safe[a] || !js.fpr_is_store_safe[b]);
 
   const bool singles = fpr.IsSingle(a, !upper) && fpr.IsSingle(b, !upper) && !input_ftz_workaround;
   const RegType lower_type = singles ? RegType::LowerPairSingle : RegType::LowerPair;

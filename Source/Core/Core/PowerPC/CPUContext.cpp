@@ -9,6 +9,9 @@
 
 #include "Common/MsgHandler.h"
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+#ifdef _M_ARM_64
+#include "Core/PowerPC/JitArm64/Jit.h"
+#endif
 
 namespace PowerPC
 {
@@ -28,49 +31,64 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
   case CoreType::Interpreter:
     break;
   case CoreType::CachedInterpreter:
-    m_cached = std::make_unique<CachedInterpreter>(*this);
-    if (!m_cached->Init())
+    m_jit_core = std::make_unique<CachedInterpreter>(*this);
+    if (!m_jit_core->Init())
     {
       std::fprintf(stderr, "CPUContext: the cached interpreter failed to start\n");
       std::abort();
     }
     break;
   case CoreType::JIT:
-    std::fprintf(stderr, "CPUContext: there is no JIT core yet\n");
+#ifdef _M_ARM_64
+    m_jit_core = std::make_unique<JitArm64>(*this);
+    if (!m_jit_core->Init())
+    {
+      std::fprintf(stderr, "CPUContext: the JIT failed to start\n");
+      std::abort();
+    }
+    break;
+#else
+    std::fprintf(stderr, "CPUContext: there is no JIT core for this host yet\n");
     std::abort();
+#endif
   }
 }
 
 CPUContext::~CPUContext()
 {
-  if (m_cached)
-    m_cached->Shutdown();
+  if (m_jit_core)
+    m_jit_core->Shutdown();
 }
 
 RunEnd CPUContext::Run(Host& host, int max_instructions)
 {
-  if (m_cached)
-    return m_cached->Run(host, max_instructions);
+  if (m_jit_core)
+    return m_jit_core->Run(host, max_instructions);
   return m_interpreter.Run(host, max_instructions);
 }
 
 void CPUContext::SingleStep()
 {
-  if (m_cached)
-    m_cached->SingleStep();
+  if (m_jit_core)
+    m_jit_core->SingleStep();
   else
     m_interpreter.SingleStep();
 }
 
 void CPUContext::InvalidateCode(u32 address, u32 length)
 {
-  if (m_cached)
-    m_cached->GetBlockCache()->InvalidateICache(address, length);
+  if (m_jit_core)
+    m_jit_core->GetBlockCache()->InvalidateICache(address, length);
+}
+
+size_t CPUContext::GetBlockCount() const
+{
+  return m_jit_core ? m_jit_core->GetBlockCache()->GetBlockCount() : 0;
 }
 
 void CPUContext::ClearCache()
 {
-  if (m_cached)
-    m_cached->ClearCache();
+  if (m_jit_core)
+    m_jit_core->ClearCache();
 }
 }  // namespace PowerPC
