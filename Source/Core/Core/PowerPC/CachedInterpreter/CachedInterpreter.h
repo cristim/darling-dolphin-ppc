@@ -16,12 +16,16 @@ namespace CPU
 {
 enum class State;
 }
+namespace PowerPC
+{
+class CPUContext;
+}
 class Interpreter;
 
 class CachedInterpreter : public JitBase, public CachedInterpreterCodeBlock
 {
 public:
-  explicit CachedInterpreter(Core::System& system);
+  explicit CachedInterpreter(PowerPC::CPUContext& context);
   CachedInterpreter(const CachedInterpreter&) = delete;
   CachedInterpreter(CachedInterpreter&&) = delete;
   CachedInterpreter& operator=(const CachedInterpreter&) = delete;
@@ -60,15 +64,13 @@ private:
   void FreeRanges();
   void ResetFreeMemoryRanges();
 
-  template <bool profiled>
   struct EndBlockOperands;
   struct InterpretOperands;
   struct InterpretAndCheckExceptionsOperands;
   struct WriteBrokenBlockNPCOperands;
   struct CheckHaltOperands;
 
-  template <bool profiled>
-  static s32 EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands<profiled>& operands);
+  static s32 EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands& operands);
   template <bool write_pc>
   static s32 Interpret(PowerPC::PowerPCState& ppc_state, const InterpretOperands& operands);
   template <bool write_pc>
@@ -82,12 +84,9 @@ private:
   CachedInterpreterBlockCache m_block_cache;
 };
 
-template <>
-struct CachedInterpreter::EndBlockOperands<false>
+struct CachedInterpreter::EndBlockOperands
 {
   u32 downcount;
-  u32 num_load_stores;
-  u32 num_fp_inst;
   u32 : 32;
 };
 

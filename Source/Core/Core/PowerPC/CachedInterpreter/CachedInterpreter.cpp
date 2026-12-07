@@ -7,17 +7,22 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
-#include "Core/ConfigManager.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/CPU.h"
 #include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
-#include "Core/PowerPC/Jit64Common/Jit64Constants.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 
-CachedInterpreter::CachedInterpreter(Core::System& system) : JitBase(system), m_block_cache(*this)
+namespace
+{
+constexpr size_t CODE_SIZE = 1024 * 1024 * 32;
+}  // namespace
+
+CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context)
+    : JitBase(context), m_block_cache(*this)
 {
 }
 
@@ -110,9 +115,7 @@ void CachedInterpreter::SingleStep()
   ExecuteOneBlock();
 }
 
-template <bool profiled>
-s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
-                                const EndBlockOperands<profiled>& operands)
+s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands& operands)
 {
   ppc_state.pc = ppc_state.npc;
   ppc_state.downcount -= operands.downcount;
@@ -177,7 +180,7 @@ s32 CachedInterpreter::CheckFPU(PowerPC::PowerPCState& ppc_state, const CheckHal
 
 void CachedInterpreter::WriteEndBlock()
 {
-    Write(EndBlock<false>, {js.downcountAmount, js.numLoadStoreInst, js.numFloatingPointInst});
+  Write(EndBlock, {js.downcountAmount});
 }
 
 bool CachedInterpreter::SetEmitterStateToFreeCodeRegion()
@@ -212,7 +215,7 @@ void CachedInterpreter::Jit(u32 em_address)
 
 void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 {
-  if (IsAlmostFull() || SConfig::GetInstance().bJITNoBlockCache)
+  if (IsAlmostFull() || bJITNoBlockCache)
   {
     ClearCache();
   }
@@ -245,7 +248,7 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
       if (b->near_begin != b->near_end)
         m_free_ranges.erase(b->near_begin, b->near_end);
 
-      m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
+      m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block);
 
       return;
     }
@@ -274,7 +277,7 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.numFloatingPointInst = 0;
   js.curBlock = b;
 
-  auto& interpreter = m_system.GetInterpreter();
+  auto& interpreter = m_context.GetInterpreter();
   auto& power_pc = m_system.GetPowerPC();
 
   for (u32 i = 0; i < code_block.m_num_instructions; i++)

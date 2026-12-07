@@ -1,8 +1,6 @@
 # Files imported from dolphin-emu/dolphin@ab643b93f698f8d5b26b491db6e408d83edf33b1 and then trimmed.
 # Format: <path> <git blob sha1 of the upstream original>. Checked by Tools/check-deletions-only.sh,
 # which allows deleted lines only.
-Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp 5717ba122bd74783deb34630eebb1c829472ffca
-Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h 87d0b5cd8616c78fed01d5f0b02fa0a764672a93
 Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h 9a07cc61d59339ccc8e59946d475e287b7bd7997
 Source/Core/Core/PowerPC/PPCAnalyst.cpp a426bf7b56958bd9aaa79973ba305e3744f1c3cf
 Source/Core/Core/PowerPC/PPCAnalyst.h b152baf0a73c35b7c502de0302931f2db644bd92

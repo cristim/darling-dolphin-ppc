@@ -6,3 +6,5 @@ Source/Core/Core/PowerPC/JitCommon/JitBase.cpp b47fffe15b0c3e533d902beda690ffe81
 Source/Core/Core/PowerPC/JitCommon/JitBase.h 7cee1a2966fdf7ddc8f40efa40fabb7b396c4429
 Source/Core/Core/PowerPC/JitCommon/JitCache.cpp 35a9b966beaba0f6d5ad46900276f54e3d32e7eb
 Source/Core/Core/PowerPC/JitCommon/JitCache.h 12977813a48d9ee8ec70f4e237fe52d5a092ddd9
+Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp 5717ba122bd74783deb34630eebb1c829472ffca
+Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h 87d0b5cd8616c78fed01d5f0b02fa0a764672a93
