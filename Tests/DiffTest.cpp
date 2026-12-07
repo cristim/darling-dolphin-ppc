@@ -10,7 +10,7 @@
 //
 // --group picks the instruction generator, and --edge runs the group's list of targeted cases
 // instead of random streams. --core picks the core under test: interpreter (the default, which
-// then only tests the harness), cached or, on aarch64, jit. A failure prints a replay line with its group and seed. Guest
+// then only tests the harness), cached or, on aarch64 and x86_64, jit. A failure prints a replay line with its group and seed. Guest
 // memory is a 64 KiB window at a fixed low address with the guest's base at 0, as in Darling: a
 // stray guest address faults (DSI or ISI) instead of touching host memory.
 
@@ -53,10 +53,10 @@ constexpr u32 SPR_VRSAVE = 256;
 // How many instructions a stream may run before a core stops it
 int g_budget = 10000;
 
-#ifdef _M_ARM_64
+#if defined(_M_ARM_64) || defined(_M_X86_64)
 constexpr bool HAS_JIT = true;
 #else
-constexpr bool HAS_JIT = false;  // Jit64 is not built yet
+constexpr bool HAS_JIT = false;  // there is no JIT core for this host
 #endif
 unsigned long long ull(u64 value) { return value; }  // for printf's %llx
 

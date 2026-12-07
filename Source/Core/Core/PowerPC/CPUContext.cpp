@@ -11,6 +11,8 @@
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 #ifdef _M_ARM_64
 #include "Core/PowerPC/JitArm64/Jit.h"
+#elif defined(_M_X86_64)
+#include "Core/PowerPC/Jit64/Jit.h"
 #endif
 
 namespace PowerPC
@@ -39,8 +41,12 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
     }
     break;
   case CoreType::JIT:
+#if defined(_M_ARM_64) || defined(_M_X86_64)
 #ifdef _M_ARM_64
     m_jit_core = std::make_unique<JitArm64>(*this);
+#else
+    m_jit_core = std::make_unique<Jit64>(*this, code_size);
+#endif
     if (!m_jit_core->Init())
     {
       std::fprintf(stderr, "CPUContext: the JIT failed to start\n");
