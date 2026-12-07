@@ -28,8 +28,8 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
   case CoreType::Interpreter:
     break;
   case CoreType::CachedInterpreter:
-    m_cached = std::make_unique<CachedInterpreter>(*this);
-    if (!m_cached->Init())
+    m_jit_core = std::make_unique<CachedInterpreter>(*this);
+    if (!m_jit_core->Init())
     {
       std::fprintf(stderr, "CPUContext: the cached interpreter failed to start\n");
       std::abort();
@@ -43,34 +43,34 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
 
 CPUContext::~CPUContext()
 {
-  if (m_cached)
-    m_cached->Shutdown();
+  if (m_jit_core)
+    m_jit_core->Shutdown();
 }
 
 RunEnd CPUContext::Run(Host& host, int max_instructions)
 {
-  if (m_cached)
-    return m_cached->Run(host, max_instructions);
+  if (m_jit_core)
+    return m_jit_core->Run(host, max_instructions);
   return m_interpreter.Run(host, max_instructions);
 }
 
 void CPUContext::SingleStep()
 {
-  if (m_cached)
-    m_cached->SingleStep();
+  if (m_jit_core)
+    m_jit_core->SingleStep();
   else
     m_interpreter.SingleStep();
 }
 
 void CPUContext::InvalidateCode(u32 address, u32 length)
 {
-  if (m_cached)
-    m_cached->GetBlockCache()->InvalidateICache(address, length);
+  if (m_jit_core)
+    m_jit_core->GetBlockCache()->InvalidateICache(address, length);
 }
 
 void CPUContext::ClearCache()
 {
-  if (m_cached)
-    m_cached->ClearCache();
+  if (m_jit_core)
+    m_jit_core->ClearCache();
 }
 }  // namespace PowerPC

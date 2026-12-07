@@ -36,10 +36,7 @@ public:
   bool HandleFault(uintptr_t access_address, SContext* ctx) override { return false; }
   void ClearCache() override;
 
-  // Runs guest code until Stop() or, if max_instructions is above 0, until at least that many
-  // cycles (the cycle counts of PPCTables) have run: blocks are not split, so it may run a block
-  // more. The run is Interpreter::RunFrameLoop's: the same frame, fault guard and host calls.
-  PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0);
+  PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0) override;
   void Run() override;
   // Runs one block, compiling it first if there is none yet
   void SingleStep() override;
@@ -58,7 +55,6 @@ public:
 private:
   static void RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault);
   void RunBlocks(PowerPC::RunFrame& frame, bool after_fault);
-  bool RefillDowncount(PowerPC::RunFrame& frame);
   void ExecuteOneBlock();
 
   void WriteEndBlock();
