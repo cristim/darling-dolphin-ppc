@@ -257,7 +257,9 @@ constexpr std::array<GekkoOPTemplate, 107> s_table31{{
     {339, "mfspr", OpType::SPR, 1, FL_OUT_D | FL_PROGRAMEXCEPTION},
     {467, "mtspr", OpType::SPR, 2, FL_IN_S | FL_PROGRAMEXCEPTION},
     {371, "mftb", OpType::System, 1, FL_OUT_D | FL_TIMER | FL_PROGRAMEXCEPTION},
-    {512, "mcrxr", OpType::System, 1, FL_SET_CRn | FL_READ_CA | FL_SET_CA},
+    // mcrxr clears XER[SO], which compares and record forms copy into a CR field; the analyzer
+    // tracks no XER[SO] dependency, so it must not move a compare across it
+    {512, "mcrxr", OpType::System, 1, FL_SET_CRn | FL_READ_CA | FL_SET_CA | FL_NO_REORDER},
     {595, "mfsr", OpType::System, 3, FL_OUT_D | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
     {659, "mfsrin", OpType::System, 3, FL_OUT_D | FL_IN_B | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
 
