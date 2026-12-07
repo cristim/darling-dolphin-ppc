@@ -649,6 +649,8 @@ void JitArm64::cmp(UGeckoInstruction inst)
 
     SUB(CR, RA, RB, opt);
   }
+
+  ComputeCRSO(CR);
 }
 
 void JitArm64::cmpl(UGeckoInstruction inst)
@@ -688,6 +690,8 @@ void JitArm64::cmpl(UGeckoInstruction inst)
   {
     SUB(CR, EncodeRegTo64(gpr.R(a)), EncodeRegTo64(gpr.R(b)));
   }
+
+  ComputeCRSO(CR);
 }
 
 void JitArm64::cmpi(UGeckoInstruction inst)
@@ -706,16 +710,19 @@ void JitArm64::cmpi(UGeckoInstruction inst)
   {
     s64 A = static_cast<s32>(gpr.GetImm(a));
     MOVI2R(CR, A - B);
-    return;
   }
-
-  SXTW(CR, gpr.R(a));
-
-  if (B != 0)
+  else
   {
-    auto WA = gpr.GetScopedReg();
-    SUBI2R(CR, CR, B, EncodeRegTo64(WA));
+    SXTW(CR, gpr.R(a));
+
+    if (B != 0)
+    {
+      auto WA = gpr.GetScopedReg();
+      SUBI2R(CR, CR, B, EncodeRegTo64(WA));
+    }
   }
+
+  ComputeCRSO(CR);
 }
 
 void JitArm64::cmpli(UGeckoInstruction inst)
@@ -733,16 +740,17 @@ void JitArm64::cmpli(UGeckoInstruction inst)
   {
     u64 A = gpr.GetImm(a);
     MOVI2R(CR, A - B);
-    return;
   }
-
-  if (!B)
+  else if (!B)
   {
     MOV(EncodeRegTo32(CR), gpr.R(a));
-    return;
+  }
+  else
+  {
+    SUBI2R(CR, EncodeRegTo64(gpr.R(a)), B, CR);
   }
 
-  SUBI2R(CR, EncodeRegTo64(gpr.R(a)), B, CR);
+  ComputeCRSO(CR);
 }
 
 void JitArm64::rlwinmx_internal(UGeckoInstruction inst, u32 sh)
