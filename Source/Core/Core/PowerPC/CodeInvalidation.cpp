@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/CodeInvalidation.h"
 
+#include <algorithm>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -71,15 +72,43 @@ void InvalidationQueue::QueueForOthers(u32 address, u32 length)
   {
     if (queue == this)
       continue;
-    queue->m_ranges.push_back({address, length});
+    queue->Append(address, length);
     queue->m_pending.store(true, std::memory_order_release);
   }
+}
+
+void InvalidationQueue::Append(u32 address, u32 length)
+{
+  if (m_everything)
+    return;
+  if (!m_ranges.empty())
+  {
+    CodeRange& last = m_ranges.back();
+    const u64 last_end = u64{last.address} + last.length;
+    const u64 end = u64{address} + length;
+    if (address <= last_end && end >= last.address)
+    {
+      const u64 merged_start = std::min(address, last.address);
+      last = {static_cast<u32>(merged_start),
+              static_cast<u32>(std::min<u64>(std::max(end, last_end) - merged_start, 0xffffffff))};
+      return;
+    }
+  }
+  if (m_ranges.size() == MAX_RANGES)
+  {
+    m_ranges.clear();
+    m_everything = true;
+    return;
+  }
+  m_ranges.push_back({address, length});
 }
 
 std::vector<CodeRange> InvalidationQueue::Take()
 {
   std::lock_guard lock(CodeLock());
   m_pending.store(false, std::memory_order_relaxed);
+  if (std::exchange(m_everything, false))
+    return {{0, 0x80000000}, {0x80000000, 0x80000000}};
   return std::exchange(m_ranges, {});
 }
 

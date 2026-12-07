@@ -1520,6 +1520,33 @@ void TestForkInvalidate()
   other.join();
 }
 
+// A context that is not run while others queue more invalidations than its queue holds drops every
+// block, not only the ones in the ranges it saw. The function is outside all of them. The code pages
+// are reported read-only, so no block verifies its words.
+void TestInvalidationOverflow()
+{
+  if (!Cached())
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_READ | PROT_EXEC);
+  Machine invalidator;
+  Machine m(invalidator);
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+  m.mmu.Write<u32>(li(3, 2), FUNCTION);
+
+  // Fewer than the queue holds, and elsewhere: the translated function stays
+  for (u32 i = 0; i < PowerPC::InvalidationQueue::MAX_RANGES; i++)
+    invalidator.context.InvalidateCode(0x20000 + i * 64, 32);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+
+  for (u32 i = 0; i <= PowerPC::InvalidationQueue::MAX_RANGES; i++)
+    invalidator.context.InvalidateCode(0x20000 + i * 64, 32);
+  CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+}
+
 // Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
 // last page (the commpage is at 0xffff8000) and a block whose last word is 0xfffffffc.
 void TestTopOfAddressSpace()
@@ -1653,6 +1680,7 @@ int main()
       {"CrossThreadRewrite", TestCrossThreadRewrite},
       {"ContextsComeAndGo", TestContextsComeAndGo},
       {"ForkInvalidate", TestForkInvalidate},
+      {"InvalidationOverflow", TestInvalidationOverflow},
       {"VerifiedCode", TestVerifiedCode},
       {"UnverifiedCode", TestUnverifiedCode},
       {"UnmappedCode", TestUnmappedCode},

@@ -106,6 +106,74 @@ void TestQueueForOthers()
   CHECK_EQ(b.Take().size(), size_t{1});
 }
 
+// A queue its owner does not drain stays bounded: ranges that touch merge into one, and past
+// MAX_RANGES separate ranges the queue holds the whole address space instead.
+void TestQueueBounded()
+{
+  constexpr size_t MAX = InvalidationQueue::MAX_RANGES;
+  InvalidationQueue a;
+  InvalidationQueue b;
+
+  // A loop of icbi over 10 MB is one range
+  for (u32 i = 0; i < 0x50000; i++)
+    a.QueueForOthers(0x100000 + i * 32, 32);
+  std::vector<CodeRange> taken = b.Take();
+  CHECK_EQ(taken.size(), size_t{1});
+  if (taken.size() == 1)
+  {
+    CHECK_EQ(taken[0].address, 0x100000u);
+    CHECK_EQ(taken[0].length, 0xa00000u);
+  }
+
+  // Overlapping ranges merge, a gap does not, and only the last entry is looked at
+  a.QueueForOthers(0x1000, 0x20);
+  a.QueueForOthers(0x1010, 0x20);
+  a.QueueForOthers(0x1000, 4);
+  a.QueueForOthers(0x2000, 0x20);
+  a.QueueForOthers(0x1000, 0x20);
+  taken = b.Take();
+  CHECK_EQ(taken.size(), size_t{3});
+  if (taken.size() == 3)
+  {
+    CHECK_EQ(taken[0].address == 0x1000 && taken[0].length == 0x30, true);
+    CHECK_EQ(taken[1].address == 0x2000 && taken[1].length == 0x20, true);
+    CHECK_EQ(taken[2].address == 0x1000 && taken[2].length == 0x20, true);
+  }
+
+  // Two halves of the address space make one range that a 32-bit length can hold
+  a.QueueForOthers(0, 0x80000000);
+  a.QueueForOthers(0x80000000, 0x80000000);
+  taken = b.Take();
+  CHECK_EQ(taken.size(), size_t{1});
+  if (taken.size() == 1)
+  {
+    CHECK_EQ(taken[0].address, 0u);
+    CHECK_EQ(taken[0].length, 0xffffffffu);
+  }
+
+  // MAX separate ranges are kept
+  for (u32 i = 0; i < MAX; i++)
+    a.QueueForOthers(0x10000 + i * 64, 32);
+  CHECK_EQ(b.Take().size(), MAX);
+
+  // One more makes the queue hold everything, in two halves, whatever follows until it is taken
+  for (u32 i = 0; i <= MAX; i++)
+    a.QueueForOthers(0x10000 + i * 64, 32);
+  a.QueueForOthers(0x900000, 4);
+  taken = b.Take();
+  CHECK_EQ(taken.size(), size_t{2});
+  if (taken.size() == 2)
+  {
+    CHECK_EQ(taken[0].address == 0 && taken[0].length == 0x80000000, true);
+    CHECK_EQ(taken[1].address == 0x80000000 && taken[1].length == 0x80000000, true);
+  }
+  CHECK_EQ(b.Pending(), false);
+
+  // and then it works as before
+  a.QueueForOthers(0x1000, 0x20);
+  CHECK_EQ(b.Take().size(), size_t{1});
+}
+
 // Threads that make a queue and end, while another thread invalidates: no queue stays registered
 // and no invalidation reaches one that has gone.
 void TestThreadsComeAndGo()
@@ -222,6 +290,7 @@ void TestForkWhileLockBusy()
 int main()
 {
   TestQueueForOthers();
+  TestQueueBounded();
   TestThreadsComeAndGo();
   TestForkDropsOtherThreads();
   TestForkWhileLockBusy();

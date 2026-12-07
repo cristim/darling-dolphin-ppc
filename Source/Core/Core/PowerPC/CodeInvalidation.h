@@ -47,14 +47,23 @@ public:
   bool Pending() const { return m_pending.load(std::memory_order_relaxed); }
 
   // Hands the owner the ranges queued since the last call and clears the flag. The owner applies
-  // them to its cache outside the lock.
+  // them to its cache outside the lock. A queue that its owner leaves undrained stays bounded: a
+  // range that touches the last one is merged into it (a loop of icbi over a region is one entry),
+  // and past MAX_RANGES entries the queue forgets them and Take returns the whole address space, in
+  // two halves because a length is 32 bits.
   std::vector<CodeRange> Take();
+
+  static constexpr size_t MAX_RANGES = 1024;
 
   // How many queues are registered in this process
   static size_t RegisteredCount();
 
 private:
+  void Append(u32 address, u32 length);
+
   std::atomic<bool> m_pending{false};
-  std::vector<CodeRange> m_ranges;  // guarded by CodeLock()
+  // Both guarded by CodeLock()
+  std::vector<CodeRange> m_ranges;
+  bool m_everything = false;  // more than MAX_RANGES were queued: Take returns everything
 };
 }  // namespace PowerPC
