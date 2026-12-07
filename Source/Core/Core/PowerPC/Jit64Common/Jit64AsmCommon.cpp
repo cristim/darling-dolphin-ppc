@@ -9,7 +9,6 @@
 #include "Common/CommonTypes.h"
 #include "Common/FloatUtils.h"
 #include "Common/Intrinsics.h"
-#include "Common/JitRegister.h"
 #include "Common/x64ABI.h"
 #include "Common/x64Emitter.h"
 #include "Core/PowerPC/Gekko.h"
@@ -44,8 +43,6 @@ void CommonAsmRoutines::GenConvertDoubleToSingle()
 {
   // Input in XMM0, output to RSCRATCH
   // Clobbers RSCRATCH/RSCRATCH2/XMM0/XMM1
-
-  const void* start = GetCodePtr();
 
   // Grab Exponent
   MOVQ_xmm(R(RSCRATCH), XMM0);
@@ -104,14 +101,10 @@ void CommonAsmRoutines::GenConvertDoubleToSingle()
 
   OR(32, R(RSCRATCH), R(RSCRATCH2));
   RET();
-
-  Common::JitRegister::Register(start, GetCodePtr(), "JIT_cdts");
 }
 
 void CommonAsmRoutines::GenFrsqrte()
 {
-  const void* start = GetCodePtr();
-
   // Assume input in XMM0.
   // This function clobbers all three RSCRATCH.
   MOVQ_xmm(R(RSCRATCH), XMM0);
@@ -205,14 +198,10 @@ void CommonAsmRoutines::GenFrsqrte()
   ABI_CallFunction(Common::ApproximateReciprocalSquareRoot);
   ABI_PopRegistersAndAdjustStack(QUANTIZED_REGS_TO_SAVE, 8);
   RET();
-
-  Common::JitRegister::Register(start, GetCodePtr(), "JIT_Frsqrte");
 }
 
 void CommonAsmRoutines::GenFres()
 {
-  const void* start = GetCodePtr();
-
   // Assume input in XMM0.
   // This function clobbers all three RSCRATCH.
   MOVQ_xmm(R(RSCRATCH), XMM0);
@@ -276,14 +265,10 @@ void CommonAsmRoutines::GenFres()
   ABI_CallFunction(Common::ApproximateReciprocal);
   ABI_PopRegistersAndAdjustStack(QUANTIZED_REGS_TO_SAVE, 8);
   RET();
-
-  Common::JitRegister::Register(start, GetCodePtr(), "JIT_Fres");
 }
 
 void CommonAsmRoutines::GenMfcr()
 {
-  const void* start = GetCodePtr();
-
   // Input: none
   // Output: RSCRATCH
   // This function clobbers all three RSCRATCH.
@@ -317,8 +302,6 @@ void CommonAsmRoutines::GenMfcr()
     OR(32, R(dst), R(cr_val));
   }
   RET();
-
-  Common::JitRegister::Register(start, GetCodePtr(), "JIT_Mfcr");
 }
 
 // Inputs:
