@@ -65,7 +65,7 @@ void CPUContext::SingleStep()
 void CPUContext::InvalidateCode(u32 address, u32 length)
 {
   if (m_cached)
-    m_cached->GetBlockCache()->InvalidateICache(address, length);
+    m_cached->InvalidateCode(address, length);
 }
 
 TranslationCounts CPUContext::GetTranslationCounts() const

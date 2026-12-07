@@ -221,6 +221,18 @@ bool JitBase::ShouldHandleFPExceptionForInstruction(const PPCAnalyst::CodeOp* op
     return false;
 }
 
+void JitBase::InvalidateCode(u32 address, u32 length)
+{
+  GetBlockCache()->InvalidateICache(address, length);
+  m_invalidations.QueueForOthers(address, length);
+}
+
+void JitBase::DrainInvalidations(JitBase& jit)
+{
+  for (const PowerPC::CodeRange& range : jit.m_invalidations.Take())
+    jit.GetBlockCache()->InvalidateICache(range.address, range.length);
+}
+
 bool JitBase::RecordVerifiedWords(JitBlock& block)
 {
   const std::span<const PPCAnalyst::CodeOp> ops(m_code_buffer.data(), code_block.m_num_instructions);

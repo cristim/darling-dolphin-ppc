@@ -54,6 +54,10 @@ public:
   // InvalidateInstructionCache run inside a block: ClearCache aborts there, and InvalidateCode is
   // allowed because it only poisons the entry of a block.
   void ClearCache();
+  // InvalidateCode drops the blocks of this context at once and queues the range for the process's
+  // other contexts, which drop them when they next poll (a block boundary). Call it on the context's
+  // own thread, after the new code is written. For a page that becomes writable, call ProtectCode
+  // first: a context that drained the range at once would otherwise translate the page unverified.
   void InvalidateCode(u32 address, u32 length);
 
   // What the core has translated so far, and how much of it verifies its code (CodeProtection.h);

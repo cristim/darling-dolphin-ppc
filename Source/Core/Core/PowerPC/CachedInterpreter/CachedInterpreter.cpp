@@ -63,6 +63,10 @@ void CachedInterpreter::Shutdown()
 
 void CachedInterpreter::ExecuteOneBlock()
 {
+  // The dispatcher's poll for the other threads' invalidations (plan section 3). Every block ends
+  // here, so isync (which ends its block) and the downcount refill are covered too.
+  if (HasPendingInvalidations())
+    DrainInvalidations(*this);
   const u8* normal_entry = m_block_cache.Dispatch();
   if (!normal_entry)
   {
