@@ -147,8 +147,6 @@ protected:
   bool m_cleanup_after_stackfault = false;
   u8* m_stack_guard = nullptr;
 
-  [[nodiscard]] bool CheckValidity() const;
-
   void RefreshConfig();
 
   void InitFastmemArena();

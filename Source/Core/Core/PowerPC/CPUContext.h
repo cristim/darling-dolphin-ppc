@@ -4,11 +4,16 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/PowerPC/RunFrame.h"
+
+class CachedInterpreter;
 
 namespace PowerPC
 {
@@ -21,8 +26,8 @@ class CPUContext
 {
 public:
   // `mmu_base` is the host address of guest address 0. The state starts in user mode, with the
-  // floating-point unit available.
-  explicit CPUContext(uintptr_t mmu_base);
+  // floating-point unit available. `core` runs the guest's code in Run; the JIT is not built yet.
+  explicit CPUContext(uintptr_t mmu_base, CoreType core = CoreType::Interpreter);
   CPUContext(const CPUContext&) = delete;
   CPUContext& operator=(const CPUContext&) = delete;
   ~CPUContext();
@@ -30,6 +35,24 @@ public:
   PowerPCState& GetPPCState() { return m_ppc_state; }
   MMU& GetMMU() { return m_mmu; }
   Interpreter& GetInterpreter() { return m_interpreter; }
+  CoreType GetCoreType() const { return m_core; }
+
+  // Runs guest code on the context's core until Stop() or, if `max_instructions` is above 0, until
+  // that many have run (see RunFrame for how a block-based core counts). A host callback may call
+  // Run again on this context; Stop() stops only the innermost run.
+  RunEnd Run(Host& host, int max_instructions = 0);
+  RunEnd Run(int max_instructions = 0) { return Run(GetHost(), max_instructions); }
+  void Stop() { m_interpreter.Stop(); }
+  // One instruction on the interpreter, one block on a cached core, outside a run
+  void SingleStep();
+
+  // Drops every translated block, or those of [address, address + length), at any depth of nested
+  // runs. The interpreter has none. The range may not reach the top of the address space.
+  // SystemCall and Exception are called from the run loop, so either may call both. TimeBase and
+  // InvalidateInstructionCache run inside a block: ClearCache aborts there, and InvalidateCode is
+  // allowed because it only poisons the entry of a block.
+  void ClearCache();
+  void InvalidateCode(u32 address, u32 length);
 
   // The host that system calls and exceptions go to; a nested run may use another (see
   // Interpreter::Run).
@@ -40,5 +63,7 @@ private:
   PowerPCState m_ppc_state;
   MMU m_mmu;
   Interpreter m_interpreter;
+  CoreType m_core;
+  std::unique_ptr<CachedInterpreter> m_cached;
 };
 }  // namespace PowerPC
