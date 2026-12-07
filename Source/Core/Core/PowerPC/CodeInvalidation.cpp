@@ -65,12 +65,22 @@ InvalidationQueue::~InvalidationQueue()
 
 void InvalidationQueue::QueueForOthers(u32 address, u32 length)
 {
+  Distribute(this, address, length);
+}
+
+void InvalidationQueue::QueueForAll(u32 address, u32 length)
+{
+  Distribute(nullptr, address, length);
+}
+
+void InvalidationQueue::Distribute(const InvalidationQueue* except, u32 address, u32 length)
+{
   if (length == 0)
     return;
   std::lock_guard lock(CodeLock());
   for (const auto& [queue, owner] : GetRegistry().queues)
   {
-    if (queue == this)
+    if (queue == except)
       continue;
     queue->Append(address, length);
     queue->m_pending.store(true, std::memory_order_release);

@@ -106,6 +106,33 @@ void TestQueueForOthers()
   CHECK_EQ(b.Take().size(), size_t{1});
 }
 
+// A caller without a queue reaches every registered queue, and registers nothing
+void TestQueueForAll()
+{
+  const size_t baseline = InvalidationQueue::RegisteredCount();
+  InvalidationQueue a;
+  InvalidationQueue b;
+  CHECK_EQ(InvalidationQueue::RegisteredCount(), baseline + 2);
+
+  InvalidationQueue::QueueForAll(0x2000, 0);  // an empty range queues nothing
+  CHECK_EQ(a.Pending(), false);
+  CHECK_EQ(b.Pending(), false);
+
+  InvalidationQueue::QueueForAll(ADDRESS, LENGTH);
+  CHECK_EQ(InvalidationQueue::RegisteredCount(), baseline + 2);
+  for (InvalidationQueue* queue : {&a, &b})
+  {
+    CHECK_EQ(queue->Pending(), true);
+    const std::vector<CodeRange> taken = queue->Take();
+    CHECK_EQ(taken.size(), size_t{1});
+    if (taken.size() == 1)
+    {
+      CHECK_EQ(taken[0].address, ADDRESS);
+      CHECK_EQ(taken[0].length, LENGTH);
+    }
+  }
+}
+
 // A queue its owner does not drain stays bounded: ranges that touch merge into one, and past
 // MAX_RANGES separate ranges the queue holds the whole address space instead.
 void TestQueueBounded()
@@ -290,6 +317,7 @@ void TestForkWhileLockBusy()
 int main()
 {
   TestQueueForOthers();
+  TestQueueForAll();
   TestQueueBounded();
   TestThreadsComeAndGo();
   TestForkDropsOtherThreads();

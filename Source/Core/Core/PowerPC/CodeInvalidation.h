@@ -42,6 +42,10 @@ public:
   // come before this call, so that a queue drained at once does not translate it as read-only.
   void QueueForOthers(u32 address, u32 length);
 
+  // The same for a caller that has no queue of its own (a thread that never ran guest code), so
+  // every registered queue gets the range, and nothing is registered for the call.
+  static void QueueForAll(u32 address, u32 length);
+
   // True if Take would return something. A cheap load for the owner's poll; the lock is taken only
   // when it is set.
   bool Pending() const { return m_pending.load(std::memory_order_relaxed); }
@@ -59,6 +63,7 @@ public:
   static size_t RegisteredCount();
 
 private:
+  static void Distribute(const InvalidationQueue* except, u32 address, u32 length);
   void Append(u32 address, u32 length);
 
   std::atomic<bool> m_pending{false};
