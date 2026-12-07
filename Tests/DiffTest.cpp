@@ -5,11 +5,12 @@
 // the reference core (the interpreter) and a core under test, and compares what a guest can see
 // when the stream ends. A new core plugs in with a Core subclass and one RunDiff call in main().
 //
-//   difftest [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L]
-//            [--budget N] [--self-test]
+//   difftest [--core C] [--group G] [--edge] [--reuse P] [--seed S] [--streams N]
+//            [--max-len L] [--budget N] [--self-test]
 //
 // --group picks the instruction generator, and --edge runs the group's list of targeted cases
-// instead of random streams. A failure prints a replay line with its group and seed. Guest
+// instead of random streams. --core picks the core under test: interpreter (the default, which
+// then only tests the harness) or cached. A failure prints a replay line with its group and seed. Guest
 // memory is a 64 KiB window at a fixed low address with the guest's base at 0, as in Darling: a
 // stray guest address faults (DSI or ISI) instead of touching host memory.
 
@@ -31,6 +32,7 @@
 
 #include "Common/CommonTypes.h"
 #include "DiffGroups.h"
+#include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -180,6 +182,29 @@ struct InterpreterCore : Core
     if (interpreter.Run(g_budget) == PowerPC::RunEnd::Budget)
       host.Record(state, Outcome::Budget, 0);
   }
+};
+
+// The cached interpreter, on one context for all streams: each stream's code is new, so the code
+// area's blocks are dropped before it, and the registers it starts from are copied in.
+struct CachedCore final : Core
+{
+  const char* Name() const override { return "cached interpreter"; }
+  const char* ReplayFlags() const override { return "--core cached "; }
+  void Run(PowerPC::PowerPCState& state, PowerPC::MMU& mmu, StreamHost& host) override
+  {
+    if (!context)
+      context = std::make_unique<PowerPC::CPUContext>(mmu.GetBase(), PowerPC::CoreType::CachedInterpreter);
+    PowerPC::PowerPCState& own = context->GetPPCState();
+    u8* const mem_ptr = own.mem_ptr;
+    std::memcpy(static_cast<void*>(&own), &state, sizeof(state));
+    own.mem_ptr = mem_ptr;
+    context->InvalidateCode(CODE, MAX_LEN * 4 + 8);
+    host.stop = [&] { context->Stop(); };
+    if (context->Run(host, g_budget) == PowerPC::RunEnd::Budget)
+      host.Record(own, Outcome::Budget, 0);
+  }
+
+  std::unique_ptr<PowerPC::CPUContext> context;
 };
 
 template <class T>
@@ -514,11 +539,10 @@ u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, const Case
   return mismatches;
 }
 
-// The harness relies on a DSI, an ISI and the budget ending a stream and being recorded; an address
-// far outside the window must fault, not reach the host
-bool CheckEndings()
+// The harness relies on a DSI, an ISI and the budget ending a stream and being recorded, on the
+// core under test too; an address far outside the window must fault, not reach the host
+bool CheckEndings(Core& core)
 {
-  InterpreterCore core;
   const u32 lis_r3_8000 = (15u << 26) | (3 << 21) | 0x8000;
   const u32 lwz_r4 = (32u << 26) | (4 << 21) | (3 << 16);
   const u32 stw_r4 = (36u << 26) | (4 << 21) | (3 << 16) | 4;
@@ -564,6 +588,7 @@ int main(int argc, char** argv)
   u32 max_len = 64;
   bool self_test = false;
   bool edge = false;
+  bool cached = false;
   GenOptions options;
   const Group* group = FindGroup(DEFAULT_GROUP);
   for (int i = 1; i < argc; i++)
@@ -574,6 +599,13 @@ int main(int argc, char** argv)
       self_test = true;
     else if (arg == "--edge")
       edge = true;
+    else if (arg == "--core")
+    {
+      if (std::string(value) != "interpreter" && std::string(value) != "cached")
+        Die("unknown core", value);
+      cached = std::string(value) == "cached";
+      i++;
+    }
     else if (arg == "--group")
     {
       group = FindGroup(value);
@@ -592,7 +624,7 @@ int main(int argc, char** argv)
     else if (arg == "--budget")
       g_budget = int(ParseNumber("--budget", value, 1, INT32_MAX)), i++;
     else
-      Die("usage: difftest [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
+      Die("usage: difftest [--core interpreter|cached] [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
           "[--budget N] [--self-test]");
   }
   if (edge && !group->edge_cases)
@@ -610,7 +642,10 @@ int main(int argc, char** argv)
   const CaseSource source{*group, options, max_len, edge ? &edge_cases : nullptr, seed};
   std::printf("difftest: group %s, seed 0x%llx, %llu %s%s\n", group->name, ull(seed), ull(streams),
               edge ? "edge cases" : "streams", self_test ? " (self-test)" : "");
-  if (!CheckEndings())
+  InterpreterCore interpreter;  // with --core interpreter, the interpreter is its own test
+  CachedCore cached_core;
+  Core& test = cached ? static_cast<Core&>(cached_core) : static_cast<Core&>(interpreter);
+  if (!CheckEndings(test))
     return 1;
   if (self_test)
   {
@@ -624,8 +659,7 @@ int main(int argc, char** argv)
                 ull(detected), ull(runs), corrupting.targets.size());
     return detected == runs ? 0 : 1;
   }
-  InterpreterCore interpreter;  // until another core exists, the interpreter is its own test
-  const u64 mismatches = RunDiff(reference, interpreter, seed, streams, source, 5);
-  std::printf("%s: %llu of %llu streams differ\n", interpreter.Name(), ull(mismatches), ull(streams));
+  const u64 mismatches = RunDiff(reference, test, seed, streams, source, 5);
+  std::printf("%s: %llu of %llu streams differ\n", test.Name(), ull(mismatches), ull(streams));
   return mismatches == 0 ? 0 : 1;
 }

@@ -13,6 +13,8 @@ target_link_libraries(dolphin-ppc-diff-test PRIVATE dolphin-ppc)
 set_target_properties(dolphin-ppc-diff-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 add_test(NAME difftest COMMAND dolphin-ppc-diff-test --group int --streams 20000)
 add_test(NAME difftest-int-edge COMMAND dolphin-ppc-diff-test --group int --edge)
+add_test(NAME difftest-cached COMMAND dolphin-ppc-diff-test --core cached --group int --streams 20000)
+add_test(NAME difftest-int-edge-cached COMMAND dolphin-ppc-diff-test --core cached --group int --edge)
 add_test(NAME difftest-self COMMAND dolphin-ppc-diff-test --self-test)
 
 add_executable(dolphin-ppc-jitbase-test JitBaseTest.cpp)
