@@ -29,6 +29,7 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "Common/CommonTypes.h"
 #include "DiffGroups.h"
@@ -41,11 +42,9 @@
 
 namespace
 {
-constexpr u32 WINDOW = 0x10000000;
-constexpr u32 WINDOW_SIZE = 0x10000;
+constexpr u32 WINDOW = WINDOW_ADDRESS;
 constexpr u32 CODE = CODE_ADDRESS;
-static_assert(CODE == WINDOW + 0x1000);
-constexpr u32 DATA = WINDOW + 0x4000;
+constexpr u32 DATA = DATA_ADDRESS;
 constexpr u32 MAX_LEN = (DATA - CODE) / 4 - 1;  // the stream and its sc fit before the data
 constexpr u32 SC = 0x44000002;
 constexpr u32 SPR_VRSAVE = 256;
@@ -315,7 +314,17 @@ u8* MapWindow()
       Die("the low 4 GiB are not empty, and guest memory needs them", line);
   }
   std::fclose(maps);
+  if (u64(sysconf(_SC_PAGESIZE)) > DATA - WINDOW)
+    Die("the host page is larger than the code area, so the code cannot be made read-only");
   return static_cast<u8*>(window);
+}
+
+// A store into its own code would run differently on a core that caches blocks, so the code is
+// read-only while a stream runs: such a store is a DSI on every core
+void SetCodeProtection(int prot)
+{
+  if (mprotect(reinterpret_cast<void*>(WINDOW), DATA - WINDOW, prot) != 0)
+    Die("cannot change the protection of the code pages", std::strerror(errno));
 }
 
 u32 PickU32(std::mt19937_64& rng)
@@ -401,7 +410,7 @@ std::vector<u32> GeneratePlaceholder(std::mt19937_64& rng, u32 length, const Gen
 }
 
 const Group PLACEHOLDER_GROUP = {"placeholder", GeneratePlaceholder, nullptr, true};
-const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP, &BRANCH_GROUP};
+const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP, &BRANCH_GROUP, &LOAD_STORE_GROUP};
 constexpr const char* DEFAULT_GROUP = "int";
 
 const Group* FindGroup(const std::string& name)
@@ -454,11 +463,13 @@ std::unique_ptr<Snapshot> RunStream(Core& core, u64 seed, const Case& test_case)
   PowerPC::PowerPCState state;
   PowerPC::MMU mmu(uintptr_t{0}, state);
   StreamHost host(reinterpret_cast<const u8*>(WINDOW));
+  SetCodeProtection(PROT_READ | PROT_WRITE);
   InitState(seed, test_case, state, mmu);
   const auto& stream = test_case.stream;
   for (size_t i = 0; i < stream.size(); i++)
     mmu.Write<u32>(stream[i], CODE + u32(i) * 4);
   mmu.Write<u32>(SC, CODE + u32(stream.size()) * 4);
+  SetCodeProtection(PROT_READ);
   core.Run(state, mmu, host);
   if (!host.snapshot)
     Die("a core returned without a snapshot", core.Name());
@@ -510,7 +521,7 @@ void Report(const Core& test, const CaseSource& source, u64 seed, const Case& te
 
 // Returns how many streams differed, and prints the first `max_reports` of them
 u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, const CaseSource& source,
-            u64 max_reports)
+            u64 max_reports, u64* exception_endings = nullptr)
 {
   u64 mismatches = 0;
   for (u64 i = 0; i < streams; i++)
@@ -521,6 +532,8 @@ u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, const Case
     const Case test_case = source.Get(i, seed);
     const auto expected = RunStream(reference, seed, test_case);
     const auto actual = RunStream(test, seed, test_case);
+    if (exception_endings && expected->outcome == u32(Outcome::Exception))
+      ++*exception_endings;
     const bool reference_timed_out = expected->outcome == u32(Outcome::Budget);
     const bool test_timed_out = actual->outcome == u32(Outcome::Budget);
     // A group that claims its streams reach the sc has emitted what the interpreter rejects
@@ -678,7 +691,9 @@ int main(int argc, char** argv)
                 ull(detected), ull(runs), corrupting.targets.size());
     return detected == runs ? 0 : 1;
   }
-  const u64 mismatches = RunDiff(reference, test, seed, streams, source, 5);
-  std::printf("%s: %llu of %llu streams differ\n", test.Name(), ull(mismatches), ull(streams));
+  u64 exception_endings = 0;
+  const u64 mismatches = RunDiff(reference, test, seed, streams, source, 5, &exception_endings);
+  std::printf("%s: %llu of %llu streams differ (%llu ended in an exception)\n", test.Name(),
+              ull(mismatches), ull(streams), ull(exception_endings));
   return mismatches == 0 ? 0 : 1;
 }
