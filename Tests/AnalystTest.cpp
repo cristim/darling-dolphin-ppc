@@ -6,6 +6,8 @@
 
 #include <csignal>
 #include <cstdio>
+#include <memory>
+#include <vector>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -13,6 +15,7 @@
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/MMU.h"
+#include "Core/PowerPC/PPCAnalyst.h"
 
 namespace
 {
@@ -135,12 +138,110 @@ void TestTryReadInstruction()
   result = mmu.TryReadInstruction(2 * BLOCK);
   CHECK_EQ(result.valid, true);
 }
+
+constexpr u32 addi(u32 d, u32 a, u32 imm)
+{
+  return 14u << 26 | d << 21 | a << 16 | (imm & 0xffff);
+}
+constexpr u32 cmpwi(u32 a, u32 imm)
+{
+  return 11u << 26 | a << 16 | (imm & 0xffff);
+}
+// bc BO, BI, target: `displacement` is in bytes from the branch
+constexpr u32 bc(u32 bo, u32 bi, s32 displacement)
+{
+  return 16u << 26 | bo << 21 | bi << 16 | (u32(displacement) & 0xfffc);
+}
+constexpr u32 b(s32 displacement)
+{
+  return 18u << 26 | (u32(displacement) & 0x3fffffc);
+}
+constexpr u32 BEQ_BO = 12;
+constexpr u32 CR0_EQ = 2;
+
+// What the analyzer found in a block that starts at `address`, with the options a JIT sets
+struct Analysis
+{
+  PPCAnalyst::CodeBlock block;
+  PPCAnalyst::CodeBuffer code;
+  u32 next_address;
+};
+
+std::unique_ptr<Analysis> Analyze(const PowerPC::MMU& mmu, u32 address)
+{
+  PPCAnalyst::PPCAnalyzer analyzer(mmu);
+  analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
+  analyzer.SetBranchFollowingEnabled(true);
+
+  static PPCAnalyst::BlockStats stats;
+  static PPCAnalyst::BlockRegStats gpa, fpa;
+  auto result = std::make_unique<Analysis>();
+  result->block.m_stats = &stats;
+  result->block.m_gpa = &gpa;
+  result->block.m_fpa = &fpa;
+  result->code.resize(32);
+  result->next_address = analyzer.Analyze(address, &result->block, &result->code, 32);
+  return result;
+}
+
+void TestBlockEndsBeforeUnmappedPage()
+{
+  GuestMemory memory;
+  FaultHandler handler;
+  const PowerPC::MMU mmu(memory.Base());
+  for (u32 i = 0; i < 4; i++)
+    mmu.Write<u32>(addi(3, 3, 1), BLOCK - 16 + 4 * i);
+
+  // The last readable word is the last of its block, and the word after it is unreadable: the
+  // block ends there and the guest raises nothing until it runs past it.
+  const auto analysis = Analyze(mmu, BLOCK - 16);
+  CHECK_EQ(analysis->block.m_num_instructions, 4u);
+  CHECK_EQ(analysis->block.m_memory_exception, false);
+  CHECK_EQ(analysis->next_address, BLOCK);
+}
+
+void TestBranchesIntoUnmappedPage()
+{
+  GuestMemory memory;
+  FaultHandler handler;
+  const PowerPC::MMU mmu(memory.Base());
+  // A conditional branch is never followed, and a followed one stops the block at its target
+  constexpr u32 START = 0x100;
+  constexpr u32 CONDITIONAL_TARGET = BLOCK + 0x40;
+  constexpr u32 FOLLOWED_TARGET = BLOCK + 0x80;
+  mmu.Write<u32>(cmpwi(3, 0), START);
+  mmu.Write<u32>(bc(BEQ_BO, CR0_EQ, CONDITIONAL_TARGET - (START + 4)), START + 4);
+  mmu.Write<u32>(b(FOLLOWED_TARGET - (START + 8)), START + 8);
+
+  const auto analysis = Analyze(mmu, START);
+  CHECK_EQ(analysis->block.m_num_instructions, 3u);
+  CHECK_EQ(analysis->block.m_memory_exception, false);
+  CHECK_EQ(analysis->code[1].branchTo, CONDITIONAL_TARGET);
+  CHECK_EQ(analysis->code[2].branchAction == PPCAnalyst::BranchAction::Follow, true);
+  CHECK_EQ(analysis->next_address, FOLLOWED_TARGET);
+}
+
+void TestFirstWordUnmapped()
+{
+  GuestMemory memory;
+  FaultHandler handler;
+  const PowerPC::MMU mmu(memory.Base());
+
+  // Only a block that cannot read its first word is an instruction fetch fault
+  const auto analysis = Analyze(mmu, BLOCK + 8);
+  CHECK_EQ(analysis->block.m_num_instructions, 0u);
+  CHECK_EQ(analysis->block.m_memory_exception, true);
+}
 }  // namespace
 
 int main()
 {
   TestGuard();
   TestTryReadInstruction();
+  TestBlockEndsBeforeUnmappedPage();
+  TestBranchesIntoUnmappedPage();
+  TestFirstWordUnmapped();
   if (s_failures != 0)
   {
     std::fprintf(stderr, "%d check(s) failed\n", s_failures);

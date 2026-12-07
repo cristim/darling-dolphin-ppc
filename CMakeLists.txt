@@ -20,6 +20,8 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Core/PowerPC/CPUContext.cpp
 	Source/Core/Core/PowerPC/HostFault.cpp
 	Source/Core/Core/PowerPC/PowerPC.cpp
+	Source/Core/Core/PowerPC/PPCAnalyst.cpp
+	Source/Core/Core/PowerPC/PPCTables.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_Branch.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp

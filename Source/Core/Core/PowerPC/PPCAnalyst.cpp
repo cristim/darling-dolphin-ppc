@@ -12,7 +12,6 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 namespace PPCAnalyst
 {
@@ -60,9 +59,7 @@ static u32 GetSPRIndex(UGeckoInstruction inst)
 
 static bool InstructionCanEndBlock(const CodeOp& op)
 {
-  return (op.opinfo->flags & FL_ENDBLOCK) &&
-         (!IsMtspr(op.inst) || GetSPRIndex(op.inst) == SPR_MMCR0 ||
-          GetSPRIndex(op.inst) == SPR_MMCR1);
+  return (op.opinfo->flags & FL_ENDBLOCK) != 0;
 }
 
 bool PPCAnalyzer::CanSwapAdjacentOps(const CodeOp& a, const CodeOp& b) const
@@ -369,16 +366,6 @@ void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
   }
 }
 
-static bool CanCauseGatherPipeInterruptCheck(const CodeOp& op)
-{
-  // eieio
-  if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 854)
-    return true;
-
-  return op.opinfo->type == OpType::Store || op.opinfo->type == OpType::StoreFP ||
-         op.opinfo->type == OpType::StorePS;
-}
-
 u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
                          std::size_t block_size) const
 {
@@ -396,7 +383,6 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
   block->m_broken = false;
   block->m_memory_exception = false;
   block->m_num_instructions = 0;
-  block->m_gqr_used = BitSet8(0);
   block->m_physical_addresses.clear();
 
   CodeOp* const code = buffer->data();
@@ -409,11 +395,9 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
 
   const bool enable_follow = m_enable_branch_following;
 
-  auto& system = Core::System::GetInstance();
-  auto& mmu = system.GetMMU();
   for (std::size_t i = 0; i < block_size; ++i)
   {
-    auto result = mmu.TryReadInstruction(address);
+    auto result = m_mmu.TryReadInstruction(address);
     if (!result.valid)
     {
       if (i == 0)
@@ -522,8 +506,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
       }
     }
 
-    if (follow && code[i].branchAction != BranchAction::IdleLoop &&
-        numFollows < BRANCH_FOLLOWING_THRESHOLD)
+    if (follow && numFollows < BRANCH_FOLLOWING_THRESHOLD)
     {
       // Follow the unconditional branch.
       code[i].branchAction = BranchAction::Follow;
@@ -570,16 +553,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
   {
     CodeOp& op = code[i];
 
-    if (CanCauseGatherPipeInterruptCheck(op))
-    {
-      // If we're doing a gather pipe interrupt check after this instruction, we need to
-      // be able to flush all registers, so we can't have any discarded registers.
-      gprDiscardable = BitSet32{};
-      fprDiscardable = BitSet32{};
-      crDiscardable = BitSet8{};
-    }
-
-    const bool may_exit_block = hle || breakpoint || op.canEndBlock || op.canCauseException;
+    const bool may_exit_block = op.canEndBlock || op.canCauseException;
 
     const bool opWantsFPRF = op.wantsFPRF;
     const bool opWantsCA = op.wantsCA;
@@ -612,20 +586,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
     if (!IsStfd(op.inst))
       fprInXmm |= op.fregsIn;
 
-    if (hle || breakpoint)
-    {
-      gprWillBeRead = BitSet32{};
-      gprWillBeWritten = BitSet32{};
-      fprWillBeRead = BitSet32{};
-      fprWillBeWritten = BitSet32{};
-      fprInXmm = BitSet32{};
-      crWillBeRead = BitSet8{};
-      crWillBeWritten = BitSet8{};
-      gprDiscardable = BitSet32{};
-      fprDiscardable = BitSet32{};
-      crDiscardable = BitSet8{};
-    }
-    else if (op.canEndBlock || op.canCauseException)
+    if (op.canEndBlock || op.canCauseException)
     {
       gprDiscardable = BitSet32{};
       fprDiscardable = BitSet32{};
@@ -644,7 +605,6 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
 
   // Forward scan, for flags that need the other direction for calculation.
   BitSet32 fprIsSingle, fprIsDuplicated, fprIsStoreSafe;
-  BitSet8 gqrUsed, gqrModified;
   for (u32 i = 0; i < block->m_num_instructions; i++)
   {
     CodeOp& op = code[i];
@@ -681,11 +641,6 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
         fprIsSingle[op.fregOut] = (fprIsSingle & bitexact_inputs) == bitexact_inputs;
         fprIsDuplicated[op.fregOut] = false;
       }
-      else if (op.opinfo->type == OpType::PS || op.opinfo->type == OpType::LoadPS)
-      {
-        fprIsSingle[op.fregOut] = true;
-        fprIsDuplicated[op.fregOut] = false;
-      }
       else
       {
         fprIsSingle[op.fregOut] = false;
@@ -715,26 +670,11 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
         // for anything else, we can use fast single -> double conversion after the load.
 
         fprIsStoreSafe[op.fregOut] =
-            op.opinfo->type == OpType::SingleFP || op.opinfo->type == OpType::PS || IsFrsp(op.inst);
+            op.opinfo->type == OpType::SingleFP || IsFrsp(op.inst);
       }
     }
     op.fprIsStoreSafeAfterInst = fprIsStoreSafe;
-
-    if (op.opinfo->type == OpType::StorePS || op.opinfo->type == OpType::LoadPS)
-    {
-      const int gqr = op.inst.OPCD == 4 ? op.inst.Ix : op.inst.I;
-      gqrUsed[gqr] = true;
-    }
-
-    if (IsMtspr(op.inst))
-    {
-      const int gqr = GetSPRIndex(op.inst) - SPR_GQR0;
-      if (gqr >= 0 && gqr <= 7)
-        gqrModified[gqr] = true;
-    }
   }
-  block->m_gqr_used = gqrUsed;
-  block->m_gqr_modified = gqrModified;
   block->m_gpr_inputs = gprWillBeRead;
   return address;
 }

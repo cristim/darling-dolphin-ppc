@@ -62,8 +62,8 @@ void JitTrampoline(JitBase& jit, u32 em_address)
 }
 
 JitBase::JitBase(PowerPC::CPUContext& context)
-    : m_code_buffer(code_buffer_size), m_context(context), m_ppc_state(context.GetPPCState()),
-      m_mmu(context.GetMMU())
+    : m_code_buffer(code_buffer_size), analyzer(context.GetMMU()), m_context(context),
+      m_ppc_state(context.GetPPCState()), m_mmu(context.GetMMU())
 {
   // The JIT is responsible for calling RefreshConfig on Init and ClearCache
 }
