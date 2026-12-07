@@ -19,8 +19,6 @@
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 
-class HostDisassembler;
-
 class JitArm64 : public JitBase, public Arm64Gen::ARM64CodeBlock, public CommonAsmRoutinesBase
 {
 public:
@@ -71,7 +69,6 @@ public:
 
   // Branch
   void sc(UGeckoInstruction inst);
-  void rfi(UGeckoInstruction inst);
   void bx(UGeckoInstruction inst);
   void bcx(UGeckoInstruction inst);
   void bcctrx(UGeckoInstruction inst);
@@ -112,7 +109,6 @@ public:
   void divwux(UGeckoInstruction inst);
 
   // System Registers
-  void mtmsr(UGeckoInstruction inst);
   void mfmsr(UGeckoInstruction inst);
   void mcrf(UGeckoInstruction inst);
   void mcrxr(UGeckoInstruction inst);
@@ -297,8 +293,6 @@ protected:
   void GenerateFmaddsEft();
 
   void EmitUpdateMembase();
-  void MSRUpdated(u32 msr);
-  void MSRUpdated(Arm64Gen::ARM64Reg msr);
 
   // Exits
   void
@@ -307,10 +301,6 @@ protected:
   void
   WriteExit(Arm64Gen::ARM64Reg dest, bool LK = false, u32 exit_address_after_return = 0,
             Arm64Gen::ARM64Reg exit_address_after_return_reg = Arm64Gen::ARM64Reg::INVALID_REG);
-  void WriteExceptionExit(u32 destination, bool only_external = false,
-                          bool always_exception = false);
-  void WriteExceptionExit(Arm64Gen::ARM64Reg dest, bool only_external = false,
-                          bool always_exception = false);
   void WriteConditionalExceptionExit(int exception, u64 increment_sp_on_exit = 0);
   void WriteConditionalExceptionExit(int exception, Arm64Gen::ARM64Reg temp_gpr,
                                      Arm64Gen::ARM64Reg temp_fpr = Arm64Gen::ARM64Reg::INVALID_REG,
@@ -406,6 +396,4 @@ protected:
   Common::RangeSizeSet<u8*> m_free_ranges_near_1;
   Common::RangeSizeSet<u8*> m_free_ranges_far_0;
   Common::RangeSizeSet<u8*> m_free_ranges_far_1;
-
-  std::unique_ptr<HostDisassembler> m_disassembler;
 };
