@@ -1,0 +1,217 @@
+// Copyright (C) 2026 Lubos Dolezel
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Group G1 of the differential test: the integer ALU, compare, XER, rotate and shift instructions.
+// No loads, stores or branches, so every stream ends at its sc. mcrxr, mfcr and mtcrf belong to
+// G2, the CR group.
+
+#include "DiffGroups.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <string>
+
+namespace
+{
+enum class Form : u8
+{
+  XO,     // rD, rA, rB, OE, Rc
+  X,      // rS, rA (the destination), rB, Rc
+  XSh,    // srawi: rS, rA (the destination), SH, Rc
+  Cmp,    // crfD, rA, rB
+  DCmp,   // crfD, rA, 16-bit immediate
+  D,      // rD, rA, 16-bit immediate
+  DLogic, // rS, rA (the destination), 16-bit immediate
+  M,      // rlwimi, rlwinm: rS, rA (the destination), SH, MB, ME, Rc
+  MReg,   // rlwnm: rS, rA (the destination), rB, MB, ME, Rc
+};
+
+constexpr u8 NO_B = 1;    // the rB field must be zero
+constexpr u8 NO_OE = 2;   // the OE bit is reserved and must be zero
+constexpr u8 USES_CA = 4; // reads XER[CA]
+
+struct Op
+{
+  const char* name;
+  Form form;
+  u8 opcd;
+  u16 xo;
+  u8 flags = 0;
+};
+
+constexpr Op OPS[] = {
+    {"add", Form::XO, 31, 266},
+    {"addc", Form::XO, 31, 10},
+    {"adde", Form::XO, 31, 138, USES_CA},
+    {"addme", Form::XO, 31, 234, NO_B | USES_CA},
+    {"addze", Form::XO, 31, 202, NO_B | USES_CA},
+    {"subf", Form::XO, 31, 40},
+    {"subfc", Form::XO, 31, 8},
+    {"subfe", Form::XO, 31, 136, USES_CA},
+    {"subfme", Form::XO, 31, 232, NO_B | USES_CA},
+    {"subfze", Form::XO, 31, 200, NO_B | USES_CA},
+    {"neg", Form::XO, 31, 104, NO_B},
+    {"mullw", Form::XO, 31, 235},
+    {"mulhw", Form::XO, 31, 75, NO_OE},
+    {"mulhwu", Form::XO, 31, 11, NO_OE},
+    {"divw", Form::XO, 31, 491},
+    {"divwu", Form::XO, 31, 459},
+    {"and", Form::X, 31, 28},
+    {"andc", Form::X, 31, 60},
+    {"or", Form::X, 31, 444},
+    {"orc", Form::X, 31, 412},
+    {"xor", Form::X, 31, 316},
+    {"nor", Form::X, 31, 124},
+    {"nand", Form::X, 31, 476},
+    {"eqv", Form::X, 31, 284},
+    {"slw", Form::X, 31, 24},
+    {"srw", Form::X, 31, 536},
+    {"sraw", Form::X, 31, 792},
+    {"extsb", Form::X, 31, 954, NO_B},
+    {"extsh", Form::X, 31, 922, NO_B},
+    {"cntlzw", Form::X, 31, 26, NO_B},
+    {"srawi", Form::XSh, 31, 824},
+    {"cmp", Form::Cmp, 31, 0},
+    {"cmpl", Form::Cmp, 31, 32},
+    {"cmpli", Form::DCmp, 10, 0},
+    {"cmpi", Form::DCmp, 11, 0},
+    {"mulli", Form::D, 7, 0},
+    {"subfic", Form::D, 8, 0},
+    {"addic", Form::D, 12, 0},
+    {"addic.", Form::D, 13, 0},
+    {"addi", Form::D, 14, 0},
+    {"addis", Form::D, 15, 0},
+    {"ori", Form::DLogic, 24, 0},
+    {"oris", Form::DLogic, 25, 0},
+    {"xori", Form::DLogic, 26, 0},
+    {"xoris", Form::DLogic, 27, 0},
+    {"andi.", Form::DLogic, 28, 0},
+    {"andis.", Form::DLogic, 29, 0},
+    {"rlwimi", Form::M, 20, 0},
+    {"rlwinm", Form::M, 21, 0},
+    {"rlwnm", Form::MReg, 23, 0},
+};
+
+struct Fields
+{
+  u32 rt, ra, rb; // rD or rS, rA, rB; the SH of srawi is in sh
+  u32 oe = 0, rc = 0, imm = 0, sh = 0, mb = 0, me = 0, crf = 0;
+};
+
+bool DestIsRa(Form form)
+{
+  return form == Form::X || form == Form::XSh || form == Form::DLogic || form == Form::M ||
+         form == Form::MReg;
+}
+
+bool HasDest(Form form) { return form != Form::Cmp && form != Form::DCmp; }
+
+u32 Encode(const Op& op, const Fields& f)
+{
+  const u32 head = u32(op.opcd) << 26 | f.rt << 21 | f.ra << 16;
+  const u32 rb = op.flags & NO_B ? 0 : f.rb << 11;
+  switch (op.form)
+  {
+  case Form::XO: return head | rb | (op.flags & NO_OE ? 0 : f.oe << 10) | u32(op.xo) << 1 | f.rc;
+  case Form::X: return head | rb | u32(op.xo) << 1 | f.rc;
+  case Form::XSh: return head | f.sh << 11 | u32(op.xo) << 1 | f.rc;
+  case Form::Cmp:
+    return u32(op.opcd) << 26 | f.crf << 23 | f.ra << 16 | f.rb << 11 | u32(op.xo) << 1;
+  case Form::DCmp: return u32(op.opcd) << 26 | f.crf << 23 | f.ra << 16 | f.imm;
+  case Form::D:
+  case Form::DLogic: return head | f.imm;
+  case Form::M: return head | f.sh << 11 | f.mb << 6 | f.me << 1 | f.rc;
+  case Form::MReg: return head | f.rb << 11 | f.mb << 6 | f.me << 1 | f.rc;
+  }
+  return 0;
+}
+
+const Op& Find(const char* name)
+{
+  return *std::find_if(std::begin(OPS), std::end(OPS),
+                       [&](const Op& op) { return !std::strcmp(op.name, name); });
+}
+
+// One random stream. A register operand is, with the chance in the options, one of the last four
+// written, so that results feed later instructions.
+class IntStream
+{
+public:
+  IntStream(std::mt19937_64& rng, const GenOptions& options) : m_rng(rng), m_options(options) {}
+
+  std::vector<u32> words;
+
+  void Next(u32 length)
+  {
+    const Op& op = OPS[m_rng() % std::size(OPS)];
+    Fields f{Reg(), Reg(), Reg()};
+    f.oe = m_rng() & 1;
+    f.rc = m_rng() & 1;
+    f.imm = Imm16();
+    f.sh = Amount();
+    f.mb = Amount();
+    f.me = Amount();
+    f.crf = m_rng() % 8;
+    if ((op.opcd == 14 || op.opcd == 15) && m_rng() % 8 == 0)
+      f.ra = 0; // the literal-zero form of addi and addis
+    const bool divide = op.form == Form::XO && (op.xo == 491 || op.xo == 459);
+    if (divide && m_rng() % 3 == 0 && words.size() + 3 <= length)
+    {
+      // Force the cases that divide by zero or overflow: rA = 0x80000000, rB = 0 or -1
+      f.rb = f.rb == f.ra ? (f.ra + 1) % 32 : f.rb;
+      Emit(Find("addis"), {f.ra, 0, 0, 0, 0, 0x8000});
+      Emit(Find("addi"), {f.rb, 0, 0, 0, 0, m_rng() & 1 ? 0xffffu : 0u});
+    }
+    Emit(op, f);
+  }
+
+private:
+  void Emit(const Op& op, const Fields& f)
+  {
+    words.push_back(Encode(op, f));
+    if (HasDest(op.form))
+      m_recent[m_written++ % m_recent.size()] = DestIsRa(op.form) ? f.ra : f.rt;
+  }
+
+  u32 Reg()
+  {
+    if (m_written && m_rng() % 100 < m_options.reuse_percent)
+      return m_recent[m_rng() % std::min<size_t>(m_written, m_recent.size())];
+    return m_rng() % 32;
+  }
+
+  u32 Imm16()
+  {
+    static constexpr u32 edges[] = {0, 1, 0xffff, 0x7fff, 0x8000, 0x8001, 0x00ff, 0xff00};
+    switch (m_rng() % 8)
+    {
+    case 0:
+    case 1: return edges[m_rng() % std::size(edges)];
+    case 2: return 1u << (m_rng() % 16);
+    default: return m_rng() & 0xffff;
+    }
+  }
+
+  u32 Amount() // a shift, rotate or mask bit
+  {
+    static constexpr u32 edges[] = {0, 1, 8, 16, 24, 30, 31};
+    return m_rng() % 4 == 0 ? edges[m_rng() % std::size(edges)] : m_rng() % 32;
+  }
+
+  std::mt19937_64& m_rng;
+  const GenOptions& m_options;
+  std::array<u32, 4> m_recent{};
+  size_t m_written = 0;
+};
+
+std::vector<u32> GenerateInt(std::mt19937_64& rng, u32 length, const GenOptions& options)
+{
+  IntStream stream(rng, options);
+  while (stream.words.size() < length)
+    stream.Next(length);
+  return std::move(stream.words);
+}
+} // namespace
+
+const Group INT_GROUP = {"int", GenerateInt, nullptr, true};

@@ -8,8 +8,8 @@ target_link_libraries(dolphin-ppc-interpreter-test PRIVATE dolphin-ppc Threads::
 set_target_properties(dolphin-ppc-interpreter-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 add_test(NAME interpreter COMMAND dolphin-ppc-interpreter-test)
 
-add_executable(dolphin-ppc-diff-test DiffTest.cpp)
+add_executable(dolphin-ppc-diff-test DiffTest.cpp DiffGroups.cpp)
 target_link_libraries(dolphin-ppc-diff-test PRIVATE dolphin-ppc)
 set_target_properties(dolphin-ppc-diff-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
-add_test(NAME difftest COMMAND dolphin-ppc-diff-test)
+add_test(NAME difftest COMMAND dolphin-ppc-diff-test --group int --streams 20000)
 add_test(NAME difftest-self COMMAND dolphin-ppc-diff-test --self-test)

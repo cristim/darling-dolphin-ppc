@@ -293,7 +293,9 @@ u8* MapWindow()
 
 u32 PickU32(std::mt19937_64& rng)
 {
-  static constexpr u32 edges[] = {0, ~0u, 0x80000000u, 0x7fffffffu, 1, 0xffff, 0x8000};
+  static constexpr u32 edges[] = {0,      ~0u,        0x80000000u, 0x7fffffffu, 1,
+                                  0xffff, 0x8000,     0xffff8000u, 0xfffffffeu, 0x80000001u,
+                                  31,     32,         63,          0x10000};
   return rng() % 3 == 0 ? edges[rng() % std::size(edges)] : u32(rng());
 }
 
@@ -372,8 +374,8 @@ std::vector<u32> GeneratePlaceholder(std::mt19937_64& rng, u32 length, const Gen
 }
 
 const Group PLACEHOLDER_GROUP = {"placeholder", GeneratePlaceholder, nullptr, true};
-const Group* const GROUPS[] = {&PLACEHOLDER_GROUP};
-constexpr const char* DEFAULT_GROUP = "placeholder";
+const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP};
+constexpr const char* DEFAULT_GROUP = "int";
 
 const Group* FindGroup(const std::string& name)
 {

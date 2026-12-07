@@ -39,3 +39,5 @@ struct Group
   EdgeCases edge_cases;  // null if the group has none
   bool reaches_sc;       // every stream runs straight to its sc: no exception, no loop
 };
+
+extern const Group INT_GROUP;  // G1: integer ALU, compare, XER, rotate and shift
