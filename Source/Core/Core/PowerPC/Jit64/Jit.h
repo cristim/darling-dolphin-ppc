@@ -74,8 +74,6 @@ public:
 
   BitSet32 CallerSavedRegistersInUse(BitSet32 additional_registers = {}) const;
 
-  void IntializeSpeculativeConstants();
-
   JitCommon::ConstantPropagation& GetConstantPropagation() { return m_constant_propagation; }
 
   JitBlockCache* GetBlockCache() override { return &blocks; }
