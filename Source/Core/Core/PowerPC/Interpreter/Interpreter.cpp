@@ -5,6 +5,8 @@
 
 #include <csetjmp>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
@@ -22,14 +24,18 @@ thread_local Interpreter* t_guest_interpreter = nullptr;
 
 void Interpreter::UpdatePC()
 {
-  m_last_pc = m_ppc_state.pc;
   m_ppc_state.pc = m_ppc_state.npc;
 }
 
-Interpreter::Interpreter(PowerPC::PowerPCState& ppc_state, PowerPC::MMU& mmu,
-                         PowerPC::Host& host)
-    : m_ppc_state(ppc_state), m_mmu(mmu), m_host(host)
+Interpreter::Interpreter(PowerPC::PowerPCState& ppc_state, PowerPC::MMU& mmu)
+    : m_ppc_state(ppc_state), m_mmu(mmu)
 {
+}
+
+Interpreter::Interpreter(PowerPC::PowerPCState& ppc_state, PowerPC::MMU& mmu, PowerPC::Host& host)
+    : Interpreter(ppc_state, mmu)
+{
+  SetHost(&host);
 }
 
 Interpreter::~Interpreter() = default;
@@ -37,12 +43,13 @@ Interpreter::~Interpreter() = default;
 void Interpreter::SingleStep()
 {
   m_ppc_state.npc = m_ppc_state.pc + sizeof(UGeckoInstruction);
-  m_prev_inst.hex = m_mmu.Read_Opcode(m_ppc_state.pc);
+  UGeckoInstruction inst;
+  inst.hex = m_mmu.Read_Opcode(m_ppc_state.pc);
 
-  if (m_prev_inst.hex != 0)
+  if (inst.hex != 0)
   {
     // MSR[FP] is always set in user mode: the floating-point unit is never unavailable.
-    RunInterpreterOp(*this, m_prev_inst);
+    RunInterpreterOp(*this, inst);
     if (m_ppc_state.Exceptions != 0)
     {
       CheckExceptions();
@@ -80,16 +87,16 @@ bool Interpreter::HandleHostFault(const void* host_address)
   const uintptr_t address = reinterpret_cast<uintptr_t>(host_address);
   if (address < base || address - base > UINT32_MAX)
     return false;
-  interpreter->m_fault_address = static_cast<u32>(address - base);
+  interpreter->m_frame->fault_address = static_cast<u32>(address - base);
   // The instruction is abandoned where it faulted. A load or store with update has not updated its
   // base register yet; a multiple or string one may have moved some of its words, as the
   // architecture allows for a DSI.
-  std::longjmp(interpreter->m_fault_return, 1);
+  std::longjmp(interpreter->m_frame->fault_return, 1);
 }
 
 void Interpreter::RaiseHostFault()
 {
-  const u32 address = m_fault_address;
+  const u32 address = m_frame->fault_address;
   if (address - m_ppc_state.pc < sizeof(UGeckoInstruction))
   {
     m_ppc_state.Exceptions |= EXCEPTION_ISI;
@@ -105,32 +112,52 @@ void Interpreter::RaiseHostFault()
 
 void Interpreter::Run()
 {
+  RunFrameLoop(m_frame->host);
+}
+
+void Interpreter::Run(PowerPC::Host& host)
+{
+  RunFrameLoop(&host);
+}
+
+void Interpreter::RunFrameLoop(PowerPC::Host* host)
+{
+  if (host == nullptr)
+  {
+    std::fprintf(stderr, "Interpreter::Run: no host\n");
+    std::abort();
+  }
   PowerPC::RoundingModeUpdated(m_ppc_state);
+  PowerPC::RunFrame frame;
+  frame.host = host;
+  PowerPC::RunFrame* const outer_frame = m_frame;
   Interpreter* const outer = t_guest_interpreter;
+  m_frame = &frame;
   // HandleHostFault comes back here, in the guest's floating-point mode
-  if (setjmp(m_fault_return) != 0)
+  if (setjmp(frame.fault_return) != 0)
     RaiseHostFault();
   t_guest_interpreter = this;
-  while (!m_stop)
+  while (!frame.stop)
   {
-    m_end_block = false;
-    while (!m_end_block)
+    frame.end_block = false;
+    while (!frame.end_block)
       SingleStep();
   }
   t_guest_interpreter = outer;
+  m_frame = outer_frame;
   Common::FPU::LoadDefaultSIMDState();
 }
 
 void Interpreter::Stop()
 {
-  m_stop = true;
-  m_end_block = true;
+  m_frame->stop = true;
+  m_frame->end_block = true;
 }
 
 void Interpreter::SystemCall(UGeckoInstruction inst)
 {
-  CallHost([this, inst] { m_host.SystemCall(m_ppc_state, inst.hex); });
-  m_end_block = true;
+  CallHost([this, inst] { GetHost().SystemCall(m_ppc_state, inst.hex); });
+  m_frame->end_block = true;
 }
 
 void Interpreter::unknown_instruction(Interpreter& interpreter, UGeckoInstruction inst)
@@ -142,6 +169,6 @@ void Interpreter::CheckExceptions()
 {
   // The host takes the exception and says where execution goes on (npc).
   m_ppc_state.npc = m_ppc_state.pc;
-  CallHost([this] { m_host.Exception(m_ppc_state); });
-  m_end_block = true;
+  CallHost([this] { GetHost().Exception(m_ppc_state); });
+  m_frame->end_block = true;
 }

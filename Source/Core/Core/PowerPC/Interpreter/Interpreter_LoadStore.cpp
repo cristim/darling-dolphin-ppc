@@ -514,7 +514,7 @@ void Interpreter::eieio(Interpreter& interpreter, UGeckoInstruction inst)
 void Interpreter::icbi(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  interpreter.m_host.InvalidateInstructionCache(Helper_Get_EA_X(ppc_state, inst));
+  interpreter.GetHost().InvalidateInstructionCache(Helper_Get_EA_X(ppc_state, inst));
 }
 
 void Interpreter::lbzux(Interpreter& interpreter, UGeckoInstruction inst)

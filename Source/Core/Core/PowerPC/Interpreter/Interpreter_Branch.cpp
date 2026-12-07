@@ -20,7 +20,7 @@ void Interpreter::bx(Interpreter& interpreter, UGeckoInstruction inst)
   ppc_state.npc = destination_addr;
 
 
-  interpreter.m_end_block = true;
+  interpreter.m_frame->end_block = true;
 }
 
 // bcx - ugly, straight from PPC manual equations :)
@@ -50,7 +50,7 @@ void Interpreter::bcx(Interpreter& interpreter, UGeckoInstruction inst)
 
   }
 
-  interpreter.m_end_block = true;
+  interpreter.m_frame->end_block = true;
 }
 
 void Interpreter::bcctrx(Interpreter& interpreter, UGeckoInstruction inst)
@@ -70,7 +70,7 @@ void Interpreter::bcctrx(Interpreter& interpreter, UGeckoInstruction inst)
 
   }
 
-  interpreter.m_end_block = true;
+  interpreter.m_frame->end_block = true;
 }
 
 void Interpreter::bclrx(Interpreter& interpreter, UGeckoInstruction inst)
@@ -93,7 +93,7 @@ void Interpreter::bclrx(Interpreter& interpreter, UGeckoInstruction inst)
 
   }
 
-  interpreter.m_end_block = true;
+  interpreter.m_frame->end_block = true;
 }
 
 void Interpreter::rfi(Interpreter& interpreter, UGeckoInstruction inst)
