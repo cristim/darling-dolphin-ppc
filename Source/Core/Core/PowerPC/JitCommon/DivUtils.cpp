@@ -14,7 +14,7 @@ SignedMagic SignedDivisionConstants(s32 divisor)
   const u32 two31 = 2147483648;
 
   const u32 ad = std::abs(divisor);
-  const u32 t = two31 - (divisor < 0);
+  const u32 t = two31 + (divisor < 0);
   const u32 anc = t - 1 - t % ad;
   u32 q1 = two31 / anc;
   u32 r1 = two31 - q1 * anc;
