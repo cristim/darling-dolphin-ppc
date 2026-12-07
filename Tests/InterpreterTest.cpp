@@ -194,9 +194,12 @@ public:
 
 struct Machine
 {
-  Machine()
-      : memory(MEMORY_SIZE), context(reinterpret_cast<uintptr_t>(memory.data()), g_core),
-        state(context.GetPPCState()), mmu(context.GetMMU())
+  // The memory is the guest's [top - MEMORY_SIZE, top); top 0 is the end of the address space. Code
+  // starts at `code`.
+  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE)
+      : memory(MEMORY_SIZE),
+        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core),
+        state(context.GetPPCState()), mmu(context.GetMMU()), code_start(code)
   {
     Init();
   }
@@ -217,25 +220,25 @@ struct Machine
   void Run(const std::vector<u32>& code, int max_steps = 10000)
   {
     Load(code);
-    CHECK_EQ(RunLoaded(code.size(), max_steps), CODE + u32(code.size()) * 4);
+    CHECK_EQ(RunLoaded(code.size(), max_steps), code_start + u32(code.size()) * 4);
   }
 
   // Writes `code` and an sc after it, which ends RunLoaded. A cached core has translated what was
   // there before.
   void Load(const std::vector<u32>& code)
   {
-    context.InvalidateCode(CODE, u32(code.size() + 1) * 4);
+    context.InvalidateCode(code_start, u32(code.size() + 1) * 4);
     for (size_t i = 0; i < code.size(); i++)
-      mmu.Write<u32>(code[i], CODE + u32(i) * 4);
-    mmu.Write<u32>(SC, CODE + u32(code.size()) * 4);
+      mmu.Write<u32>(code[i], code_start + u32(i) * 4);
+    mmu.Write<u32>(SC, code_start + u32(code.size()) * 4);
   }
 
   // Runs from CODE until pc reaches the end of `length` instructions (a core that counts blocks
   // may run on a little past `max_steps`)
   u32 RunLoaded(size_t length, int max_steps)
   {
-    state.pc = CODE;
-    host.stop_pc = CODE + u32(length) * 4;
+    state.pc = code_start;
+    host.stop_pc = code_start + u32(length) * 4;
     CHECK_EQ(context.Run(host, max_steps) == PowerPC::RunEnd::Stop, true);
     return state.pc;
   }
@@ -245,6 +248,7 @@ struct Machine
   PowerPC::PowerPCState& state;
   PowerPC::MMU& mmu;
   TestHost host;
+  u32 code_start = CODE;
 };
 
 void TestIntegerArithmetic()
@@ -1095,6 +1099,49 @@ void TestTimeBaseInBlock()
   }
 }
 
+// Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
+// last page (the commpage is at 0xffff8000) and a block whose last word is 0xfffffffc.
+void TestTopOfAddressSpace()
+{
+  constexpr u32 PAGE = 0xffff8000;
+  constexpr u32 LAST = 0xfffffff8;
+  constexpr u32 RETURN_TO = 0xffff1000;
+  constexpr u32 OTHER = 0xffff1100;
+  Machine m(0, 0xffff2000);
+  m.mmu.Write<u32>(SC, RETURN_TO);
+  m.mmu.Write<u32>(b(0), RETURN_TO + 4);  // a stale run spins here, until its budget ends
+  m.mmu.Write<u32>(SC, OTHER);
+
+  // Runs from `from` with the return address RETURN_TO until the sc at `stop`
+  const auto call = [&](u32 from, u32 stop)
+  {
+    m.state.pc = from;
+    m.state.spr[SPR_LR] = RETURN_TO;
+    m.host.stop_pc = stop;
+    CHECK_EQ(m.context.Run(m.host, 1000) == PowerPC::RunEnd::Stop, true);
+    CHECK_EQ(m.state.pc, stop);
+  };
+
+  m.mmu.Write<u32>(li(3, 1), PAGE);
+  m.mmu.Write<u32>(BLR, PAGE + 4);
+  call(PAGE, RETURN_TO);
+  CHECK_EQ(m.state.gpr[3], 1u);
+  m.mmu.Write<u32>(li(3, 2), PAGE);
+  m.context.InvalidateCode(PAGE, 0x8000);
+  call(PAGE, RETURN_TO);
+  CHECK_EQ(m.state.gpr[3], 2u);
+
+  // The last word changes from blr to bctr, and only that word is invalidated
+  m.mmu.Write<u32>(li(4, 1), LAST);
+  m.mmu.Write<u32>(BLR, LAST + 4);
+  call(LAST, RETURN_TO);
+  CHECK_EQ(m.state.gpr[4], 1u);
+  m.mmu.Write<u32>(0x4e800420, LAST + 4);
+  m.context.InvalidateCode(LAST + 4, 4);
+  m.state.spr[SPR_CTR] = OTHER;
+  call(LAST, OTHER);
+}
+
 void TestCoreSelection()
 {
   using PowerPC::CoreType;
@@ -1177,6 +1224,7 @@ int main()
       {"NestedBudget", TestNestedBudget},
       {"CPUContext", TestCPUContext},
       {"TimeBaseInBlock", TestTimeBaseInBlock},
+      {"TopOfAddressSpace", TestTopOfAddressSpace},
   };
   for (const PowerPC::CoreType core :
        {PowerPC::CoreType::Interpreter, PowerPC::CoreType::CachedInterpreter})
