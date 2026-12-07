@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <string_view>
 #include <thread>
@@ -223,6 +224,8 @@ public:
   // True if other threads queued invalidations since the last drain. The poll of a dispatcher, the
   // downcount refill and isync: plan section 3 (isync needs an acquire fence before it).
   bool HasPendingInvalidations() const { return m_invalidations.Pending(); }
+  // The flag itself, for a JIT's dispatcher to test without a call
+  const std::atomic<bool>& GetPendingInvalidationsFlag() const { return m_invalidations.Flag(); }
   // Applies the queued invalidations to this context's cache, on its thread. A plain static
   // function, so that emitted code can call it when the flag is set.
   static void DrainInvalidations(JitBase& jit);

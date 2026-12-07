@@ -1118,6 +1118,75 @@ void TestNestedSharedBlock()
   CHECK_EQ(host.blocks_after, host.blocks_before);
 }
 
+// The host stack pointer at each system call of the outer run, as a host function sees it
+class StackHost final : public PowerPC::Host
+{
+public:
+  static constexpr u32 NESTED_CODE = 0x2000;
+  static constexpr int CALLS = 4;
+
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (depth > 0)
+    {
+      context->Stop();
+      return;
+    }
+    const uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    if (++calls == 1)
+    {
+      first_sp = sp;
+      PowerPC::PowerPCState saved(ppc_state);
+      ppc_state.pc = NESTED_CODE;
+      depth = 1;
+      context->Run();
+      depth = 0;
+      // The host puts back the registers of the outer run, but the stored stack pointer is not
+      // the host's to put back: the run has to leave it as it found it.
+      u8* const stored_stack_pointer = ppc_state.stored_stack_pointer;
+      PowerPC::CopyState(ppc_state, saved);
+      ppc_state.stored_stack_pointer = stored_stack_pointer;
+      return;
+    }
+    // Each later call is made after a block that was translated since the run began: the
+    // dispatcher has put the stack pointer back to the one the run stored
+    CHECK_EQ(sp, first_sp);
+    if (calls == CALLS)
+      context->Stop();
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  int depth = 0;
+  int calls = 0;
+  uintptr_t first_sp = 0;
+};
+
+// The JIT's run enters its asm routine, which stores the host stack pointer that every exit and
+// every translation goes back to. A nested run stores its own, so the outer run, which executes
+// more blocks and translates them after the nested run, would go back to a dead frame unless the
+// nested run puts the stored pointer back.
+void TestNestedRunStack()
+{
+  Machine m;
+  for (u32 i = 0; i < u32(StackHost::CALLS); i++)
+  {
+    m.mmu.Write<u32>(addi(7, 7, 1), CODE + i * 8);
+    m.mmu.Write<u32>(SC, CODE + i * 8 + 4);
+  }
+  m.mmu.Write<u32>(addi(6, 6, 1), StackHost::NESTED_CODE);
+  m.mmu.Write<u32>(SC, StackHost::NESTED_CODE + 4);
+  StackHost host;
+  host.context = &m.context;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 100000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.calls, StackHost::CALLS);
+  CHECK_EQ(m.state.gpr[7], u32(StackHost::CALLS));
+  CHECK_EQ(m.state.gpr[6], 0u);
+}
+
 void TestFaultAfterNestedRun()
 {
   NestedHost host;
@@ -1189,7 +1258,7 @@ public:
   u32 nested_r6 = 0;
 };
 
-// The cached core's code space is 128 KiB, which 3000 blocks overflow: the nested run clears the
+// A block-based core's code space is 128 KiB, which 3000 blocks overflow: the nested run clears the
 // cache while the outer run, which translated a block before, has a block of its own in it. The
 // outer run goes on, translates that block again and ends with its own registers.
 void TestTinyCodeSpace()
@@ -1213,8 +1282,8 @@ void TestTinyCodeSpace()
   CHECK_EQ(m.state.gpr[7], 2u);
   CHECK_EQ(m.state.pc, CODE + 8);
   const PowerPC::TranslationCounts counts = m.context.GetTranslationCounts();
-  CHECK_EQ(host.clears_after > host.clears_before, Cached());
-  CHECK_EQ(counts.blocks >= u64(FillHost::BLOCKS + 2), Cached());
+  CHECK_EQ(host.clears_after > host.clears_before, BlockBased());
+  CHECK_EQ(counts.blocks >= u64(FillHost::BLOCKS + 2), BlockBased());
 }
 
 // A system call stops the run it is made in
@@ -2161,6 +2230,8 @@ void TestPanicAbortsWithContext()
 
 int main()
 {
+  // A test that crashes the process must leave its name as the last line
+  setvbuf(stdout, nullptr, _IOLBF, 0);
   // A context makes a panic alert fatal for the process, so this runs before any context exists.
   // It and the core selection do not depend on the core.
   const std::pair<const char*, void (*)()> once[] = {
@@ -2204,6 +2275,7 @@ int main()
       {"EffectiveAddressWrap", TestEffectiveAddressWrap},
       {"NestedRun", TestNestedRun},
       {"NestedSharedBlock", TestNestedSharedBlock},
+      {"NestedRunStack", TestNestedRunStack},
       {"TinyCodeSpace", TestTinyCodeSpace},
       {"SignalStack", TestSignalStack},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
@@ -2232,7 +2304,7 @@ int main()
   const std::pair<PowerPC::CoreType, const char*> cores[] = {
       {PowerPC::CoreType::Interpreter, "interpreter"},
       {PowerPC::CoreType::CachedInterpreter, "cached"},
-#ifdef _M_ARM_64
+#if defined(_M_ARM_64) || defined(_M_X86_64)
       {PowerPC::CoreType::JIT, "jit"},
 #endif
   };
@@ -2242,8 +2314,11 @@ int main()
     for (const auto& [name, test] : tests)
     {
       const int before = s_failures;
+      // The name goes out first, so that a crash leaves it as the last line
+      std::printf("%s %s: ", core_name, name);
+      std::fflush(stdout);
       test();
-      std::printf("%s %s: %s\n", core_name, name, s_failures == before ? "ok" : "FAILED");
+      std::printf("%s\n", s_failures == before ? "ok" : "FAILED");
     }
   }
   return s_failures == 0 ? 0 : 1;

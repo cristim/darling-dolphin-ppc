@@ -415,46 +415,6 @@ void Jit64::mfspr(UGeckoInstruction inst)
   }
 }
 
-void Jit64::mtmsr(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITSystemRegistersOff);
-  FALLBACK_IF(jo.fp_exceptions);
-
-  {
-    OpArg Rs_op_arg;
-    {
-      RCOpArg Rs = gpr.BindOrImm(inst.RS, RCMode::Read);
-      RegCache::Realize(Rs);
-      MOV(32, PPCSTATE(msr), Rs);
-      Rs_op_arg = Rs;
-    }
-    MSRUpdated(Rs_op_arg, RSCRATCH2);
-  }
-
-  gpr.Flush();
-  fpr.Flush();
-
-  // If some exceptions are pending and EE are now enabled, force checking
-  // external exceptions when going out of mtmsr in order to execute delayed
-  // interrupts as soon as possible.
-  TEST(32, PPCSTATE(msr), Imm32(0x8000));
-  FixupBranch eeDisabled = J_CC(CC_Z, Jump::Near);
-
-  TEST(32, PPCSTATE(Exceptions),
-       Imm32(EXCEPTION_EXTERNAL_INT | EXCEPTION_PERFORMANCE_MONITOR | EXCEPTION_DECREMENTER));
-  FixupBranch noExceptionsPending = J_CC(CC_Z, Jump::Near);
-
-  MOV(32, PPCSTATE(pc), Imm32(js.compilerPC + 4));
-  WriteExternalExceptionExit();
-
-  SetJumpTarget(noExceptionsPending);
-  SetJumpTarget(eeDisabled);
-
-  MOV(32, R(RSCRATCH), Imm32(js.compilerPC + 4));
-  WriteExitDestInRSCRATCH();
-}
-
 void Jit64::mfmsr(UGeckoInstruction inst)
 {
   INSTRUCTION_START

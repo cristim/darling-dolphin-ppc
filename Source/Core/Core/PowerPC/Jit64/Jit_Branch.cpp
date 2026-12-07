@@ -26,45 +26,6 @@
 
 using namespace Gen;
 
-void Jit64::sc(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITBranchOff);
-
-  gpr.Flush();
-  fpr.Flush();
-  MOV(32, PPCSTATE(pc), Imm32(js.compilerPC + 4));
-  LOCK();
-  OR(32, PPCSTATE(Exceptions), Imm32(EXCEPTION_SYSCALL));
-  WriteExceptionExit();
-}
-
-void Jit64::rfi(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITBranchOff);
-
-  gpr.Flush();
-  fpr.Flush();
-
-  // See Interpreter rfi for details
-  const u32 mask = 0x87C0FFFF;
-  const u32 clearMSR13 = 0xFFFBFFFF;  // Mask used to clear the bit MSR[13]
-  // MSR = ((MSR & ~mask) | (SRR1 & mask)) & clearMSR13;
-  AND(32, PPCSTATE(msr), Imm32((~mask) & clearMSR13));
-  MOV(32, R(RSCRATCH), PPCSTATE_SRR1);
-  AND(32, R(RSCRATCH), Imm32(mask & clearMSR13));
-  OR(32, PPCSTATE(msr), R(RSCRATCH));
-
-  // Call MSRUpdated to update feature_flags. Only the bits that come from SRR1
-  // are relevant for this, so it's fine to pass in RSCRATCH in place of msr.
-  MSRUpdated(R(RSCRATCH), RSCRATCH2);
-
-  // NPC = SRR0;
-  MOV(32, R(RSCRATCH), PPCSTATE_SRR0);
-  WriteRfiExitDestInRSCRATCH();
-}
-
 void Jit64::bx(UGeckoInstruction inst)
 {
   INSTRUCTION_START

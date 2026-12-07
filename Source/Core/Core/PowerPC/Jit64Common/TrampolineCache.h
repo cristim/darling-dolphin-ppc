@@ -21,10 +21,5 @@ class TrampolineCache : public EmuCodeBlock
 {
 public:
   explicit TrampolineCache(Jit64& jit) : EmuCodeBlock(jit) {}
-  const u8* GenerateTrampoline(const TrampolineInfo& info);
   void ClearCodeSpace();
-
-private:
-  const u8* GenerateReadTrampoline(const TrampolineInfo& info);
-  const u8* GenerateWriteTrampoline(const TrampolineInfo& info);
 };

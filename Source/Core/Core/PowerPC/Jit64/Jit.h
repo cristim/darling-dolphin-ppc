@@ -33,17 +33,16 @@
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 
-class HostDisassembler;
 namespace PPCAnalyst
 {
 struct CodeBlock;
 struct CodeOp;
 }  // namespace PPCAnalyst
 
-class Jit64 : public JitBase, public QuantizedMemoryRoutines
+class Jit64 : public JitBase, public EmuCodeBlock
 {
 public:
-  explicit Jit64(Core::System& system);
+  Jit64(PowerPC::CPUContext& context, size_t code_size);
   Jit64(const Jit64&) = delete;
   Jit64(Jit64&&) = delete;
   Jit64& operator=(const Jit64&) = delete;
@@ -54,7 +53,6 @@ public:
   void Shutdown() override;
 
   bool HandleFault(uintptr_t access_address, SContext* ctx) override;
-  bool BackPatch(SContext* ctx);
 
   void EnableOptimization();
   void EnableBlockLink();
@@ -83,23 +81,23 @@ public:
   const CommonAsmRoutines* GetAsmRoutines() override { return &asm_routines; }
   const char* GetName() const override { return "JIT64"; }
   // Run!
+  PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0) override;
   void Run() override;
   void SingleStep() override;
+
+  // What do_timing calls, with the registers in memory (see JitAsm.cpp). Returns true when the run
+  // is over.
+  static bool Poll(Jit64& jit);
 
   // Utilities for use by opcodes
 
   void EmitUpdateMembase();
-  void MSRUpdated(const Gen::OpArg& msr, Gen::X64Reg scratch_reg);
   void FakeBLCall(u32 after);
   void WriteExit(u32 destination, bool bl = false, u32 after = 0);
   void JustWriteExit(u32 destination, bool bl, u32 after);
   void WriteExitDestInRSCRATCH(bool bl = false, u32 after = 0);
   void WriteBLRExit();
   void WriteExceptionExit();
-  void WriteExternalExceptionExit();
-  void WriteRfiExitDestInRSCRATCH();
-
-  bool Cleanup();
 
   void GenerateConstantOverflow(bool overflow);
   void GenerateConstantOverflow(s64 val);
@@ -154,6 +152,7 @@ public:
   using Instruction = void (Jit64::*)(UGeckoInstruction instCode);
   void FallBackToInterpreter(UGeckoInstruction _inst);
   void DoNothing(UGeckoInstruction _inst);
+  void icbi(UGeckoInstruction inst);
 
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
@@ -172,8 +171,7 @@ public:
 
   void extsXx(UGeckoInstruction inst);
 
-  void sc(UGeckoInstruction _inst);
-  void rfi(UGeckoInstruction _inst);
+  void sc(UGeckoInstruction inst);
 
   void bx(UGeckoInstruction inst);
   void bclrx(UGeckoInstruction _inst);
@@ -182,7 +180,6 @@ public:
 
   void mtspr(UGeckoInstruction inst);
   void mfspr(UGeckoInstruction inst);
-  void mtmsr(UGeckoInstruction inst);
   void mfmsr(UGeckoInstruction inst);
   void mftb(UGeckoInstruction inst);
   void mtcrf(UGeckoInstruction inst);
@@ -247,10 +244,23 @@ public:
   void eieio(UGeckoInstruction inst);
 
 private:
+  // Jit64 runs every instruction in the interpreter for now, so it keeps the register cache off:
+  // every instruction is flushed and compiled alone, and constant propagation is off. This hides
+  // the JitBase value, which is for cores whose integer group is native.
+  static constexpr bool bJITRegisterCacheOff = true;
+
+  static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
+  // Checks, at the entry of a block translated from pages not known to be read-only, that its code
+  // is unchanged. If not, erases the block and charges a cycle, so that a thread that keeps
+  // rewriting the words cannot repeat this outside the budget.
+  static bool VerifyBlock(Jit64& jit, JitBlock& block);
+
   void CompileInstruction(PPCAnalyst::CodeOp& op);
 
   void FreeRanges();
   void ResetFreeMemoryRanges();
+
+  const size_t m_code_size;
 
   JitBlockCache blocks{*this};
   TrampolineCache trampolines{*this};
@@ -265,5 +275,6 @@ private:
   Common::RangeSizeSet<u8*> m_free_ranges_near;
   Common::RangeSizeSet<u8*> m_free_ranges_far;
 
-  std::unique_ptr<HostDisassembler> m_disassembler;
+  // The instruction being compiled ran in the interpreter
+  bool m_fell_back = false;
 };
