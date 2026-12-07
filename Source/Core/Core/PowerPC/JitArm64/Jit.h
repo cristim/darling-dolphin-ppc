@@ -135,7 +135,6 @@ public:
   void stX(UGeckoInstruction inst);
   void lmw(UGeckoInstruction inst);
   void stmw(UGeckoInstruction inst);
-  void dcbx(UGeckoInstruction inst);
   void dcbz(UGeckoInstruction inst);
   void eieio(UGeckoInstruction inst);
 
@@ -262,12 +261,6 @@ protected:
   // Loadstore routines
   void SafeLoadToReg(u32 dest, s32 addr, s32 offsetReg, u32 flags, s32 offset, bool update);
   void SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s32 offset, bool update);
-  // If lookup succeeds, writes upper 15 bits of physical address to addr_out. If not,
-  // jumps to the returned FixupBranch. Clobbers tmp and the 17 lower bits of addr_out.
-  Arm64Gen::FixupBranch BATAddressLookup(Arm64Gen::ARM64Reg addr_out, Arm64Gen::ARM64Reg addr_in,
-                                         Arm64Gen::ARM64Reg tmp, const void* bat_table);
-  Arm64Gen::FixupBranch CheckIfSafeAddress(Arm64Gen::ARM64Reg addr, Arm64Gen::ARM64Reg tmp1,
-                                           Arm64Gen::ARM64Reg tmp2);
 
   bool DoJit(u32 em_address, JitBlock* b, u32 nextPC);
 
@@ -276,7 +269,7 @@ protected:
   // If either near code or far code is full, returns std::nullopt.
   std::optional<size_t> SetEmitterStateToFreeCodeRegion();
 
-  static void RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault);
+  static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
   static bool Poll(JitArm64& jit);
 
   void DoDownCount();

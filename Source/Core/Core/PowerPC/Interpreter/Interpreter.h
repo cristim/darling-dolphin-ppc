@@ -9,6 +9,8 @@
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/RunFrame.h"
 
+class JitBase;
+
 namespace PowerPC
 {
 class Host;
@@ -50,9 +52,9 @@ public:
   // budget bookkeeping, with `loop` in place of the interpreter's. `loop` runs guest code until
   // frame.stop. A host fault ends the instruction that made it, raises the DSI or ISI, and calls
   // `loop` again with after_fault set: it keeps what it needs in the frame and PowerPCState.
-  using RunLoop = void (*)(void* core, PowerPC::RunFrame& frame, bool after_fault);
+  using RunLoop = void (*)(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
   PowerPC::RunEnd RunFrameLoop(PowerPC::Host* host, int max_instructions, RunLoop loop = nullptr,
-                               void* core = nullptr);
+                               JitBase* core = nullptr);
 
   // The frame of the innermost run (a base frame outside any)
   PowerPC::RunFrame& GetFrame() { return *m_frame; }
@@ -67,6 +69,9 @@ public:
   // exception (an ISI one for an instruction fetch), with DAR set to the guest address, and this
   // does not return. Otherwise it returns false: the fault is the host's own.
   static bool HandleHostFault(const void* host_address);
+  // The block-based core of the innermost guest run of the calling thread, for the fastmem step of
+  // PowerPC::HandleHostFault. Null for the interpreter, outside a run and while the host runs.
+  static JitBase* RunningJit();
 
   // The host of the innermost run, or the one set by the constructor or SetHost outside a run
   PowerPC::Host& GetHost() const { return *m_frame->host; }

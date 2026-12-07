@@ -27,6 +27,8 @@ it also builds the tests in `Tests/` (`ctest`).
 The host's SIGSEGV and SIGBUS handler, installed with `SA_NODEFER`, calls `PowerPC::HandleHostFault(si_addr,
 ucontext)` (`Core/PowerPC/HostFault.h`). A fault in the guest's memory then becomes the guest's DSI or ISI
 exception, or fails a guarded read (`MMU::TryReadInstruction`); any other fault is the host's, and it returns false.
+On a JIT core the handler may also rewrite the faulting access in `ucontext` and return true, so the kernel's own
+`ucontext` must be passed and the handler must return when this does.
 
 ## Testing on x86_64 from another host
 

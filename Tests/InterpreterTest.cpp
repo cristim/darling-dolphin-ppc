@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -691,6 +692,171 @@ void TestSlowPathAccess()
 
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
+  munmap(memory, 3 * BLOCK);
+}
+
+// Snapshots the registers at each exception, skips the instruction that raised it and stops at sc
+class SnapshotHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { context->Stop(); }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override
+  {
+    exceptions.push_back(ppc_state.Exceptions);
+    pcs.push_back(ppc_state.pc);
+    dars.push_back(ppc_state.spr[SPR_DAR]);
+    gprs.push_back(std::vector<u32>(std::begin(ppc_state.gpr), std::end(ppc_state.gpr)));
+    ppc_state.Exceptions = 0;
+    ppc_state.npc = ppc_state.pc + 4;
+  }
+
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  std::vector<u32> exceptions;
+  std::vector<u32> pcs;
+  std::vector<u32> dars;
+  std::vector<std::vector<u32>> gprs;
+};
+
+// A load, a store and a load with update fault in the middle of a block. The DSI is precise: pc is
+// the faulting instruction, the registers hold what the instructions before it left, and the
+// instruction itself changed nothing. The same block then runs again, after the host has patched
+// its accesses to the slow path: the same DSIs, and an access that works.
+void TestDsiInBlock()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  PowerPC::MMU& mmu = context.GetMMU();
+  SnapshotHost host;
+  host.context = &context;
+  const std::vector<u32> code = {li(3, 0x11),     li(5, 0x22),      addi(5, 5, 1),
+                                 lwz(6, 0, 9),    li(7, 0x33),      stw(5, 8, 9),
+                                 lwzu(8, 4, 9),   SC};
+  for (size_t i = 0; i < code.size(); i++)
+    mmu.Write<u32>(code[i], u32(i) * 4);
+  mmu.Write<u32>(0xaabbccdd, 0x100);
+  mmu.Write<u32>(0x01020304, 0x104);
+
+  // Three runs: the host faults the first time, then the patched slow path faults, then it works
+  for (int run = 0; run < 3; run++)
+  {
+    const u32 base = run < 2 ? BLOCK : 0x100;
+    host = SnapshotHost();
+    host.context = &context;
+    state.gpr[3] = state.gpr[5] = state.gpr[7] = 0;
+    state.gpr[6] = 0x66;
+    state.gpr[8] = 0x88;
+    state.gpr[9] = base;
+    state.pc = 0;
+    context.Run(host);
+
+    if (run < 2)
+    {
+      CHECK_EQ(host.exceptions.size(), size_t(3));
+      if (host.exceptions.size() == 3)
+      {
+        CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
+        CHECK_EQ(host.pcs[0], 12u);
+        CHECK_EQ(host.dars[0], BLOCK);
+        CHECK_EQ(host.pcs[1], 20u);
+        CHECK_EQ(host.dars[1], BLOCK + 8);
+        CHECK_EQ(host.pcs[2], 24u);
+        CHECK_EQ(host.dars[2], BLOCK + 4);
+        // At the first DSI: li r3, li r5 and addi r5 ran, lwz did not
+        CHECK_EQ(host.gprs[0][3], 0x11u);
+        CHECK_EQ(host.gprs[0][5], 0x23u);
+        CHECK_EQ(host.gprs[0][6], 0x66u);
+        CHECK_EQ(host.gprs[0][7], 0u);
+        CHECK_EQ(host.gprs[0][9], BLOCK);
+        // At the last one: li r7 ran, and neither the store nor the update did
+        CHECK_EQ(host.gprs[2][7], 0x33u);
+        CHECK_EQ(host.gprs[2][8], 0x88u);
+        CHECK_EQ(host.gprs[2][9], BLOCK);
+      }
+      CHECK_EQ(state.gpr[6], 0x66u);
+      CHECK_EQ(state.gpr[8], 0x88u);
+      CHECK_EQ(state.gpr[9], BLOCK);
+    }
+    else
+    {
+      CHECK_EQ(host.exceptions.size(), size_t(0));
+      CHECK_EQ(state.gpr[6], 0xaabbccddu);
+      CHECK_EQ(state.gpr[8], 0x01020304u);
+      CHECK_EQ(state.gpr[9], 0x104u);
+      CHECK_EQ(mmu.Read<u32>(0x108), 0x23u);
+    }
+  }
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+  munmap(memory, 3 * BLOCK);
+}
+
+// The effective address wraps at 4 GiB: a base near the top plus a displacement reaches the bottom,
+// and a negative displacement from rA = 0 is the top (a 64-bit sum would leave the guest's memory)
+void TestEffectiveAddressWrap()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  PowerPC::MMU& mmu = context.GetMMU();
+  SnapshotHost host;
+  host.context = &context;
+  const std::vector<u32> code = {lwz(6, 8, 9), stw(5, 12, 9), lwz(7, -4, 0), SC};
+  for (size_t i = 0; i < code.size(); i++)
+    mmu.Write<u32>(code[i], 0x100 + u32(i) * 4);
+  mmu.Write<u32>(0x01020304, 4);
+  state.gpr[9] = 0xfffffffc;
+  state.gpr[5] = 0x55;
+  state.gpr[7] = 0x77;
+  state.pc = 0x100;
+  context.Run(host);
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+
+  CHECK_EQ(state.gpr[6], 0x01020304u);
+  CHECK_EQ(mmu.Read<u32>(8), 0x55u);
+  CHECK_EQ(host.exceptions.size(), size_t(1));
+  if (host.exceptions.size() == 1)
+  {
+    CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
+    CHECK_EQ(host.pcs[0], 0x108u);
+    CHECK_EQ(host.dars[0], 0xfffffffcu);
+  }
+  CHECK_EQ(state.gpr[7], 0x77u);
   munmap(memory, 3 * BLOCK);
 }
 
@@ -1418,6 +1584,8 @@ int main()
       {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
+      {"DsiInBlock", TestDsiInBlock},
+      {"EffectiveAddressWrap", TestEffectiveAddressWrap},
       {"NestedRun", TestNestedRun},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},

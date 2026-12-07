@@ -103,8 +103,11 @@ void JitArm64::SetOptimizationEnabled(bool enabled)
 
 bool JitArm64::HandleFault(uintptr_t access_address, SContext* ctx)
 {
-  // Nothing in a block accesses guest memory yet: A4 backpatches fastmem accesses here.
-  return false;
+  // Only a fastmem access in a block of this JIT, at a guest address, is backpatched here
+  const uintptr_t base = m_mmu.GetBase();
+  if (access_address < base || access_address - base > UINT32_MAX)
+    return false;
+  return HandleFastmemFault(ctx);
 }
 
 void JitArm64::ClearCache()
@@ -714,7 +717,7 @@ PowerPC::RunEnd JitArm64::Run(PowerPC::Host& host, int max_instructions)
   return end;
 }
 
-void JitArm64::RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault)
+void JitArm64::RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault)
 {
   JitArm64& jit = *static_cast<JitArm64*>(core);
   // The routine's first poll hands out the budget. A host fault ends the instruction that made
