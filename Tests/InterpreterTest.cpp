@@ -39,7 +39,8 @@ int s_failures = 0;
 
 // The core every test runs on; main runs the tests once for each.
 PowerPC::CoreType g_core = PowerPC::CoreType::Interpreter;
-bool Cached() { return g_core == PowerPC::CoreType::CachedInterpreter; }
+// The cached interpreter and the JIT run blocks, and count and step in them
+bool BlockBased() { return g_core != PowerPC::CoreType::Interpreter; }
 
 // The layout the JITs address (upstream PowerPC.h). A field a JIT loads or stores with a sized
 // instruction has that size and alignment; on x86_64 the hot ones are within the first 0x100 bytes.
@@ -232,8 +233,8 @@ struct Machine
     CHECK_EQ(RunLoaded(code.size(), max_steps), code_start + u32(code.size()) * 4);
   }
 
-  // Writes `code` and an sc after it, which ends RunLoaded. A cached core has translated what was
-  // there before.
+  // Writes `code` and an sc after it, which ends RunLoaded. A block-based core has translated what
+  // was there before.
   void Load(const std::vector<u32>& code)
   {
     context.InvalidateCode(code_start, u32(code.size() + 1) * 4);
@@ -816,7 +817,7 @@ void TestCPUContext()
   CHECK_EQ(context.GetMMU().GetBase(), reinterpret_cast<uintptr_t>(memory.data()));
 
   // The host can be swapped between steps; Run(host) uses its own for that run only. A step is an
-  // instruction on the interpreter and a block on a cached core: li, sc | sc | li, sc.
+  // instruction on the interpreter and a block on a block-based core: li, sc | sc | li, sc.
   TestHost first, second;
   StopHost stop;
   stop.context = &context;
@@ -826,7 +827,7 @@ void TestCPUContext()
   state.pc = CODE;
   context.SetHost(&first);
   context.SingleStep();
-  if (!Cached())
+  if (!BlockBased())
     context.SingleStep();
   CHECK_EQ(first.syscalls, 1);
   context.SetHost(&second);
@@ -848,9 +849,9 @@ void TestInstructionBudget()
   m.state.pc = CODE;
   m.state.downcount = 77;
   CHECK_EQ(m.context.Run(101) == PowerPC::RunEnd::Budget, true);
-  // A cached core counts cycles a block at a time: it stops at a block's end, never short
+  // A block-based core counts cycles a block at a time: it stops at a block's end, never short
   CHECK_EQ(m.state.gpr[3], 51u);
-  CHECK_EQ(m.state.pc, Cached() ? CODE : CODE + 4);
+  CHECK_EQ(m.state.pc, BlockBased() ? CODE : CODE + 4);
   CHECK_EQ(m.state.downcount, 77);  // put back
   CHECK_EQ(m.host.syscalls, 0);
 
@@ -883,8 +884,8 @@ void TestInstructionBudget()
   CHECK_EQ(counting.state.gpr[4], 0u);
 }
 
-// bdnz to itself costs one instruction, and one cycle on a cached core, so a budget is used up
-// exactly: around the slice a cached core hands out at a time, and over several of them
+// bdnz to itself costs one instruction, and one cycle on a block-based core, so a budget is used up
+// exactly: around the slice a block-based core hands out at a time, and over several of them
 void TestBudgetCount()
 {
   constexpr u32 START = 1000000;
@@ -947,6 +948,16 @@ void TestRetryBudget()
     context.GetPPCState().pc = 0;
     CHECK_EQ(context.Run(host, 100) == PowerPC::RunEnd::Budget, true);
     CHECK_EQ(host.calls < 1000, true);
+
+    // A DSI from a load that faults in the host: the instruction is retried, and each retry
+    // charges a cycle
+    RetryHost dsi;
+    dsi.context = &context;
+    context.GetMMU().Write<u32>(li(4, BLOCK), 0x100);
+    context.GetMMU().Write<u32>(lwz(3, 0, 4), 0x104);
+    context.GetPPCState().pc = 0x100;
+    CHECK_EQ(context.Run(dsi, 100) == PowerPC::RunEnd::Budget, true);
+    CHECK_EQ(dsi.calls < 1000, true);
   }
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
@@ -996,8 +1007,8 @@ void TestNestedBudget()
   CHECK_EQ(host.nested_end == PowerPC::RunEnd::Budget, true);
   CHECK_EQ(host.after, host.before);
   // The outer run has taken li and sc: an instruction each on the interpreter, 1 + 2 cycles on a
-  // cached core
-  CHECK_EQ(host.before, Cached() ? 7 : 8);
+  // block-based core
+  CHECK_EQ(host.before, BlockBased() ? 7 : 8);
   CHECK_EQ(m.state.gpr[4], 2u);
 }
 
@@ -1037,7 +1048,7 @@ ChildResult RunInChild(void (*function)())
   return result;
 }
 
-// What a host does in TimeBase, which a cached core calls from inside a block (mftb)
+// What a host does in TimeBase, which a block-based core calls from inside a block (mftb)
 enum class TimeBaseAction
 {
   Run,
@@ -1087,13 +1098,13 @@ void RunTimeBaseCode()
   }
 }
 
-// A run, or a ClearCache, from inside a block aborts a cached core, naming the cause; an
+// A run, or a ClearCache, from inside a block aborts a block-based core, naming the cause; an
 // InvalidateCode does not, and the code is translated again. The interpreter has no blocks.
 void TestTimeBaseInBlock()
 {
   g_time_base_action = TimeBaseAction::InvalidateCode;
   RunTimeBaseCode();
-  if (!Cached())
+  if (!BlockBased())
     return;
   const std::pair<TimeBaseAction, const char*> aborts[] = {
       {TimeBaseAction::Run, "a run was entered from inside a block"},
@@ -1211,6 +1222,35 @@ void TestRemappedCode()
     CHECK_EQ(context.GetPPCState().gpr[3], value);
   }
   munmap(memory, MEMORY_SIZE);
+}
+
+// Blocks whose pcs are equal modulo the 256 KiB fast block map evict each other from it. A miss
+// must find the block again, not compile it again.
+void TestCollidingBlocks()
+{
+  constexpr u32 A = 0x1000;
+  constexpr u32 B = 0x41000;
+  std::vector<u8> memory(B + 0x1000);
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()), g_core);
+  TestHost host;
+  host.context = &context;
+  context.SetHost(&host);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  PowerPC::MMU& mmu = context.GetMMU();
+  constexpr u32 BCTR = 0x4e800420;
+  // A and B jump to each other through CTR, so that each is a block of its own
+  mmu.Write<u32>(addi(3, 3, 1), A);
+  mmu.Write<u32>(mtspr(SPR_CTR, 5), A + 4);
+  mmu.Write<u32>(BCTR, A + 8);
+  mmu.Write<u32>(addi(4, 4, 1), B);
+  mmu.Write<u32>(mtspr(SPR_CTR, 6), B + 4);
+  mmu.Write<u32>(BCTR, B + 8);
+  state.gpr[5] = B;
+  state.gpr[6] = A;
+  state.pc = A;
+  CHECK_EQ(context.Run(host, 200) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(state.gpr[3] > 10 && state.gpr[4] > 10, true);
+  CHECK_EQ(context.GetBlockCount(), BlockBased() ? size_t{2} : size_t{0});
 }
 
 // Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
@@ -1338,17 +1378,23 @@ int main()
       {"NestedBudget", TestNestedBudget},
       {"CPUContext", TestCPUContext},
       {"TimeBaseInBlock", TestTimeBaseInBlock},
+      {"CollidingBlocks", TestCollidingBlocks},
       {"TopOfAddressSpace", TestTopOfAddressSpace},
       {"Icbi", TestIcbi},
       {"IcbiSelf", TestIcbiSelf},
       {"HostInvalidateCode", TestHostInvalidateCode},
       {"RemappedCode", TestRemappedCode},
   };
-  for (const PowerPC::CoreType core :
-       {PowerPC::CoreType::Interpreter, PowerPC::CoreType::CachedInterpreter})
+  const std::pair<PowerPC::CoreType, const char*> cores[] = {
+      {PowerPC::CoreType::Interpreter, "interpreter"},
+      {PowerPC::CoreType::CachedInterpreter, "cached"},
+#ifdef _M_ARM_64
+      {PowerPC::CoreType::JIT, "jit"},
+#endif
+  };
+  for (const auto& [core, core_name] : cores)
   {
     g_core = core;
-    const char* const core_name = Cached() ? "cached" : "interpreter";
     for (const auto& [name, test] : tests)
     {
       const int before = s_failures;

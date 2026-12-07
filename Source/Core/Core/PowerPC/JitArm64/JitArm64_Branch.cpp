@@ -14,64 +14,6 @@
 
 using namespace Arm64Gen;
 
-void JitArm64::sc(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITBranchOff);
-
-  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-  fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-
-  {
-    auto WA = gpr.GetScopedReg();
-    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
-    ORR(WA, WA, LogicalImm(EXCEPTION_SYSCALL, GPRSize::B32));
-    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
-  }
-
-  WriteExceptionExit(js.compilerPC + 4, false, true);
-}
-
-void JitArm64::rfi(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITBranchOff);
-
-  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-  fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-
-  // See Interpreter rfi for details
-  const u32 mask = 0x87C0FFFF;
-  const u32 clearMSR13 = 0xFFFBFFFF;  // Mask used to clear the bit MSR[13]
-  // MSR = ((MSR & ~mask) | (SRR1 & mask)) & clearMSR13;
-  // R0 = MSR location
-  // R1 = MSR contents
-  // R2 = Mask
-  // R3 = Mask
-  auto WA = gpr.GetScopedReg();
-  {
-    auto WB = gpr.GetScopedReg();
-    auto WC = gpr.GetScopedReg();
-
-    LDR(IndexType::Unsigned, WC, PPC_REG, PPCSTATE_OFF(msr));
-
-    ANDI2R(WC, WC, (~mask) & clearMSR13, WA);  // rD = Masked MSR
-
-    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF_SPR(SPR_SRR1));  // rB contains SRR1 here
-
-    ANDI2R(WA, WA, mask & clearMSR13, WB);  // rB contains masked SRR1 here
-    ORR(WA, WA, WC);                        // rB = Masked MSR OR masked SRR1
-
-    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(msr));  // STR rB in to rA
-  }
-
-  MSRUpdated(WA);
-
-  LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF_SPR(SPR_SRR0));
-
-  WriteExceptionExit(WA);
-}
-
 void JitArm64::bx(UGeckoInstruction inst)
 {
   INSTRUCTION_START

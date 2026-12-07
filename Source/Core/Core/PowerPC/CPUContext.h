@@ -13,7 +13,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/PowerPC/RunFrame.h"
 
-class CachedInterpreter;
+class JitBase;
 
 namespace PowerPC
 {
@@ -54,6 +54,8 @@ public:
   // allowed because it only poisons the entry of a block.
   void ClearCache();
   void InvalidateCode(u32 address, u32 length);
+  // The blocks that a block-based core holds, 0 on the interpreter
+  size_t GetBlockCount() const;
 
   // The host that system calls and exceptions go to; a nested run may use another (see
   // Interpreter::Run).
@@ -65,6 +67,7 @@ private:
   MMU m_mmu;
   Interpreter m_interpreter;
   CoreType m_core;
-  std::unique_ptr<CachedInterpreter> m_cached;
+  // The block-based core, if the context has one
+  std::unique_ptr<JitBase> m_jit_core;
 };
 }  // namespace PowerPC

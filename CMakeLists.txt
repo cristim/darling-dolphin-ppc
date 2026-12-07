@@ -40,7 +40,19 @@ set(DOLPHIN_PPC_SOURCES
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
 	list(APPEND DOLPHIN_PPC_SOURCES Source/Core/Common/x64FPURoundMode.cpp)
 elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-	list(APPEND DOLPHIN_PPC_SOURCES Source/Core/Common/Arm64FPURoundMode.cpp)
+	list(APPEND DOLPHIN_PPC_SOURCES
+		Source/Core/Common/Arm64Emitter.cpp
+		Source/Core/Common/Arm64FPURoundMode.cpp
+		Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitArm64_Integer.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitArm64_Tables.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp
+		Source/Core/Core/PowerPC/JitCommon/ConstantPropagation.cpp
+		Source/Core/Core/PowerPC/JitCommon/DivUtils.cpp
+	)
 else()
 	message(FATAL_ERROR "darling-dolphin-ppc: no floating-point mode code for ${CMAKE_SYSTEM_PROCESSOR}")
 endif()

@@ -13,15 +13,11 @@
 #include "Common/FloatUtils.h"
 #include "Common/MathUtil.h"
 
-#include "Core/CoreTiming.h"
-#include "Core/HW/CPU.h"
-#include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitAsmCommon.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 using namespace Arm64Gen;
 
@@ -50,14 +46,14 @@ void JitArm64::GenerateAsm()
   MOVI2R(ARM64Reg::X8, 0xFFFF'FFFF'FFFF'FFFF);
   STP(IndexType::Pre, ARM64Reg::ZR, ARM64Reg::X8, ARM64Reg::SP, -16);
 
-  // The PC will be loaded into DISPATCHER_PC after the call to CoreTiming::Advance().
-  // Advance() does an exception check so we don't know what PC to use until afterwards.
+  // The PC will be loaded into DISPATCHER_PC after the call to Poll(), which hands the pending
+  // exception, if any, to the host, so we don't know what PC to use until afterwards.
   FixupBranch to_start_of_timing_slice = B();
 
   // If we align the dispatcher to a page then we can load its location with one ADRP instruction
   // do
   // {
-  //   CoreTiming::Advance();  // <-- Checks for exceptions (changes PC)
+  //   Poll();  // <-- Checks for exceptions (changes PC), the budget and the stop flag
   //   DISPATCHER_PC = PC;
   //   do
   //   {
@@ -67,10 +63,9 @@ void JitArm64::GenerateAsm()
   //   } while (m_ppc_state.downcount > 0);
   // do_timing:
   //   NPC = PC = DISPATCHER_PC;
-  // } while (CPU::GetState() == CPU::State::Running);
+  // } while (!Poll());  // the run is not over
   AlignCodePage();
   dispatcher = GetCodePtr();
-  WARN_LOG_FMT(DYNA_REC, "Dispatcher is {}", fmt::ptr(dispatcher));
 
   // Downcount Check
   // The result of slice decrementation should be in flags if somebody jumped here
@@ -78,36 +73,12 @@ void JitArm64::GenerateAsm()
 
   dispatcher_no_timing_check = GetCodePtr();
 
-  auto& cpu = m_system.GetCPU();
-
   dispatcher_no_check = GetCodePtr();
 
   bool assembly_dispatcher = true;
 
   if (assembly_dispatcher)
   {
-    if (GetBlockCache()->GetEntryPoints())
-    {
-      // Check if there is a block
-      ARM64Reg feature_flags = ARM64Reg::W8;
-      ARM64Reg pc_and_feature_flags = ARM64Reg::X9;
-      ARM64Reg cache_base = ARM64Reg::X10;
-      ARM64Reg block = ARM64Reg::X11;
-
-      LDR(IndexType::Unsigned, feature_flags, PPC_REG, PPCSTATE_OFF(feature_flags));
-      MOVP2R(cache_base, GetBlockCache()->GetEntryPoints());
-      // The entry points map is indexed by ((feature_flags << 30) | (pc >> 2)).
-      // The map contains 8-byte pointers and that means we need to shift feature_flags
-      // left by 33 bits and pc left by 1 bit to get the correct offset in the map.
-      LSL(pc_and_feature_flags, EncodeRegTo64(DISPATCHER_PC), 1);
-      BFI(pc_and_feature_flags, EncodeRegTo64(feature_flags), 33, 31);
-      LDR(block, cache_base, pc_and_feature_flags);
-
-      FixupBranch not_found = CBZ(block);
-      BR(block);
-      SetJumpTarget(not_found);
-    }
-    else
     {
       ARM64Reg pc_masked = ARM64Reg::W8;
       ARM64Reg cache_base = ARM64Reg::X9;
@@ -119,8 +90,9 @@ void JitArm64::GenerateAsm()
 
       // iCache[(address >> 2) & iCache_Mask];
       MOVP2R(cache_base, GetBlockCache()->GetFastBlockMapFallback());
+      // The index is (pc >> 2) & FAST_BLOCK_MAP_FALLBACK_MASK, as in JitBaseBlockCache::Dispatch
       UBFX(pc_masked, DISPATCHER_PC, 2,
-           MathUtil::IntLog2(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_ELEMENTS) - 2);
+           MathUtil::IntLog2(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_ELEMENTS));
       LDR(block, cache_base, ArithOption(EncodeRegTo64(pc_masked), true));
       FixupBranch not_found = CBZ(block);
 
@@ -147,55 +119,45 @@ void JitArm64::GenerateAsm()
 
   STR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
 
-  // There is no point in calling the dispatcher in the fast lookup table
-  // case, since the assembly dispatcher would already have found a block.
-  if (!assembly_dispatcher || !GetBlockCache()->GetEntryPoints())
-  {
-    // Call C version of Dispatch().
-    MOVP2R(ARM64Reg::X8, reinterpret_cast<void*>(&JitBase::Dispatch));
-    MOVP2R(ARM64Reg::X0, this);
-    BLR(ARM64Reg::X8);
+  // A miss in the fast map may still be a block: pcs that are equal modulo the map's size evict
+  // each other, and Dispatch moves the block back in.
+  MOVP2R(ARM64Reg::X8, reinterpret_cast<void*>(&JitBase::Dispatch));
+  MOVP2R(ARM64Reg::X0, this);
+  BLR(ARM64Reg::X8);
 
-    FixupBranch no_block_available = CBZ(ARM64Reg::X0);
+  FixupBranch no_block_available = CBZ(ARM64Reg::X0);
 
-    BR(ARM64Reg::X0);
+  BR(ARM64Reg::X0);
 
-    SetJumpTarget(no_block_available);
-  }
+  SetJumpTarget(no_block_available);
 
   // Call JIT
   ResetStack();
   ABI_CallFunction(&JitTrampoline, this, DISPATCHER_PC);
 
-  LDR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
-
-  // If jitting triggered an ISI exception, MSR.DR may have changed
-  EmitUpdateMembase();
+  // If the first instruction could not be read, the ISI is pending for the host, at DISPATCHER_PC
+  LDR(IndexType::Unsigned, ARM64Reg::W8, PPC_REG, PPCSTATE_OFF(Exceptions));
+  FixupBranch exception_pending = CBNZ(ARM64Reg::W8);
 
   B(dispatcher_no_check);
 
   SetJumpTarget(bail);
+  SetJumpTarget(exception_pending);
   do_timing = GetCodePtr();
   // Write the current PC out to PPCSTATE
   static_assert(PPCSTATE_OFF(pc) <= 252);
   static_assert(PPCSTATE_OFF(pc) + 4 == PPCSTATE_OFF(npc));
   STP(IndexType::Signed, DISPATCHER_PC, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
 
-  // Check the state pointer to see if we are exiting
-  // Gets checked on at the end of every slice
-  LDR(IndexType::Unsigned, ARM64Reg::W8, ARM64Reg::X8, MOVPage2R(ARM64Reg::X8, cpu.GetStatePtr()));
-  static_assert(std::to_underlying(CPU::State::Running) == 0);
-  FixupBranch exit = CBNZ(ARM64Reg::W8);
-
   SetJumpTarget(to_start_of_timing_slice);
-  ABI_CallFunction(&CoreTiming::GlobalAdvance);
+  ABI_CallFunction(&JitArm64::Poll, this);
+  // Poll returns whether the run is over, in the low bit
+  FixupBranch exit = TBNZ(ARM64Reg::W0, 0);
 
-  // When we've just entered the jit we need to update the membase
-  // GlobalAdvance also checks exceptions after which we need to
-  // update the membase so it makes sense to do this here.
+  // When we've just entered the jit we need to load the membase
   EmitUpdateMembase();
 
-  // Load the PC back into DISPATCHER_PC (the exception handler might have changed it)
+  // Load the PC back into DISPATCHER_PC (the host might have changed it)
   LDR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
 
   // We can safely assume that downcount >= 1

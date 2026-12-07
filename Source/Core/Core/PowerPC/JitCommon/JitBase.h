@@ -22,8 +22,11 @@
 namespace PowerPC
 {
 class CPUContext;
+class Host;
 class MMU;
 struct PowerPCState;
+struct RunFrame;
+enum class RunEnd;
 }  // namespace PowerPC
 
 // #define JIT_LOG_GENERATED_CODE  // Enables logging of generated code
@@ -131,7 +134,10 @@ protected:
   static constexpr bool bJITPairedOff = false;
   static constexpr bool bJITSystemRegistersOff = false;
   static constexpr bool bJITBranchOff = false;
-  static constexpr bool bJITRegisterCacheOff = false;
+  // On, every instruction is flushed and compiled alone, and constant propagation is off. The
+  // JIT starts like that, with every instruction run by the interpreter; G1-a turns it off when
+  // the integer instructions are native.
+  static constexpr bool bJITRegisterCacheOff = true;
   static constexpr bool bJITNoBlockCache = false;
   static constexpr bool m_enable_branch_following = true;
   static constexpr bool m_enable_float_exceptions = false;
@@ -140,6 +146,10 @@ protected:
   static constexpr bool m_fprf = true;
   static constexpr bool m_accurate_nans = true;
   static constexpr bool m_accurate_fmadds = true;
+  // Upstream's session setting. G6 decides it with the rest of the FP exactness rules.
+  static constexpr bool m_use_fma = true;
+  // FPCR.AH: Arm64FPURoundMode sets only FZ, so the fcmp fast path must not assume AH (G5-a)
+  static constexpr bool m_host_afp = false;
   static constexpr bool m_fastmem_enabled = true;
   static constexpr bool m_accurate_cpu_cache_enabled = false;
 
@@ -148,6 +158,14 @@ protected:
   u8* m_stack_guard = nullptr;
 
   void RefreshConfig();
+
+  // Takes the cycles the blocks since the last refill used off the run's budget, and hands out the
+  // next slice of it. Returns false, and stops the run, if the budget is spent.
+  bool RefillDowncount(PowerPC::RunFrame& frame);
+
+  // Guest code must not run, nor the cache be cleared, while a block of this thread is executing
+  // (plan section 3): the block would be running in freed code. Aborts if a run is in a block.
+  void AbortIfInBlock(const char* what) const;
 
   void InitFastmemArena();
 
@@ -175,6 +193,16 @@ public:
   JitBase& operator=(const JitBase&) = delete;
   JitBase& operator=(JitBase&&) = delete;
   ~JitBase() override;
+
+  // The cycles between two polls of the dispatcher, which is where the invalidations of other
+  // threads will be drained (plan section 3): the most a linked loop can delay them
+  static constexpr int DOWNCOUNT_SLICE = 1000;
+
+  // Runs guest code until Stop() or, if max_instructions is above 0, until at least that many
+  // cycles (the cycle counts of PPCTables) have run: blocks are not split, so it may run a block
+  // more. The run is Interpreter::RunFrameLoop's: the same frame, fault guard and host calls.
+  virtual PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0) = 0;
+  using CPUCoreBase::Run;
 
   static const u8* Dispatch(JitBase& jit);
   virtual JitBaseBlockCache* GetBlockCache() = 0;

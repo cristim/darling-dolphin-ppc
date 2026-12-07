@@ -3,6 +3,9 @@
 
 #include "Core/PowerPC/JitCommon/JitBase.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 #include "Common/Align.h"
@@ -16,6 +19,7 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/PowerPC/RunFrame.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -81,6 +85,35 @@ void JitBase::RefreshConfig()
   jo.memcheck = true;
   jo.fp_exceptions = m_enable_float_exceptions;
   jo.div_by_zero_exceptions = m_enable_div_by_zero_exceptions;
+}
+
+bool JitBase::RefillDowncount(PowerPC::RunFrame& frame)
+{
+  if (frame.has_budget)
+  {
+    // downcount is at or below 0 by the last block's overshoot
+    frame.budget_left -= frame.downcount_granted - m_ppc_state.downcount;
+    if (frame.budget_left <= 0)
+    {
+      frame.budget_exhausted = true;
+      frame.stop = true;
+      return false;
+    }
+  }
+  frame.downcount_granted =
+      frame.has_budget ? static_cast<int>(std::min<s64>(DOWNCOUNT_SLICE, frame.budget_left)) :
+                         DOWNCOUNT_SLICE;
+  m_ppc_state.downcount = frame.downcount_granted;
+  return true;
+}
+
+void JitBase::AbortIfInBlock(const char* what) const
+{
+  if (m_context.GetInterpreter().GetFrame().in_block)
+  {
+    std::fprintf(stderr, "%s: %s from inside a block\n", GetName(), what);
+    std::abort();
+  }
 }
 
 void JitBase::InitFastmemArena()
