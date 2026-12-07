@@ -65,6 +65,8 @@ public:
   // own thread, after the new code is written. For a page that becomes writable, call ProtectCode
   // first: a context that drained the range at once would otherwise translate the page unverified.
   void InvalidateCode(u32 address, u32 length);
+  // The blocks that a block-based core holds, 0 on the interpreter
+  size_t GetBlockCount() const;
 
   // What the core has translated so far, and how much of it verifies its code (CodeProtection.h);
   // all 0 for the interpreter

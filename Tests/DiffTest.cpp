@@ -10,7 +10,7 @@
 //
 // --group picks the instruction generator, and --edge runs the group's list of targeted cases
 // instead of random streams. --core picks the core under test: interpreter (the default, which
-// then only tests the harness) or cached. A failure prints a replay line with its group and seed. Guest
+// then only tests the harness), cached or, on x86_64, jit. A failure prints a replay line with its group and seed. Guest
 // memory is a 64 KiB window at a fixed low address with the guest's base at 0, as in Darling: a
 // stray guest address faults (DSI or ISI) instead of touching host memory.
 
@@ -51,6 +51,12 @@ constexpr u32 SPR_VRSAVE = 256;
 
 // How many instructions a stream may run before a core stops it
 int g_budget = 10000;
+
+#ifdef _M_X86_64
+constexpr bool HAS_JIT = true;
+#else
+constexpr bool HAS_JIT = false;  // JitArm64 is not built here
+#endif
 unsigned long long ull(u64 value) { return value; }  // for printf's %llx
 
 [[noreturn]] void Die(const char* message, const char* detail = "")
@@ -184,16 +190,21 @@ struct InterpreterCore : Core
   }
 };
 
-// The cached interpreter, on one context for all streams: each stream's code is new, so the code
-// area's blocks are dropped before it, and the registers it starts from are copied in.
-struct CachedCore final : Core
+// A block-based core (the cached interpreter or the JIT), on one context for all streams: each
+// stream's code is new, so the code area's blocks are dropped before it, and the registers it
+// starts from are copied in.
+struct BlockCore final : Core
 {
-  const char* Name() const override { return "cached interpreter"; }
-  const char* ReplayFlags() const override { return "--core cached "; }
+  BlockCore(PowerPC::CoreType type, const char* name, const char* replay_flags)
+      : type(type), name(name), replay_flags(replay_flags)
+  {
+  }
+  const char* Name() const override { return name; }
+  const char* ReplayFlags() const override { return replay_flags; }
   void Run(PowerPC::PowerPCState& state, PowerPC::MMU& mmu, StreamHost& host) override
   {
     if (!context)
-      context = std::make_unique<PowerPC::CPUContext>(mmu.GetBase(), PowerPC::CoreType::CachedInterpreter);
+      context = std::make_unique<PowerPC::CPUContext>(mmu.GetBase(), type);
     PowerPC::PowerPCState& own = context->GetPPCState();
     u8* const mem_ptr = own.mem_ptr;
     std::memcpy(static_cast<void*>(&own), &state, sizeof(state));
@@ -204,6 +215,9 @@ struct CachedCore final : Core
       host.Record(own, Outcome::Budget, 0);
   }
 
+  const PowerPC::CoreType type;
+  const char* const name;
+  const char* const replay_flags;
   std::unique_ptr<PowerPC::CPUContext> context;
 };
 
@@ -588,7 +602,7 @@ int main(int argc, char** argv)
   u32 max_len = 64;
   bool self_test = false;
   bool edge = false;
-  bool cached = false;
+  std::string core_name = "interpreter";
   GenOptions options;
   const Group* group = FindGroup(DEFAULT_GROUP);
   for (int i = 1; i < argc; i++)
@@ -601,9 +615,9 @@ int main(int argc, char** argv)
       edge = true;
     else if (arg == "--core")
     {
-      if (std::string(value) != "interpreter" && std::string(value) != "cached")
+      core_name = value;
+      if (core_name != "interpreter" && core_name != "cached" && !(HAS_JIT && core_name == "jit"))
         Die("unknown core", value);
-      cached = std::string(value) == "cached";
       i++;
     }
     else if (arg == "--group")
@@ -624,7 +638,7 @@ int main(int argc, char** argv)
     else if (arg == "--budget")
       g_budget = int(ParseNumber("--budget", value, 1, INT32_MAX)), i++;
     else
-      Die("usage: difftest [--core interpreter|cached] [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
+      Die("usage: difftest [--core interpreter|cached|jit] [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
           "[--budget N] [--self-test]");
   }
   if (edge && !group->edge_cases)
@@ -643,8 +657,12 @@ int main(int argc, char** argv)
   std::printf("difftest: group %s, seed 0x%llx, %llu %s%s\n", group->name, ull(seed), ull(streams),
               edge ? "edge cases" : "streams", self_test ? " (self-test)" : "");
   InterpreterCore interpreter;  // with --core interpreter, the interpreter is its own test
-  CachedCore cached_core;
-  Core& test = cached ? static_cast<Core&>(cached_core) : static_cast<Core&>(interpreter);
+  BlockCore cached_core(PowerPC::CoreType::CachedInterpreter, "cached interpreter",
+                        "--core cached ");
+  BlockCore jit_core(PowerPC::CoreType::JIT, "jit", "--core jit ");
+  Core& test = core_name == "jit"    ? static_cast<Core&>(jit_core) :
+               core_name == "cached" ? static_cast<Core&>(cached_core) :
+                                       static_cast<Core&>(interpreter);
   if (!CheckEndings(test))
     return 1;
   if (self_test)
