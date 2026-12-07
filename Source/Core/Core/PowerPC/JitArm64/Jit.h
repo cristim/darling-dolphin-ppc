@@ -65,7 +65,6 @@ public:
   void DoNothing(UGeckoInstruction inst);
   void HLEFunction(u32 hook_index);
 
-  void DynaRunTable4(UGeckoInstruction inst);
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
   void DynaRunTable59(UGeckoInstruction inst);
@@ -160,23 +159,8 @@ public:
   void fresx(UGeckoInstruction inst);
   void frsqrtex(UGeckoInstruction inst);
 
-  // Paired
-  void ps_mergeXX(UGeckoInstruction inst);
-  void ps_arith(UGeckoInstruction inst);
-  void ps_sel(UGeckoInstruction inst);
-  void ps_sumX(UGeckoInstruction inst);
-  void ps_res(UGeckoInstruction inst);
-  void ps_rsqrte(UGeckoInstruction inst);
-  void ps_cmpXX(UGeckoInstruction inst);
-
-  // Loadstore paired
-  void psq_lXX(UGeckoInstruction inst);
-  void psq_stXX(UGeckoInstruction inst);
-
   void ConvertDoubleToSingleLower(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
                                   Arm64Gen::ARM64Reg src_reg);
-  void ConvertDoubleToSinglePair(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
-                                 Arm64Gen::ARM64Reg src_reg);
   void ConvertSingleToDoubleLower(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
                                   Arm64Gen::ARM64Reg src_reg,
                                   Arm64Gen::ARM64Reg scratch_reg = Arm64Gen::ARM64Reg::INVALID_REG);
@@ -323,9 +307,6 @@ protected:
   void GenerateConvertSingleToDouble();
   void GenerateFPRF(bool single);
   void GenerateFmaddsEft();
-  void GeneratePsMaddEft();
-  void GenerateQuantizedLoads();
-  void GenerateQuantizedStores();
 
   void EmitUpdateMembase();
   void MSRUpdated(u32 msr);
