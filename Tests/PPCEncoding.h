@@ -31,6 +31,7 @@ constexpr u32 lwz(u32 rd, s32 d, u32 ra) { return D(32, rd, ra, d); }
 constexpr u32 lwzu(u32 rd, s32 d, u32 ra) { return D(33, rd, ra, d); }
 constexpr u32 lbz(u32 rd, s32 d, u32 ra) { return D(34, rd, ra, d); }
 constexpr u32 stw(u32 rs, s32 d, u32 ra) { return D(36, rs, ra, d); }
+constexpr u32 stwu(u32 rs, s32 d, u32 ra) { return D(37, rs, ra, d); }
 constexpr u32 lfd(u32 fd, s32 d, u32 ra) { return D(50, fd, ra, d); }
 constexpr u32 stfd(u32 fs, s32 d, u32 ra) { return D(54, fs, ra, d); }
 constexpr u32 lwbrx(u32 rd, u32 ra, u32 rb) { return X(534, rd, ra, rb); }

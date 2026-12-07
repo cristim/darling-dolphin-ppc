@@ -1,0 +1,359 @@
+// Copyright (C) 2026 Lubos Dolezel
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Times a few fixed PowerPC kernels on each core and prints one table: guest instructions, wall time
+// (best of RUNS), millions of guest instructions per second, the speedup over the interpreter, and
+// the blocks the core translated. A block-based core runs each kernel in two modes: its code page
+// reported read-only to ProtectCode (the blocks need no verification) and not reported (every block
+// verifies its code at entry); the interpreter ignores the report and has one row. The instruction
+// counts are the same on every host: each kernel's count is a formula of its iteration count, and
+// the interpreter's budget checks it, and the other cores must end in the interpreter's state, before
+// anything is timed. Timings under qemu are not meaningful.
+//
+//   dolphin-ppc-bench [--iterations N] [--core interpreter|cached|jit]
+//
+// A build with a JIT core defines DOLPHIN_PPC_BENCH_JIT, which adds it to the default cores.
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <sys/mman.h>
+
+#include "Common/CommonTypes.h"
+#include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/CodeProtection.h"
+#include "Core/PowerPC/CoreType.h"
+#include "Core/PowerPC/Host.h"
+#include "Core/PowerPC/PowerPC.h"
+#include "PPCEncoding.h"
+
+namespace
+{
+constexpr int RUNS = 5;
+constexpr u32 MEMORY_SIZE = 0x10000;
+constexpr u32 CODE = 0x1000;
+constexpr u32 FUNCTION = CODE + 0x1000;  // a page of its own, so it can be reported writable
+constexpr u32 SRC = 0x4000;
+constexpr u32 DST = 0x6000;
+constexpr u32 COPY_WORDS = 1024;
+
+// A kernel's code starts at CODE, the sc at index `stop` ends the run, and `instructions(n)` is what
+// the guest runs for the iteration count n in r3 (the sc is not counted). `iterations` turns the
+// table's --iterations into the kernel's own count: a pass of the copy loop is COPY_WORDS iterations.
+struct Kernel
+{
+  const char* name;
+  std::vector<u32> code;
+  size_t stop;
+  u64 (*instructions)(u64 n);
+  u64 (*iterations)(u64 n);
+  // Words outside the kernel's loop: the function the call and icbi loops run, at FUNCTION
+  std::vector<u32> function;
+};
+
+// sum, rotate, compare, branch: 5 instructions per iteration
+Kernel IntegerLoop()
+{
+  return {"int",
+          {mtspr(SPR_CTR, 3), li(4, 0), li(5, 1), add(4, 4, 5), rlwinm(5, 4, 5, 0, 31),
+           addi(6, 6, 1), cmpw(0, 4, 6), bdnz(-16), SC},
+          8,
+          [](u64 n) { return 3 + 5 * n; },
+          [](u64 n) { return n; },
+          {}};
+}
+
+// copies COPY_WORDS words per pass with a load and store that update their pointers
+Kernel CopyLoop()
+{
+  return {"copy",
+          {li(5, SRC - 4), li(6, DST - 4), li(7, COPY_WORDS), mtspr(SPR_CTR, 7), lwzu(8, 4, 5),
+           stwu(8, 4, 6), bdnz(-8), addi(3, 3, -1), cmpwi(0, 3, 0), bne(-36), SC},
+          10,
+          [](u64 n) { return n * (4 + 3 * COPY_WORDS + 3); },
+          [](u64 n) { return std::max<u64>(1, n / COPY_WORDS); },
+          {}};
+}
+
+// bl to a two-instruction function and back: 4 instructions per iteration
+Kernel CallLoop()
+{
+  return {"call",
+          {mtspr(SPR_CTR, 3), bl(12), bdnz(-4), SC, addi(4, 4, 1), BLR},
+          3,
+          [](u64 n) { return 1 + 4 * n; },
+          [](u64 n) { return n; },
+          {}};
+}
+
+// rewrites the first word of a function (with the same word), icbis it and calls it, which makes a
+// cached core translate it again: 7 instructions per iteration
+Kernel IcbiLoop()
+{
+  const u32 function_word = li(7, 2);
+  return {"icbi",
+          {mtspr(SPR_CTR, 3), li(6, FUNCTION), addis(4, 0, s32(function_word >> 16)),
+           addi(4, 4, s32(function_word & 0xffff)), stw(4, 0, 6), icbi(0, 6), sync(),
+           bl(s32(FUNCTION - (CODE + 7 * 4))), bdnz(-16), SC},
+          9,
+          [](u64 n) { return 4 + 7 * n; },
+          [](u64 n) { return n; },
+          {function_word, BLR}};
+}
+
+class BenchHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32) override
+  {
+    // Only the sc that ends the kernel
+    if (ppc_state.pc != stop_pc)
+    {
+      std::fprintf(stderr, "bench: a kernel made a system call at 0x%x\n", ppc_state.pc);
+      std::abort();
+    }
+    ppc_state.npc = stop_pc;
+    context->Stop();
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override
+  {
+    std::fprintf(stderr, "bench: a kernel raised exceptions 0x%x at 0x%x\n", ppc_state.Exceptions,
+                 ppc_state.pc);
+    std::abort();
+  }
+
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  u32 stop_pc = 0;
+};
+
+// A guest memory with a kernel loaded and a context to run it on
+struct Machine
+{
+  Machine(PowerPC::CoreType core, const Kernel& kernel)
+      : memory(MEMORY_SIZE), context(reinterpret_cast<uintptr_t>(memory.data()), core),
+        stop_pc(CODE + u32(kernel.stop) * 4)
+  {
+    host.context = &context;
+    host.stop_pc = stop_pc;
+    context.SetHost(&host);
+    for (size_t i = 0; i < kernel.code.size(); i++)
+      context.GetMMU().Write<u32>(kernel.code[i], CODE + u32(i) * 4);
+    for (size_t i = 0; i < kernel.function.size(); i++)
+      context.GetMMU().Write<u32>(kernel.function[i], FUNCTION + u32(i) * 4);
+    for (u32 i = 0; i < COPY_WORDS; i++)
+      context.GetMMU().Write<u32>(i * 0x9e3779b9u, SRC + i * 4);
+    context.GetPPCState().pc = CODE;
+  }
+
+  std::vector<u8> memory;
+  PowerPC::CPUContext context;
+  BenchHost host;
+  u32 stop_pc;
+};
+
+double Now()
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+[[noreturn]] void Die(const char* message, const char* kernel)
+{
+  std::fprintf(stderr, "bench: %s (kernel %s)\n", message, kernel);
+  std::exit(1);
+}
+
+// The interpreter counts instructions exactly, so a budget of the formula's count must end the run
+// on the sc and one less must not. Two iteration counts fix a linear formula.
+void CheckInstructionCount(const Kernel& kernel)
+{
+  for (const u64 iterations : {2, 4})
+  {
+    const u64 expected = kernel.instructions(iterations);
+    for (const u64 budget : {expected - 1, expected})
+    {
+      Machine m(PowerPC::CoreType::Interpreter, kernel);
+      m.context.GetPPCState().gpr[3] = u32(iterations);
+      if (m.context.Run(m.host, int(budget)) != PowerPC::RunEnd::Budget)
+        Die("a run ended before its budget", kernel.name);
+      if ((m.context.GetPPCState().pc == m.stop_pc) != (budget == expected))
+        Die("the instruction count formula is wrong", kernel.name);
+    }
+  }
+}
+
+// A block-based core charges each op its cycles, not 1, so its budget does not count instructions.
+// Its count is checked through the result: a core that ran a different number of a kernel's
+// instructions ends in a different state than the interpreter, which counts exactly.
+void CheckSameResult(PowerPC::CoreType core, const Kernel& kernel)
+{
+  for (const u64 iterations : {2, 4})
+  {
+    Machine reference(PowerPC::CoreType::Interpreter, kernel);
+    Machine m(core, kernel);
+    for (Machine* machine : {&reference, &m})
+    {
+      machine->context.GetPPCState().gpr[3] = u32(iterations);
+      if (machine->context.Run(machine->host) != PowerPC::RunEnd::Stop)
+        Die("a run did not stop", kernel.name);
+    }
+    const PowerPC::PowerPCState& want = reference.context.GetPPCState();
+    const PowerPC::PowerPCState& got = m.context.GetPPCState();
+    if (got.pc != want.pc || std::memcmp(got.gpr, want.gpr, sizeof got.gpr) != 0 ||
+        std::memcmp(got.ps, want.ps, sizeof got.ps) != 0 || got.cr.Get() != want.cr.Get() ||
+        got.spr[SPR_CTR] != want.spr[SPR_CTR] || got.spr[SPR_LR] != want.spr[SPR_LR])
+    {
+      Die("a core ends in another state than the interpreter", kernel.name);
+    }
+  }
+}
+
+struct Result
+{
+  double seconds = 0;
+  PowerPC::TranslationCounts counts;
+};
+
+Result Measure(PowerPC::CoreType core, const Kernel& kernel, u64 iterations)
+{
+  Result best;
+  best.seconds = 1e300;
+  PowerPC::TranslationCounts counts;
+  for (int run = 0; run < RUNS; run++)
+  {
+    // A fresh context each run, so the time includes translating
+    Machine m(core, kernel);
+    m.context.GetPPCState().gpr[3] = u32(iterations);
+    const double start = Now();
+    if (m.context.Run(m.host) != PowerPC::RunEnd::Stop)
+      Die("a run did not stop", kernel.name);
+    const double seconds = Now() - start;
+    if (m.context.GetPPCState().pc != m.stop_pc)
+      Die("a run stopped at the wrong place", kernel.name);
+    const PowerPC::TranslationCounts now = m.context.GetTranslationCounts();
+    if (run > 0 && (now.blocks != counts.blocks || now.verified_blocks != counts.verified_blocks))
+      Die("the translated block counts changed between runs", kernel.name);
+    counts = now;
+    if (seconds < best.seconds)
+      best.seconds = seconds;
+  }
+  best.counts = counts;
+  return best;
+}
+
+const char* CoreName(PowerPC::CoreType core)
+{
+  switch (core)
+  {
+  case PowerPC::CoreType::Interpreter:
+    return "interpreter";
+  case PowerPC::CoreType::CachedInterpreter:
+    return "cached";
+  case PowerPC::CoreType::JIT:
+    return "jit";
+  }
+  return "?";
+}
+
+// What the guest's mmap and mprotect would have told ProtectCode: the kernel's code read-only, or
+// nothing. A function on a page of its own is rewritten by the kernel, so the page is writable.
+void ReportPages(const Kernel& kernel, bool read_only)
+{
+  PowerPC::ProtectCode(CODE, 0x1000, read_only ? PROT_READ | PROT_EXEC : PROT_NONE);
+  if (!kernel.function.empty())
+    PowerPC::ProtectCode(FUNCTION, 0x1000, read_only ? PROT_READ | PROT_WRITE | PROT_EXEC : PROT_NONE);
+}
+}  // namespace
+
+int main(int argc, char** argv)
+{
+  u64 iterations = 2000000;
+  std::vector<PowerPC::CoreType> cores = {PowerPC::CoreType::Interpreter,
+                                          PowerPC::CoreType::CachedInterpreter};
+#ifdef DOLPHIN_PPC_BENCH_JIT
+  cores.push_back(PowerPC::CoreType::JIT);
+#endif
+  for (int i = 1; i < argc; i++)
+  {
+    const bool has_value = i + 1 < argc;
+    if (std::strcmp(argv[i], "--iterations") == 0 && has_value)
+    {
+      char* end = nullptr;
+      iterations = std::strtoull(argv[++i], &end, 10);
+      // r3 holds the count as a 32-bit word
+      if (*end != '\0' || iterations == 0 || iterations > 0xffffffffull)
+      {
+        std::fprintf(stderr, "bench: --iterations must be a number from 1 to 4294967295\n");
+        return 2;
+      }
+    }
+    else if (std::strcmp(argv[i], "--core") == 0 && has_value)
+    {
+      const std::string name = argv[++i];
+      if (name == "interpreter")
+        cores = {PowerPC::CoreType::Interpreter};
+      else if (name == "cached")
+        cores = {PowerPC::CoreType::CachedInterpreter};
+#ifdef DOLPHIN_PPC_BENCH_JIT
+      else if (name == "jit")
+        cores = {PowerPC::CoreType::JIT};
+#endif
+      else
+      {
+        std::fprintf(stderr, "bench: no core \"%s\" in this build\n", name.c_str());
+        return 2;
+      }
+    }
+    else
+    {
+      std::fprintf(stderr, "usage: %s [--iterations N] [--core interpreter|cached|jit]\n", argv[0]);
+      return 2;
+    }
+  }
+
+  const std::vector<Kernel> kernels = {IntegerLoop(), CopyLoop(), CallLoop(), IcbiLoop()};
+  std::printf("%-6s %-12s %-9s %12s %10s %9s %8s %8s %9s\n", "kernel", "core", "mode",
+              "guest insns", "time ms", "MIPS", "speedup", "blocks", "verified");
+  for (const Kernel& kernel : kernels)
+  {
+    const u64 n = kernel.iterations(iterations);
+    const u64 instructions = kernel.instructions(n);
+    double interpreter_seconds = 0;
+    CheckInstructionCount(kernel);
+    for (const PowerPC::CoreType core : cores)
+    {
+      ReportPages(kernel, false);
+      if (core != PowerPC::CoreType::Interpreter)
+        CheckSameResult(core, kernel);
+      // The interpreter ignores what ProtectCode was told, so it has one row
+      const bool interpreter = core == PowerPC::CoreType::Interpreter;
+      for (const bool read_only : {true, false})
+      {
+        if (interpreter && read_only)
+          continue;
+        ReportPages(kernel, read_only);
+        const Result result = Measure(core, kernel, n);
+        if (interpreter)
+          interpreter_seconds = result.seconds;
+        char speedup[16] = "-";
+        if (interpreter_seconds > 0)
+          std::snprintf(speedup, sizeof speedup, "%.2fx", interpreter_seconds / result.seconds);
+        std::printf("%-6s %-12s %-9s %12llu %10.3f %9.1f %8s %8llu %9llu\n", kernel.name,
+                    CoreName(core), interpreter ? "n/a" : read_only ? "read-only" : "verified",
+                    static_cast<unsigned long long>(instructions), result.seconds * 1e3,
+                    double(instructions) / result.seconds / 1e6, speedup,
+                    static_cast<unsigned long long>(result.counts.blocks),
+                    static_cast<unsigned long long>(result.counts.verified_blocks));
+      }
+    }
+    ReportPages(kernel, false);
+  }
+  return 0;
+}

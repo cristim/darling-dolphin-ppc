@@ -31,3 +31,10 @@ add_executable(dolphin-ppc-invalidation-test InvalidationTest.cpp)
 target_link_libraries(dolphin-ppc-invalidation-test PRIVATE dolphin-ppc Threads::Threads)
 set_target_properties(dolphin-ppc-invalidation-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 add_test(NAME invalidation COMMAND dolphin-ppc-invalidation-test)
+
+# Prints the benchmark table; the smoke test runs it with a tiny iteration count, which still checks
+# every kernel's instruction count
+add_executable(dolphin-ppc-bench Bench.cpp)
+target_link_libraries(dolphin-ppc-bench PRIVATE dolphin-ppc)
+set_target_properties(dolphin-ppc-bench PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+add_test(NAME bench-smoke COMMAND dolphin-ppc-bench --iterations 100)
