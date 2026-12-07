@@ -23,7 +23,7 @@ class Interpreter;
 class CachedInterpreter : public JitBase, public CachedInterpreterCodeBlock
 {
 public:
-  explicit CachedInterpreter(PowerPC::CPUContext& context);
+  CachedInterpreter(PowerPC::CPUContext& context, size_t code_size);
   CachedInterpreter(const CachedInterpreter&) = delete;
   CachedInterpreter(CachedInterpreter&&) = delete;
   CachedInterpreter& operator=(const CachedInterpreter&) = delete;
@@ -79,6 +79,7 @@ private:
   static s32 WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                  const WriteBrokenBlockNPCOperands& operands);
 
+  const size_t m_code_size;
   Common::RangeSizeSet<u8*> m_free_ranges;
   CachedInterpreterBlockCache m_block_cache;
 };

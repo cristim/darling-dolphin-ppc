@@ -11,6 +11,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
 #include "Core/PowerPC/Host.h"
+#include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -18,8 +19,9 @@
 namespace
 {
 // The interpreter whose guest code the thread is running in Run(); null while the host handles a
-// system call or an exception, so that the host's own faults are not taken for the guest's.
-thread_local Interpreter* t_guest_interpreter = nullptr;
+// system call or an exception, so that the host's own faults are not taken for the guest's. The
+// signal handler reads it, and the library is dlopen'ed: the default TLS model could call malloc.
+__attribute__((tls_model("initial-exec"))) thread_local Interpreter* t_guest_interpreter = nullptr;
 }  // namespace
 
 void Interpreter::UpdatePC()
@@ -144,6 +146,7 @@ PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructi
     std::fprintf(stderr, "Interpreter::Run: a run was entered from inside a block\n");
     std::abort();
   }
+  PowerPC::EnsureSignalStack();
   const bool has_budget = max_instructions > 0;
   // A run nested in a host callback must leave the outer run's budget as it found it
   const int outer_downcount = m_ppc_state.downcount;

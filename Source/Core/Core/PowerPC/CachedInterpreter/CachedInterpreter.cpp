@@ -17,11 +17,10 @@
 
 namespace
 {
-constexpr size_t CODE_SIZE = 1024 * 1024 * 32;
 }  // namespace
 
-CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context)
-    : JitBase(context), m_block_cache(*this)
+CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context, size_t code_size)
+    : JitBase(context), m_code_size(code_size), m_block_cache(*this)
 {
 }
 
@@ -31,7 +30,7 @@ bool CachedInterpreter::Init()
 {
   RefreshConfig();
 
-  AllocCodeSpace(CODE_SIZE);
+  AllocCodeSpace(m_code_size);
   ResetFreeMemoryRanges();
 
   jo.enableBlocklink = false;
@@ -345,6 +344,7 @@ std::vector<JitBase::MemoryStats> CachedInterpreter::GetMemoryStats() const
 void CachedInterpreter::ClearCache()
 {
   AbortIfInBlock("ClearCache was called");
+  CountCacheClear();
   m_block_cache.Clear();
   m_block_cache.ClearRangesToFree();
   ClearCodeSpace();

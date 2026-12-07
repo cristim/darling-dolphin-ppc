@@ -26,9 +26,15 @@ class Host;
 class CPUContext
 {
 public:
+  // The code space of a translating core. A context that fills it clears it and translates on.
+  static constexpr size_t DEFAULT_CODE_SIZE = 32 * 1024 * 1024;
+
   // `mmu_base` is the host address of guest address 0. The state starts in user mode, with the
   // floating-point unit available. `core` runs the guest's code in Run; the JIT is not built yet.
-  explicit CPUContext(uintptr_t mmu_base, CoreType core = CoreType::Interpreter);
+  // `code_size` is the cached core's code space (its largest block must fit; the interpreter has
+  // none).
+  explicit CPUContext(uintptr_t mmu_base, CoreType core = CoreType::Interpreter,
+                      size_t code_size = DEFAULT_CODE_SIZE);
   CPUContext(const CPUContext&) = delete;
   CPUContext& operator=(const CPUContext&) = delete;
   ~CPUContext();
