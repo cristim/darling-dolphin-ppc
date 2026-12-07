@@ -7,7 +7,6 @@
 #include "Common/Common.h"
 
 #include "Core/PowerPC/JitArm64/Jit.h"
-#include "Core/System.h"
 
 using namespace Arm64Gen;
 

@@ -10,17 +10,11 @@
 #include "Common/CommonTypes.h"
 #include "Common/ScopeGuard.h"
 
-#include "Core/ConfigManager.h"
-#include "Core/Core.h"
-#include "Core/CoreTiming.h"
-#include "Core/HW/Memmap.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
 #include "Core/PowerPC/JitArm64/Jit_Util.h"
-#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 using namespace Arm64Gen;
 
@@ -129,15 +123,6 @@ void JitArm64::SafeLoadToReg(u32 dest, s32 addr, s32 offsetReg, u32 flags, s32 o
   if (!jo.memcheck)
     regs_in_use[DecodeReg(dest_reg)] = false;
 
-  u32 access_size = BackPatchInfo::GetFlagSize(flags);
-
-  if (is_immediate && m_mmu.IsOptimizableRAMAddress(imm_addr, access_size))
-  {
-    set_addr_reg_if_needed();
-    EmitBackpatchRoutine(flags, MemAccessMode::AlwaysFastAccess, dest_reg, XA, regs_in_use,
-                         fprs_in_use);
-  }
-  else
   {
     set_addr_reg_if_needed();
     EmitBackpatchRoutine(flags, MemAccessMode::Auto, dest_reg, XA, regs_in_use, fprs_in_use);
@@ -264,40 +249,6 @@ void JitArm64::SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s
   if (!jo.fastmem)
     regs_in_use[DecodeReg(ARM64Reg::W0)] = false;
 
-  u32 access_size = BackPatchInfo::GetFlagSize(flags);
-
-  if (is_immediate && jo.optimizeGatherPipe && m_mmu.IsOptimizableGatherPipeWrite(imm_addr))
-  {
-    int accessSize;
-    if (flags & BackPatchInfo::FLAG_SIZE_32)
-      accessSize = 32;
-    else if (flags & BackPatchInfo::FLAG_SIZE_16)
-      accessSize = 16;
-    else
-      accessSize = 8;
-
-    LDR(IndexType::Unsigned, ARM64Reg::X2, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
-
-    ARM64Reg temp = ARM64Reg::W1;
-    temp = ByteswapBeforeStore(this, &m_float_emit, temp, RS, flags, true);
-
-    if (accessSize == 32)
-      STR(IndexType::Post, temp, ARM64Reg::X2, 4);
-    else if (accessSize == 16)
-      STRH(IndexType::Post, temp, ARM64Reg::X2, 2);
-    else
-      STRB(IndexType::Post, temp, ARM64Reg::X2, 1);
-
-    STR(IndexType::Unsigned, ARM64Reg::X2, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
-
-    js.fifoBytesSinceCheck += accessSize >> 3;
-  }
-  else if (is_immediate && m_mmu.IsOptimizableRAMAddress(imm_addr, access_size))
-  {
-    set_addr_reg_if_needed();
-    EmitBackpatchRoutine(flags, MemAccessMode::AlwaysFastAccess, RS, XA, regs_in_use, fprs_in_use);
-  }
-  else
   {
     set_addr_reg_if_needed();
     EmitBackpatchRoutine(flags, MemAccessMode::Auto, RS, XA, regs_in_use, fprs_in_use);
@@ -313,34 +264,6 @@ void JitArm64::SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s
   gpr.Unlock(ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W30);
   if (!jo.fastmem)
     gpr.Unlock(ARM64Reg::W0);
-}
-
-FixupBranch JitArm64::BATAddressLookup(ARM64Reg addr_out, ARM64Reg addr_in, ARM64Reg tmp,
-                                       const void* bat_table)
-{
-  tmp = EncodeRegTo64(tmp);
-
-  MOVP2R(tmp, bat_table);
-  LSR(addr_out, addr_in, PowerPC::BAT_INDEX_SHIFT);
-  LDR(addr_out, tmp, ArithOption(addr_out, true));
-  FixupBranch pass = TBNZ(addr_out, MathUtil::IntLog2(PowerPC::BAT_MAPPED_BIT));
-  FixupBranch fail = B();
-  SetJumpTarget(pass);
-  return fail;
-}
-
-FixupBranch JitArm64::CheckIfSafeAddress(Arm64Gen::ARM64Reg addr, Arm64Gen::ARM64Reg tmp1,
-                                         Arm64Gen::ARM64Reg tmp2)
-{
-  tmp2 = EncodeRegTo64(tmp2);
-
-  MOVP2R(tmp2, m_mmu.GetDBATTable().data());
-  LSR(tmp1, addr, PowerPC::BAT_INDEX_SHIFT);
-  LDR(tmp1, tmp2, ArithOption(tmp1, true));
-  FixupBranch pass = TBNZ(tmp1, MathUtil::IntLog2(PowerPC::BAT_PHYSICAL_BIT));
-  FixupBranch fail = B();
-  SetJumpTarget(pass);
-  return fail;
 }
 
 void JitArm64::lXX(UGeckoInstruction inst)
@@ -670,169 +593,6 @@ void JitArm64::stmw(UGeckoInstruction inst)
   gpr.Unlock(ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W30);
   if (!jo.fastmem)
     gpr.Unlock(ARM64Reg::W0);
-}
-
-void JitArm64::dcbx(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITLoadStoreOff);
-  FALLBACK_IF(m_accurate_cpu_cache_enabled);
-
-  // See Interpreter::dcbf comment on explanation of why this invalidates the block cache.
-
-  u32 a = inst.RA, b = inst.RB;
-
-  // Check if the next instructions match a known looping pattern:
-  // - dcbx rX
-  // - addi rX,rX,32
-  // - bdnz+ -8
-  const bool make_loop = a == 0 && b != 0 && CanMergeNextInstructions(2) &&
-                         (js.op[1].inst.hex & 0xfc00'ffff) == 0x38000020 &&
-                         js.op[1].inst.RA_6 == b && js.op[1].inst.RD_2 == b &&
-                         js.op[2].inst.hex == 0x4200fff8;
-
-  constexpr ARM64Reg WA = ARM64Reg::W0, WB = ARM64Reg::W1, loop_counter = ARM64Reg::W2;
-  // Be careful, loop_counter is only locked when make_loop == true.
-  gpr.Lock(WA, WB);
-
-  if (make_loop)
-  {
-    gpr.Lock(loop_counter);
-    gpr.BindToRegister(b, true);
-
-    // We'll execute somewhere between one single cacheline invalidation and however many are needed
-    // to reduce the downcount to zero, never exceeding the amount requested by the game.
-    // To stay consistent with the rest of the code we adjust the involved registers (CTR and Rb)
-    // by the amount of cache lines we invalidate minus one -- since we'll run the regular addi and
-    // bdnz afterwards! So if we invalidate a single cache line, we don't adjust the registers at
-    // all, if we invalidate 2 cachelines we adjust the registers by one step, and so on.
-
-    const auto reg_cycle_count = gpr.GetScopedReg();
-    const auto reg_downcount = gpr.GetScopedReg();
-
-    // Figure out how many loops we want to do.
-    const u8 cycle_count_per_loop =
-        js.op[0].opinfo->num_cycles + js.op[1].opinfo->num_cycles + js.op[2].opinfo->num_cycles;
-
-    LDR(IndexType::Unsigned, reg_downcount, PPC_REG, PPCSTATE_OFF(downcount));
-    MOVI2R(WA, 0);
-    CMP(reg_downcount, 0);                                          // if (downcount <= 0)
-    FixupBranch downcount_is_zero_or_negative = B(CCFlags::CC_LE);  // only do 1 invalidation; else:
-    LDR(IndexType::Unsigned, loop_counter, PPC_REG, PPCSTATE_OFF_SPR(SPR_CTR));
-    MOVI2R(reg_cycle_count, cycle_count_per_loop);
-    SDIV(WB, reg_downcount, reg_cycle_count);  // WB = downcount / cycle_count
-    SUB(WA, loop_counter, 1);                  // WA = CTR - 1
-    // ^ Note that this CTR-1 implicitly handles the CTR == 0 case correctly.
-    CMP(WB, WA);
-    CSEL(WA, WB, WA, CCFlags::CC_LO);  // WA = min(WB, WA)
-
-    // WA now holds the amount of loops to execute minus 1, which is the amount we need to adjust
-    // downcount, CTR, and Rb by to exit the loop construct with the right values in those
-    // registers.
-
-    // CTR -= WA
-    SUB(loop_counter, loop_counter, WA);
-    STR(IndexType::Unsigned, loop_counter, PPC_REG, PPCSTATE_OFF_SPR(SPR_CTR));
-
-    // downcount -= (WA * reg_cycle_count)
-    MSUB(reg_downcount, WA, reg_cycle_count, reg_downcount);
-    // ^ Note that this cannot overflow because it's limited by (downcount/cycle_count).
-    STR(IndexType::Unsigned, reg_downcount, PPC_REG, PPCSTATE_OFF(downcount));
-
-    SetJumpTarget(downcount_is_zero_or_negative);
-
-    // Load the loop_counter register with the amount of invalidations to execute.
-    ADD(loop_counter, WA, 1);
-  }
-
-  constexpr ARM64Reg effective_addr = WB;
-
-  if (a)
-    ADD(effective_addr, gpr.R(a), gpr.R(b));
-  else
-    MOV(effective_addr, gpr.R(b));
-
-  if (make_loop)
-  {
-    // This is the best place to adjust Rb to what it should be since WA still has the
-    // adjusted loop count and we're done reading from Rb.
-    ADD(gpr.R(b), gpr.R(b), WA, ArithOption(WA, ShiftType::LSL, 5));  // Rb += (WA * 32)
-  }
-
-  auto physical_addr = gpr.GetScopedReg();
-
-  // Translate effective address to physical address.
-  const u8* loop_start = GetCodePtr();
-  FixupBranch bat_lookup_failed;
-  if (m_ppc_state.feature_flags & FEATURE_FLAG_MSR_IR)
-  {
-    bat_lookup_failed =
-        BATAddressLookup(physical_addr, effective_addr, WA, m_mmu.GetIBATTable().data());
-    BFI(physical_addr, effective_addr, 0, PowerPC::BAT_INDEX_SHIFT);
-    // Check whether a JIT cache line needs to be invalidated.
-    LSR(physical_addr, physical_addr, 5 + 5);  // >> 5 for cache line size, >> 5 for width of bitset
-  }
-  else
-  {
-    LSR(physical_addr, effective_addr, 5 + 5);
-  }
-
-  MOVP2R(EncodeRegTo64(WA), GetBlockCache()->GetBlockBitSet());
-  LDR(physical_addr, EncodeRegTo64(WA), ArithOption(EncodeRegTo64(physical_addr), true));
-
-  LSR(WA, effective_addr, 5);  // mask sizeof cacheline, & 0x1f is the position within the bitset
-
-  LSRV(physical_addr, physical_addr, WA);  // move current bit to bit 0
-
-  FixupBranch bit_not_set = TBZ(physical_addr, 0);
-  FixupBranch invalidate_needed = B();
-  SetJumpTarget(bit_not_set);
-
-  if (make_loop)
-  {
-    ADD(effective_addr, effective_addr, 32);
-    SUBS(loop_counter, loop_counter, 1);
-    B(CCFlags::CC_NEQ, loop_start);
-  }
-
-  SwitchToFarCode();
-  SetJumpTarget(invalidate_needed);
-  if (m_ppc_state.feature_flags & FEATURE_FLAG_MSR_IR)
-    SetJumpTarget(bat_lookup_failed);
-
-  BitSet32 gprs_to_push = gpr.GetCallerSavedUsed();
-  BitSet32 fprs_to_push = fpr.GetCallerSavedUsed();
-  gprs_to_push[DecodeReg(effective_addr)] = false;
-  gprs_to_push[DecodeReg(physical_addr)] = false;
-  gprs_to_push[DecodeReg(WA)] = false;
-  if (make_loop)
-    gprs_to_push[DecodeReg(loop_counter)] = false;
-
-  ABI_PushRegisters(gprs_to_push);
-  m_float_emit.ABI_PushRegisters(fprs_to_push, EncodeRegTo64(WA));
-
-  // For efficiency, effective_addr and loop_counter are already in W1 and W2 respectively
-  if (make_loop)
-  {
-    ABI_CallFunction(&JitInterface::InvalidateICacheLinesFromJIT, &m_system.GetJitInterface(),
-                     effective_addr, loop_counter);
-  }
-  else
-  {
-    ABI_CallFunction(&JitInterface::InvalidateICacheLineFromJIT, &m_system.GetJitInterface(),
-                     effective_addr);
-  }
-
-  m_float_emit.ABI_PopRegisters(fprs_to_push, EncodeRegTo64(WA));
-  ABI_PopRegisters(gprs_to_push);
-
-  FixupBranch near_addr = B();
-  SwitchToNearCode();
-  SetJumpTarget(near_addr);
-
-  gpr.Unlock(WA, WB);
-  if (make_loop)
-    gpr.Unlock(loop_counter);
 }
 
 void JitArm64::dcbz(UGeckoInstruction inst)
