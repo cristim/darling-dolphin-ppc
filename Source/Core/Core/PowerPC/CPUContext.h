@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
@@ -54,6 +55,10 @@ public:
   // allowed because it only poisons the entry of a block.
   void ClearCache();
   void InvalidateCode(u32 address, u32 length);
+
+  // What the core has translated so far, and how much of it verifies its code (CodeProtection.h);
+  // all 0 for the interpreter
+  TranslationCounts GetTranslationCounts() const;
 
   // The host that system calls and exceptions go to; a nested run may use another (see
   // Interpreter::Run).

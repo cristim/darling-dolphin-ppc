@@ -82,6 +82,16 @@ struct JitBlock : public JitBlockData
   // This set stores all physical addresses of all occupied instructions. 64 bits, because the
   // range of the last word of the address space ends at 4 GiB.
   Common::RangeSet<u64> physical_addresses;
+
+  // The guest words this block was translated from, if any of its pages is not known to be
+  // read-only (plan section 3); empty for a block that needs no check. The block compares them with
+  // the guest's memory when it is entered, and is translated again if one changed.
+  struct VerifiedWord
+  {
+    u32 address;
+    u32 hex;
+  };
+  std::vector<VerifiedWord> verified_words;
 };
 
 typedef void (*CompiledCode)();

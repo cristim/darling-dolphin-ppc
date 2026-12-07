@@ -20,4 +20,12 @@ void ProtectCode(u32 address, u32 length, int prot);
 
 // True if the page of `address` is known to be read-only
 bool IsCodeReadOnly(u32 address);
+
+// What a core has translated so far (not reset by clearing its cache): how many blocks, and how many
+// of them verify their code at entry
+struct TranslationCounts
+{
+  u64 blocks = 0;
+  u64 verified_blocks = 0;
+};
 }  // namespace PowerPC

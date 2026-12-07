@@ -68,6 +68,11 @@ void CPUContext::InvalidateCode(u32 address, u32 length)
     m_cached->GetBlockCache()->InvalidateICache(address, length);
 }
 
+TranslationCounts CPUContext::GetTranslationCounts() const
+{
+  return m_cached ? m_cached->GetTranslationCounts() : TranslationCounts{};
+}
+
 void CPUContext::ClearCache()
 {
   if (m_cached)

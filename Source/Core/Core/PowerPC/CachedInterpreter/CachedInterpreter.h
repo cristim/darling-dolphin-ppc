@@ -73,11 +73,13 @@ private:
   struct EndBlockOperands;
   struct InterpretOperands;
   struct IcbiOperands;
+  struct VerifyOperands;
   struct WriteBrokenBlockNPCOperands;
 
   static s32 EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands& operands);
   static s32 Interpret(PowerPC::PowerPCState& ppc_state, const InterpretOperands& operands);
   static s32 Icbi(PowerPC::PowerPCState& ppc_state, const IcbiOperands& operands);
+  static s32 VerifyCode(PowerPC::PowerPCState& ppc_state, const VerifyOperands& operands);
   static s32 WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                  const WriteBrokenBlockNPCOperands& operands);
 
@@ -107,6 +109,13 @@ struct CachedInterpreter::IcbiOperands
 {
   CachedInterpreter& jit;
   InterpretOperands interpret;
+};
+
+// The start of a block translated from pages not known to be read-only
+struct CachedInterpreter::VerifyOperands
+{
+  CachedInterpreter& jit;
+  JitBlock& block;
 };
 
 struct CachedInterpreter::WriteBrokenBlockNPCOperands

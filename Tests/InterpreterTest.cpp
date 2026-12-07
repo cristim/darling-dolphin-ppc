@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include "Common/MsgHandler.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
@@ -1177,6 +1179,162 @@ void TestHostInvalidateCode()
   CHECK_EQ(CallFunction(m, FUNCTION), 2u);
 }
 
+// Code that changes without an icbi or an invalidation (PEF "executable data" pages, trampolines a
+// guest writes) runs as it changed, when its page is writable or nothing was reported for it. The
+// second word is the last one of the block.
+void TestVerifiedCode()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  for (const int prot : {-1, PROT_READ | PROT_WRITE | PROT_EXEC})
+  {
+    if (prot >= 0)
+      PowerPC::ProtectCode(CODE, 0x1000, prot);
+    Machine m;
+    m.mmu.Write<u32>(li(3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+    m.mmu.Write<u32>(li(3, 2), FUNCTION);
+    CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+    m.mmu.Write<u32>(b(0x80), FUNCTION + 4);  // to a blr
+    m.mmu.Write<u32>(BLR, FUNCTION + 4 + 0x80);
+    CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+    m.mmu.Write<u32>(li(3, 3), FUNCTION + 4 + 0x80 - 4);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4 + 0x80);
+    m.mmu.Write<u32>(b(0x7c), FUNCTION + 4);  // the word before the blr
+    CHECK_EQ(CallFunction(m, FUNCTION), 3u);
+    PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+  }
+}
+
+// What a block verifies follows what ProtectCode reported about its pages: a block of read-only
+// pages does not, and one that reaches a page not known to be read-only does. Each case runs a
+// function that crosses from the page at CODE into the next, which makes two blocks: the function
+// and the sc at CODE + 0x200 that ends the run (on the first page).
+void TestUnverifiedCode()
+{
+  if (!Cached())
+    return;
+  constexpr int RX = PROT_READ | PROT_EXEC;
+  constexpr int RWX = PROT_READ | PROT_WRITE | PROT_EXEC;
+  constexpr u32 NEXT = CODE + 0x1000;
+  constexpr u32 FUNCTION = NEXT - 8;
+  struct Case
+  {
+    int first;   // what was reported for the page at CODE and for the next one: -1 for nothing
+    int second;
+    u64 verified_blocks;
+  };
+  const Case cases[] = {
+      {-1, -1, 2},
+      {RX, RX, 0},
+      {PROT_EXEC, PROT_EXEC, 0},
+      {RWX, RWX, 2},
+      {RX, -1, 1},   // the function reaches a page nothing was reported for
+      {RX, RWX, 1},
+      {-1, RX, 2},   // the function and the sc are on the unknown page
+      {PROT_NONE, PROT_NONE, 2},  // munmap's report makes a page unknown
+  };
+  for (const auto& [first, second, verified_blocks] : cases)
+  {
+    if (first >= 0)
+      PowerPC::ProtectCode(CODE, 0x1000, first);
+    if (second >= 0)
+      PowerPC::ProtectCode(NEXT, 0x1000, second);
+    Machine m;
+    m.mmu.Write<u32>(li(3, 1), FUNCTION);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION + 4);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION + 8);
+    m.mmu.Write<u32>(BLR, FUNCTION + 12);
+    CHECK_EQ(CallFunction(m, FUNCTION), 3u);
+    const PowerPC::TranslationCounts counts = m.context.GetTranslationCounts();
+    CHECK_EQ(counts.blocks, 2u);
+    CHECK_EQ(counts.verified_blocks, verified_blocks);
+    PowerPC::ProtectCode(CODE, 0x2000, PROT_NONE);
+  }
+}
+
+// Another thread that keeps rewriting the first word of a verified block makes its check fail almost
+// every time. Each failure charges a cycle, so the run still ends within its budget, with at most
+// that many translations. The writer stops after a second, so a core that charges nothing ends with
+// a count far past the budget instead of hanging.
+void TestVerifyRaceBudget()
+{
+  if (!Cached())
+    return;
+  constexpr int BUDGET = 1000;
+  Machine m;
+  m.mmu.Write<u32>(li(3, 0), CODE);
+  m.mmu.Write<u32>(b(-4), CODE + 4);
+  std::atomic<bool> done{false};
+  std::atomic<bool> started{false};
+  std::thread writer([&] {
+    const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (u32 v = 0; !done && std::chrono::steady_clock::now() < stop;)
+    {
+      for (int i = 0; i < 1000; i++)
+        std::atomic_ref<u32>(*reinterpret_cast<u32*>(m.mmu.HostAddress(CODE)))
+            .store(std::byteswap(li(3, s32(++v & 0x7fff))), std::memory_order_relaxed);
+      started = true;
+    }
+  });
+  while (!started)
+    std::this_thread::yield();
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(m.host, BUDGET) == PowerPC::RunEnd::Budget, true);
+  done = true;
+  writer.join();
+  CHECK_EQ(m.context.GetTranslationCounts().blocks <= BUDGET + 2, true);
+}
+
+// A block of code that is unmapped, with no invalidation, is verified: the read of its words
+// faults, which is not the guest's DSI, and the block is translated again. It runs the words that are
+// still mapped and takes the ISI at the first that is not. The interpreter does the same on fetch.
+void TestUnmappedCode()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 2 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  FaultHost host;
+  host.context = &context;
+  context.GetMMU().Write<u32>(li(3, 7), BLOCK - 8);
+  context.GetMMU().Write<u32>(li(4, 8), BLOCK - 4);
+  context.GetMMU().Write<u32>(b(0), BLOCK);  // spins until the budget ends
+  state.pc = BLOCK - 8;
+  CHECK_EQ(context.Run(host, 10) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(state.gpr[3], 7u);
+
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
+  state.gpr[3] = 0;
+  state.gpr[4] = 0;
+  state.pc = BLOCK - 8;
+  context.Run(host, 10);
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+  CHECK_EQ(host.exceptions.size(), size_t(1));
+  if (host.exceptions.size() == 1)
+  {
+    CHECK_EQ(host.exceptions[0], u32(EXCEPTION_ISI));
+    CHECK_EQ(host.pcs[0], BLOCK);
+  }
+  CHECK_EQ(state.gpr[3], 7u);
+  CHECK_EQ(state.gpr[4], 8u);
+  munmap(memory, 2 * BLOCK);
+}
+
 // A mapping that is unmapped and mapped again at the same address with other code, and invalidated,
 // runs the other code.
 void TestRemappedCode()
@@ -1343,6 +1501,10 @@ int main()
       {"IcbiSelf", TestIcbiSelf},
       {"HostInvalidateCode", TestHostInvalidateCode},
       {"RemappedCode", TestRemappedCode},
+      {"VerifiedCode", TestVerifiedCode},
+      {"UnverifiedCode", TestUnverifiedCode},
+      {"UnmappedCode", TestUnmappedCode},
+      {"VerifyRaceBudget", TestVerifyRaceBudget},
   };
   for (const PowerPC::CoreType core :
        {PowerPC::CoreType::Interpreter, PowerPC::CoreType::CachedInterpreter})
