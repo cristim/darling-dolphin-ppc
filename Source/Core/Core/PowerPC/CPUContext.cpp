@@ -78,7 +78,7 @@ void CPUContext::SingleStep()
 void CPUContext::InvalidateCode(u32 address, u32 length)
 {
   if (m_jit_core)
-    m_jit_core->GetBlockCache()->InvalidateICache(address, length);
+    m_jit_core->InvalidateCode(address, length);
 }
 
 size_t CPUContext::GetBlockCount() const
@@ -88,7 +88,7 @@ size_t CPUContext::GetBlockCount() const
 
 TranslationCounts CPUContext::GetTranslationCounts() const
 {
-  return m_cached ? m_cached->GetTranslationCounts() : TranslationCounts{};
+  return m_jit_core ? m_jit_core->GetTranslationCounts() : TranslationCounts{};
 }
 
 void CPUContext::ClearCache()
