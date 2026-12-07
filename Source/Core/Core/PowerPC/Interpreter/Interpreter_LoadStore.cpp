@@ -24,7 +24,7 @@ static u32 Helper_Get_EA_U(const PowerPC::PowerPCState& ppcs, const UGeckoInstru
   return (ppcs.gpr[inst.RA] + u32(inst.SIMM_16));
 }
 
-static u32 Helper_Get_EA_X(const PowerPC::PowerPCState& ppcs, const UGeckoInstruction inst)
+u32 Helper_Get_EA_X(const PowerPC::PowerPCState& ppcs, const UGeckoInstruction inst)
 {
   return inst.RA ? (ppcs.gpr[inst.RA] + ppcs.gpr[inst.RB]) : ppcs.gpr[inst.RB];
 }
