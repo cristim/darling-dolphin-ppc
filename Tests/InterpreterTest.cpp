@@ -646,6 +646,54 @@ void TestHostFault()
   munmap(memory, 3 * BLOCK);
 }
 
+// The JIT's slow path of an access: a fault is a DSI in the state, with the guest address in DAR
+void TestSlowPathAccess()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  PowerPC::MMU& mmu = context.GetMMU();
+  mmu.Write<u32>(0x01020304, 0x10);
+
+  CHECK_EQ(PowerPC::ReadFromJit<u32>(mmu, 0x10), 0x01020304u);
+  CHECK_EQ(PowerPC::ReadFromJit<u8>(mmu, 0x10), 1u);
+  CHECK_EQ(state.Exceptions, 0u);
+  PowerPC::WriteU16SwapFromJit(mmu, 0x0102, 0x20);
+  CHECK_EQ(mmu.Read<u16>(0x20), 0x0201u);
+
+  CHECK_EQ(PowerPC::ReadFromJit<u32>(mmu, BLOCK + 8), 0u);
+  CHECK_EQ(state.Exceptions, u32(EXCEPTION_DSI));
+  CHECK_EQ(state.spr[SPR_DAR], BLOCK + 8);
+  state.Exceptions = 0;
+  PowerPC::WriteFromJit<u16>(mmu, 7, BLOCK + 2);
+  CHECK_EQ(state.Exceptions, u32(EXCEPTION_DSI));
+  CHECK_EQ(state.spr[SPR_DAR], BLOCK + 2);
+  state.Exceptions = 0;
+  PowerPC::ClearDCacheLineFromJit(mmu, BLOCK + 0x20);
+  CHECK_EQ(state.Exceptions, u32(EXCEPTION_DSI));
+  // The host's memset may fault anywhere in the line
+  CHECK_EQ(state.spr[SPR_DAR] >= BLOCK + 0x20 && state.spr[SPR_DAR] < BLOCK + 0x40, true);
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+  munmap(memory, 3 * BLOCK);
+}
+
 // Guest memory with a hole, the way Darling's backend runs a nested guest: the first system call
 // runs a second guest on the same interpreter, on the same state that is saved and restored around
 // it, and stops only that run; the next one stops the outer run.
@@ -1369,6 +1417,7 @@ int main()
       {"SquareRoot", TestSquareRoot},
       {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
+      {"SlowPathAccess", TestSlowPathAccess},
       {"NestedRun", TestNestedRun},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},

@@ -16,7 +16,7 @@
 namespace PowerPC
 {
 CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
-    : m_mmu(mmu_base), m_interpreter(m_ppc_state, m_mmu), m_core(core)
+    : m_mmu(mmu_base, m_ppc_state), m_interpreter(m_ppc_state, m_mmu), m_core(core)
 {
   // A panic alert means the core's own invariants broke (for example, no executable memory), and
   // guest code must not go on running after it. Contexts are made on many threads.

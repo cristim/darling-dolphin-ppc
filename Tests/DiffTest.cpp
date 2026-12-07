@@ -451,7 +451,7 @@ struct CaseSource
 std::unique_ptr<Snapshot> RunStream(Core& core, u64 seed, const Case& test_case)
 {
   PowerPC::PowerPCState state;
-  PowerPC::MMU mmu(uintptr_t{0});
+  PowerPC::MMU mmu(uintptr_t{0}, state);
   StreamHost host(reinterpret_cast<const u8*>(WINDOW));
   InitState(seed, test_case, state, mmu);
   const auto& stream = test_case.stream;

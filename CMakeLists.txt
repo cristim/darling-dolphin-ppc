@@ -23,6 +23,7 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Core/PowerPC/CoreType.cpp
 	Source/Core/Core/PowerPC/CPUContext.cpp
 	Source/Core/Core/PowerPC/HostFault.cpp
+	Source/Core/Core/PowerPC/MMU.cpp
 	Source/Core/Core/PowerPC/PowerPC.cpp
 	Source/Core/Core/PowerPC/PPCAnalyst.cpp
 	Source/Core/Core/PowerPC/PPCTables.cpp

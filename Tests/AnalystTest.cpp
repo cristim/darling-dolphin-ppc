@@ -21,6 +21,7 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PPCTables.h"
+#include "Core/PowerPC/PowerPC.h"
 
 namespace
 {
@@ -131,7 +132,8 @@ void TestTryReadInstruction()
 {
   GuestMemory memory;
   FaultHandler handler;
-  const PowerPC::MMU mmu(memory.Base());
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
   mmu.Write<u32>(0x38600001, BLOCK - 4);
 
   PowerPC::TryReadInstResult result = mmu.TryReadInstruction(BLOCK - 4);
@@ -194,7 +196,8 @@ void TestBlockEndsBeforeUnmappedPage()
 {
   GuestMemory memory;
   FaultHandler handler;
-  const PowerPC::MMU mmu(memory.Base());
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
   for (u32 i = 0; i < 4; i++)
     mmu.Write<u32>(addi(3, 3, 1), BLOCK - 16 + 4 * i);
 
@@ -210,7 +213,8 @@ void TestBranchesIntoUnmappedPage()
 {
   GuestMemory memory;
   FaultHandler handler;
-  const PowerPC::MMU mmu(memory.Base());
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
   // A conditional branch is never followed, and a followed one stops the block at its target
   constexpr u32 START = 0x100;
   constexpr u32 CONDITIONAL_TARGET = BLOCK + 0x40;
@@ -231,7 +235,8 @@ void TestFirstWordUnmapped()
 {
   GuestMemory memory;
   FaultHandler handler;
-  const PowerPC::MMU mmu(memory.Base());
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
 
   // Only a block that cannot read its first word is an instruction fetch fault
   const auto analysis = Analyze(mmu, BLOCK + 8);

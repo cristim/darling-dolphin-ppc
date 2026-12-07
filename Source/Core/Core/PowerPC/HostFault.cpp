@@ -15,6 +15,7 @@ struct Guard
 {
   uintptr_t base;
   Guard* outer;
+  uint32_t fault_address;
   std::jmp_buf fault_return;
 };
 
@@ -22,12 +23,14 @@ struct Guard
 __attribute__((tls_model("initial-exec"))) thread_local Guard* t_guard = nullptr;
 }  // namespace
 
-bool RunGuarded(uintptr_t base, void (*access)(void*), void* arg)
+bool RunGuarded(uintptr_t base, void (*access)(void*), void* arg, uint32_t* fault_address)
 {
-  Guard guard{base, t_guard, {}};
+  Guard guard{base, t_guard, 0, {}};
   if (setjmp(guard.fault_return) != 0)
   {
     t_guard = guard.outer;
+    if (fault_address != nullptr)
+      *fault_address = guard.fault_address;
     return false;
   }
   t_guard = &guard;
@@ -38,14 +41,18 @@ bool RunGuarded(uintptr_t base, void (*access)(void*), void* arg)
 
 bool HandleHostFault(const void* fault_address, void* /*ucontext*/)
 {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(fault_address);
+
   // 1. The fastmem site of this thread's JIT, backpatched and resumed through `ucontext`: A4/X4.
 
   // 2. An armed guard
   if (Guard* guard = t_guard)
   {
-    const uintptr_t address = reinterpret_cast<uintptr_t>(fault_address);
     if (address >= guard->base && address - guard->base <= UINT32_MAX)
+    {
+      guard->fault_address = static_cast<uint32_t>(address - guard->base);
       std::longjmp(guard->fault_return, 1);
+    }
   }
 
   // 3. The interpreter's run
