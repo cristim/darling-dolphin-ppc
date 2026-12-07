@@ -7,7 +7,6 @@
 #include <utility>
 
 #include "Common/CommonTypes.h"
-#include "Common/JitRegister.h"
 #include "Common/x64ABI.h"
 #include "Common/x64Emitter.h"
 #include "Core/Config/MainSettings.h"
@@ -233,8 +232,6 @@ void Jit64AsmRoutineManager::Generate()
 
   ABI_PopRegistersAndAdjustStack(ABI_ALL_CALLEE_SAVED, 8, 16);
   RET();
-
-  Common::JitRegister::Register(enter_code, GetCodePtr(), "JIT_Loop");
 
   GenerateCommon();
 }

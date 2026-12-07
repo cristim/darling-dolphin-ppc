@@ -21,7 +21,6 @@
 #include "Common/x64ABI.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
-#include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
@@ -426,15 +425,6 @@ void Jit64::FallBackToInterpreter(UGeckoInstruction inst)
   }
 }
 
-void Jit64::HLEFunction(u32 hook_index)
-{
-  gpr.Flush();
-  fpr.Flush();
-  ABI_PushRegistersAndAdjustStack({}, 0);
-  ABI_CallFunctionCCP(HLE::ExecuteFromJIT, js.compilerPC, hook_index, &m_system);
-  ABI_PopRegistersAndAdjustStack({}, 0);
-}
-
 void Jit64::DoNothing(UGeckoInstruction _inst)
 {
   // Yup, just don't do anything.
@@ -454,24 +444,6 @@ bool Jit64::Cleanup()
     ABI_CallFunctionP(GPFifo::UpdateGatherPipe, &m_system.GetGPFifo());
     ABI_PopRegistersAndAdjustStack({}, 0);
     SetJumpTarget(exit);
-    did_something = true;
-  }
-
-  if (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON)
-  {
-    ABI_PushRegistersAndAdjustStack({}, 0);
-    ABI_CallFunctionCCCP(PowerPC::UpdatePerformanceMonitor, js.downcountAmount, js.numLoadStoreInst,
-                         js.numFloatingPointInst, &m_ppc_state);
-    ABI_PopRegistersAndAdjustStack({}, 0);
-    did_something = true;
-  }
-
-  if (IsProfilingEnabled())
-  {
-    ABI_PushRegistersAndAdjustStack({}, 0);
-    ABI_CallFunctionPC(&JitBlock::ProfileData::EndProfiling, js.curBlock->profile_data.get(),
-                       js.downcountAmount);
-    ABI_PopRegistersAndAdjustStack({}, 0);
     did_something = true;
   }
 
@@ -860,16 +832,10 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.fifoBytesSinceCheck = 0;
   js.mustCheckFifo = false;
   js.curBlock = b;
-  js.numLoadStoreInst = 0;
-  js.numFloatingPointInst = 0;
   m_back_patch_info_temp.clear();
 
   // TODO: Test if this or AlignCode16 make a difference from GetCodePtr
   b->normalEntry = AlignCode4();
-
-  // Conditionally add profiling code.
-  if (IsProfilingEnabled())
-    ABI_CallFunctionP(&JitBlock::ProfileData::BeginProfiling, b->profile_data.get());
 
 #if defined(_DEBUG) || defined(DEBUGFAST) || defined(NAN_CHECK)
   // should help logged stack-traces become more accurate
@@ -964,9 +930,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
         SetJumpTarget(noExtIntEnable);
       }
     }
-
-    if (HandleFunctionHooking(op.address))
-      break;
 
     if (op.skip)
     {
@@ -1106,12 +1069,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       fpr.Flush(~(op.fprWillBeRead | op.fprWillBeWritten), RegCache::FlushMode::Full);
       gpr.Flush(~op.gprWillBeWritten, RegCache::FlushMode::Undirty);
       fpr.Flush(~op.fprWillBeWritten, RegCache::FlushMode::Undirty);
-
-      if (opinfo->flags & FL_LOADSTORE)
-        ++js.numLoadStoreInst;
-
-      if (opinfo->flags & FL_USE_FPU)
-        ++js.numFloatingPointInst;
     }
 
     i += js.skipInstructions;
@@ -1211,21 +1168,4 @@ void Jit64::IntializeSpeculativeConstants()
       gpr.SetImmediate32(i, compileTimeValue, false);
     }
   }
-}
-
-bool Jit64::HandleFunctionHooking(u32 address)
-{
-  const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
-  if (!result)
-    return false;
-
-  HLEFunction(result.hook_index);
-
-  if (result.type != HLE::HookType::Replace)
-    return false;
-
-  MOV(32, R(RSCRATCH), PPCSTATE(npc));
-  js.downcountAmount += js.st.numCycles;
-  WriteExitDestInRSCRATCH();
-  return true;
 }

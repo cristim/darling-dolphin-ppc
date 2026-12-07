@@ -157,7 +157,6 @@ public:
   using Instruction = void (Jit64::*)(UGeckoInstruction instCode);
   void FallBackToInterpreter(UGeckoInstruction _inst);
   void DoNothing(UGeckoInstruction _inst);
-  void HLEFunction(u32 hook_index);
 
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
@@ -252,8 +251,6 @@ public:
 
 private:
   void CompileInstruction(PPCAnalyst::CodeOp& op);
-
-  bool HandleFunctionHooking(u32 address);
 
   void FreeRanges();
   void ResetFreeMemoryRanges();

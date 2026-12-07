@@ -4,7 +4,6 @@
 #include "Core/PowerPC/Jit64Common/TrampolineCache.h"
 
 #include "Common/CommonTypes.h"
-#include "Common/JitRegister.h"
 #include "Common/MsgHandler.h"
 #include "Common/x64Emitter.h"
 #include "Core/PowerPC/Jit64Common/TrampolineInfo.h"
@@ -41,8 +40,6 @@ const u8* TrampolineCache::GenerateReadTrampoline(const TrampolineInfo& info)
                 info.signExtend, info.flags | SAFE_LOADSTORE_FORCE_SLOW_ACCESS);
 
   JMP(info.start + info.len);
-
-  Common::JitRegister::Register(trampoline, GetCodePtr(), "JIT_ReadTrampoline_{:x}", info.pc);
   return trampoline;
 }
 
@@ -60,7 +57,5 @@ const u8* TrampolineCache::GenerateWriteTrampoline(const TrampolineInfo& info)
                     info.registersInUse, info.flags | SAFE_LOADSTORE_FORCE_SLOW_ACCESS);
 
   JMP(info.start + info.len);
-
-  Common::JitRegister::Register(trampoline, GetCodePtr(), "JIT_WriteTrampoline_{:x}", info.pc);
   return trampoline;
 }
