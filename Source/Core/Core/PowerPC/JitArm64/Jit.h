@@ -323,6 +323,8 @@ protected:
   void UpdateFPExceptionSummary(Arm64Gen::ARM64Reg fpscr);
   void UpdateRoundingMode();
 
+  void InsertXerSO(Arm64Gen::ARM64Reg CR);
+  void ComputeCRSO(Arm64Gen::ARM64Reg CR);
   void ComputeRC0(Arm64Gen::ARM64Reg reg);
   void ComputeRC0(u32 imm);
   void GenerateConstantOverflow(bool overflow);

@@ -136,10 +136,8 @@ protected:
   static constexpr bool bJITPairedOff = false;
   static constexpr bool bJITSystemRegistersOff = false;
   static constexpr bool bJITBranchOff = false;
-  // On, every instruction is flushed and compiled alone, and constant propagation is off. The
-  // JIT starts like that, with every instruction run by the interpreter; G1-a turns it off when
-  // the integer instructions are native.
-  static constexpr bool bJITRegisterCacheOff = true;
+  // On, every instruction is flushed and compiled alone, and constant propagation is off.
+  static constexpr bool bJITRegisterCacheOff = false;
   static constexpr bool bJITNoBlockCache = false;
   static constexpr bool m_enable_branch_following = true;
   static constexpr bool m_enable_float_exceptions = false;

@@ -30,16 +30,42 @@ using namespace JitCommon;
 #define CARRY_IF_NEEDED(inst_without_carry, inst_with_carry, ...)                                  \
   CARRY_IF_NEEDED_COND(true, inst_without_carry, inst_with_carry, __VA_ARGS__)
 
+// The interpreter keeps XER[SO] in bit 59 of CR0 and of a compare's field, and Dolphin's JIT leaves
+// there the sign that sign extension copies into it. These use no flags: a carry can be live.
+void JitArm64::InsertXerSO(ARM64Reg CR)
+{
+  auto WA = gpr.GetScopedReg();
+  const ARM64Reg XA = EncodeRegTo64(WA);
+  LDRB(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(xer_so_ov));
+  UBFX(WA, WA, 1, 1);
+  BFI(CR, XA, PowerPC::CR_EMU_SO_BIT, 1);
+}
+
+void JitArm64::ComputeCRSO(ARM64Reg CR)
+{
+  {
+    // A zero needs bit 63, or SO in bit 59 would make it GT (Interpreter::Helper_UpdateCR0)
+    auto WA = gpr.GetScopedReg();
+    const ARM64Reg XA = EncodeRegTo64(WA);
+    SUB(XA, CR, 1);
+    AND(XA, XA, LogicalImm(1ULL << 63, GPRSize::B64));
+    ORR(CR, CR, XA);
+  }
+  InsertXerSO(CR);
+}
+
 void JitArm64::ComputeRC0(ARM64Reg reg)
 {
   gpr.BindCRToRegister(0, false);
   SXTW(gpr.CR(0), reg);
+  ComputeCRSO(gpr.CR(0));
 }
 
 void JitArm64::ComputeRC0(u32 imm)
 {
   gpr.BindCRToRegister(0, false);
-  MOVI2R(gpr.CR(0), s64(s32(imm)));
+  MOVI2R(gpr.CR(0), imm == 0 ? 1ULL << 63 : u64(s64(s32(imm))));
+  InsertXerSO(gpr.CR(0));
 }
 
 void JitArm64::GenerateConstantOverflow(bool overflow)
@@ -623,6 +649,8 @@ void JitArm64::cmp(UGeckoInstruction inst)
 
     SUB(CR, RA, RB, opt);
   }
+
+  ComputeCRSO(CR);
 }
 
 void JitArm64::cmpl(UGeckoInstruction inst)
@@ -662,6 +690,8 @@ void JitArm64::cmpl(UGeckoInstruction inst)
   {
     SUB(CR, EncodeRegTo64(gpr.R(a)), EncodeRegTo64(gpr.R(b)));
   }
+
+  ComputeCRSO(CR);
 }
 
 void JitArm64::cmpi(UGeckoInstruction inst)
@@ -680,16 +710,19 @@ void JitArm64::cmpi(UGeckoInstruction inst)
   {
     s64 A = static_cast<s32>(gpr.GetImm(a));
     MOVI2R(CR, A - B);
-    return;
   }
-
-  SXTW(CR, gpr.R(a));
-
-  if (B != 0)
+  else
   {
-    auto WA = gpr.GetScopedReg();
-    SUBI2R(CR, CR, B, EncodeRegTo64(WA));
+    SXTW(CR, gpr.R(a));
+
+    if (B != 0)
+    {
+      auto WA = gpr.GetScopedReg();
+      SUBI2R(CR, CR, B, EncodeRegTo64(WA));
+    }
   }
+
+  ComputeCRSO(CR);
 }
 
 void JitArm64::cmpli(UGeckoInstruction inst)
@@ -707,16 +740,17 @@ void JitArm64::cmpli(UGeckoInstruction inst)
   {
     u64 A = gpr.GetImm(a);
     MOVI2R(CR, A - B);
-    return;
   }
-
-  if (!B)
+  else if (!B)
   {
     MOV(EncodeRegTo32(CR), gpr.R(a));
-    return;
+  }
+  else
+  {
+    SUBI2R(CR, EncodeRegTo64(gpr.R(a)), B, CR);
   }
 
-  SUBI2R(CR, EncodeRegTo64(gpr.R(a)), B, CR);
+  ComputeCRSO(CR);
 }
 
 void JitArm64::rlwinmx_internal(UGeckoInstruction inst, u32 sh)
@@ -1217,7 +1251,8 @@ void JitArm64::subfex(UGeckoInstruction inst)
   }
   else
   {
-    gpr.BindToRegister(d, d == a || d == b);
+    // The me forms have no rB, and its field is 0: it must not read r0
+    gpr.BindToRegister(d, d == a || (!mex && d == b));
     {
       Arm64GPRCache::ScopedARM64Reg RB;
       if (mex)
@@ -1510,7 +1545,8 @@ void JitArm64::addex(UGeckoInstruction inst)
   }
   else
   {
-    gpr.BindToRegister(d, d == a || d == b);
+    // The me forms have no rB, and its field is 0: it must not read r0
+    gpr.BindToRegister(d, d == a || (!mex && d == b));
     {
       Arm64GPRCache::ScopedARM64Reg RB;
       if (mex)
@@ -1636,6 +1672,9 @@ void JitArm64::divwx(UGeckoInstruction inst)
 
   int a = inst.RA, b = inst.RB, d = inst.RD;
 
+  // The comparisons below clobber a carry kept in the host flags
+  FlushCarry();
+
   if (gpr.IsImm(a, 0))
   {
     // Zero divided by anything is always zero
@@ -1649,6 +1688,8 @@ void JitArm64::divwx(UGeckoInstruction inst)
 
     gpr.BindToRegister(d, d == a || d == b);
 
+    // R(a) loads the constant, which must not happen only on a branch
+    ARM64Reg RA = gpr.R(a);
     ARM64Reg RB = gpr.R(b);
     ARM64Reg RD = gpr.R(d);
 
@@ -1659,7 +1700,7 @@ void JitArm64::divwx(UGeckoInstruction inst)
       CMN(RB, 1);
       overflow2 = B(CC_EQ);
     }
-    SDIV(RD, gpr.R(a), RB);
+    SDIV(RD, RA, RB);
     FixupBranch done = B();
 
     SetJumpTarget(overflow1);
@@ -1751,10 +1792,12 @@ void JitArm64::divwx(UGeckoInstruction inst)
       }
       else if (divisor < 0 && m.multiplier > 0)
       {
+        // n / |divisor| with the multiplier of |divisor|, which MNEG makes of this one, then negated
         MNEG(XD, XA, XB);
-        ADD(XA, XD, XA, ArithOption(XA, ShiftType::LSR, 32));
+        ADD(XA, XA, XD, ArithOption(XD, ShiftType::LSR, 32));
         LSR(RD, WA, 31);
         ADD(RD, RD, WA, ArithOption(WA, ShiftType::ASR, m.shift));
+        NEG(RD, RD);
       }
       else if (m.multiplier > 0)
       {
@@ -1776,8 +1819,6 @@ void JitArm64::divwx(UGeckoInstruction inst)
   }
   else
   {
-    FlushCarry();
-
     gpr.BindToRegister(d, d == a || d == b);
 
     ARM64Reg RA = gpr.R(a);

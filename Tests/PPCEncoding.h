@@ -26,7 +26,11 @@ constexpr u32 addi(u32 rd, u32 ra, s32 simm) { return D(14, rd, ra, simm); }
 constexpr u32 addis(u32 rd, u32 ra, s32 simm) { return D(15, rd, ra, simm); }
 constexpr u32 li(u32 rd, s32 simm) { return addi(rd, 0, simm); }
 constexpr u32 add(u32 rd, u32 ra, u32 rb) { return X(266, rd, ra, rb); }
+constexpr u32 divw(u32 rd, u32 ra, u32 rb) { return X(491, rd, ra, rb); }
+constexpr u32 ori(u32 ra, u32 rs, u32 uimm) { return D(24, rs, ra, s32(uimm)); }
+constexpr u32 mfcr(u32 rd) { return X(19, rd, 0, 0); }
 constexpr u32 cmpwi(u32 crf, u32 ra, s32 simm) { return D(11, crf << 2, ra, simm); }
+constexpr u32 cmplwi(u32 crf, u32 ra, u32 uimm) { return D(10, crf << 2, ra, s32(uimm)); }
 constexpr u32 lwz(u32 rd, s32 d, u32 ra) { return D(32, rd, ra, d); }
 constexpr u32 lwzu(u32 rd, s32 d, u32 ra) { return D(33, rd, ra, d); }
 constexpr u32 lbz(u32 rd, s32 d, u32 ra) { return D(34, rd, ra, d); }
@@ -64,6 +68,7 @@ constexpr u32 bge(s32 offset) { return bc(4, 0, offset); }
 constexpr u32 beq(s32 offset) { return bc(12, 2, offset); }
 constexpr u32 sync() { return X(598, 0, 0, 0); }
 constexpr u32 cmpw(u32 crf, u32 ra, u32 rb) { return X(0, crf << 2, ra, rb); }
+constexpr u32 cmplw(u32 crf, u32 ra, u32 rb) { return X(32, crf << 2, ra, rb); }
 constexpr u32 isync() { return (19u << 26) | (150 << 1); }
 constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
 constexpr u32 mtfsfi(u32 crfd, u32 imm) { return (63u << 26) | (crfd << 23) | (imm << 12) | (134 << 1); }
