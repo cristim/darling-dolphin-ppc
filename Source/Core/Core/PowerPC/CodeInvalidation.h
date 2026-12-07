@@ -1,0 +1,60 @@
+// Copyright (C) 2026 Lubos Dolezel
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <atomic>
+#include <mutex>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+
+namespace PowerPC
+{
+// A guest range whose translated blocks are stale (plan section 3)
+struct CodeRange
+{
+  u32 address;
+  u32 length;
+};
+
+// The one lock of the process's code state: the registry of queues, every queue's ranges, and the
+// table of read-only pages (CodeProtection.h). A single lock lets the fork handlers cover all of it.
+std::mutex& CodeLock();
+
+// One context's inbox of invalidations from other threads. Each context that translates code owns
+// one, registered for the context's life. A context that invalidates a range applies it to its own
+// cache directly and calls QueueForOthers; the owner of each other queue applies it at its next
+// poll (a dispatcher, the downcount refill, isync).
+//
+// A fork's child keeps only the queues made by the forking thread, because the others' threads do
+// not exist there.
+class InvalidationQueue
+{
+public:
+  InvalidationQueue();
+  ~InvalidationQueue();
+  InvalidationQueue(const InvalidationQueue&) = delete;
+  InvalidationQueue& operator=(const InvalidationQueue&) = delete;
+
+  // Appends the range to every other registered queue and sets its pending flag. The caller's
+  // write of the new code must come first, and for a page that becomes writable ProtectCode must
+  // come before this call, so that a queue drained at once does not translate it as read-only.
+  void QueueForOthers(u32 address, u32 length);
+
+  // True if Take would return something. A cheap load for the owner's poll; the lock is taken only
+  // when it is set.
+  bool Pending() const { return m_pending.load(std::memory_order_relaxed); }
+
+  // Hands the owner the ranges queued since the last call and clears the flag. The owner applies
+  // them to its cache outside the lock.
+  std::vector<CodeRange> Take();
+
+  // How many queues are registered in this process
+  static size_t RegisteredCount();
+
+private:
+  std::atomic<bool> m_pending{false};
+  std::vector<CodeRange> m_ranges;  // guarded by CodeLock()
+};
+}  // namespace PowerPC

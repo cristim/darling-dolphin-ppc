@@ -19,6 +19,7 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
 	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
+	Source/Core/Core/PowerPC/CodeInvalidation.cpp
 	Source/Core/Core/PowerPC/CodeProtection.cpp
 	Source/Core/Core/PowerPC/ConditionRegister.cpp
 	Source/Core/Core/PowerPC/CoreType.cpp
