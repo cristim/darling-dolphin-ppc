@@ -13,6 +13,7 @@
 #include "Common/CommonTypes.h"
 #include "Core/MachineContext.h"
 #include "Core/PowerPC/CPUCoreBase.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitAsmCommon.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
@@ -217,6 +218,18 @@ public:
 
   virtual void Jit(u32 em_address) = 0;
 
+  // For a block just analyzed (code_block and m_code_buffer): if any of its instructions is on a page
+  // not known to be read-only, records the words of all of them in `block` and returns true. The
+  // block must then begin by calling CodeUnchanged and, if that is false, erase itself and leave
+  // without moving pc.
+  bool RecordVerifiedWords(JitBlock& block);
+  // True if the guest's memory still holds the words of block.verified_words. A word that cannot be
+  // read counts as changed.
+  bool CodeUnchanged(const JitBlock& block) const;
+  // Counts a block that was finalized, once, for GetTranslationCounts
+  void CountTranslatedBlock(const JitBlock& block);
+  PowerPC::TranslationCounts GetTranslationCounts() const { return m_translation_counts; }
+
   virtual void EraseSingleBlock(const JitBlock& block) = 0;
 
   // Memory region name, free size, and fragmentation ratio
@@ -239,6 +252,7 @@ public:
   PowerPC::MMU& m_mmu;
 
 private:
+  PowerPC::TranslationCounts m_translation_counts;
   // The thread this context runs on (plan section 3: one context per host thread).
   const std::thread::id m_thread = std::this_thread::get_id();
 };

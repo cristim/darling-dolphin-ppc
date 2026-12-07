@@ -8,8 +8,11 @@
 #include <utility>
 #include <vector>
 
+#include <sys/mman.h>
+
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 
@@ -199,12 +202,67 @@ void TestTopOfAddressSpace()
                    true),
            true);
 }
+
+// Which pages ProtectCode reports as read-only: every page that shares a byte with the range, no
+// more, whatever else shares their 32-bit word of the table.
+void TestProtectCode()
+{
+  using PowerPC::IsCodeReadOnly;
+  using PowerPC::ProtectCode;
+  constexpr int RX = PROT_READ | PROT_EXEC;
+  constexpr int RWX = PROT_READ | PROT_WRITE | PROT_EXEC;
+
+  CHECK_EQ(IsCodeReadOnly(0x1000), false);  // nothing was reported
+
+  ProtectCode(0x1000, 0x2000, RX);
+  CHECK_EQ(IsCodeReadOnly(0xfff), false);
+  CHECK_EQ(IsCodeReadOnly(0x1000), true);
+  CHECK_EQ(IsCodeReadOnly(0x2fff), true);
+  CHECK_EQ(IsCodeReadOnly(0x3000), false);
+
+  // A range that starts and ends inside pages covers both of them
+  ProtectCode(0x5800, 0x1000, PROT_EXEC);
+  CHECK_EQ(IsCodeReadOnly(0x4fff), false);
+  CHECK_EQ(IsCodeReadOnly(0x5000), true);
+  CHECK_EQ(IsCodeReadOnly(0x6fff), true);
+  CHECK_EQ(IsCodeReadOnly(0x7000), false);
+
+  // A writable page is not read-only, and its neighbours stay as they were
+  ProtectCode(0x2000, 0x1000, RWX);
+  CHECK_EQ(IsCodeReadOnly(0x1000), true);
+  CHECK_EQ(IsCodeReadOnly(0x2000), false);
+  CHECK_EQ(IsCodeReadOnly(0x6000), true);
+  ProtectCode(0x2000, 0x1000, RX);
+  CHECK_EQ(IsCodeReadOnly(0x2000), true);
+
+  // PROT_NONE, which is what munmap reports, forgets
+  ProtectCode(0x1000, 0x1000, PROT_NONE);
+  CHECK_EQ(IsCodeReadOnly(0x1000), false);
+  CHECK_EQ(IsCodeReadOnly(0x2000), true);
+
+  ProtectCode(0x2000, 0, PROT_NONE);  // an empty range changes nothing
+  CHECK_EQ(IsCodeReadOnly(0x2000), true);
+
+  // The last page, and a range past the top that ignores what is beyond and does not wrap to 0
+  ProtectCode(0xffffffff, 1, RX);
+  CHECK_EQ(IsCodeReadOnly(0xfffff000), true);
+  CHECK_EQ(IsCodeReadOnly(0xffffefff), false);
+  ProtectCode(0xffff8000, 0x10000, RX);
+  CHECK_EQ(IsCodeReadOnly(0xffff8000), true);
+  CHECK_EQ(IsCodeReadOnly(0xffff7fff), false);
+  CHECK_EQ(IsCodeReadOnly(0), false);
+  ProtectCode(0, 0xffffffff, PROT_NONE);
+  ProtectCode(0xffffffff, 1, PROT_NONE);
+  CHECK_EQ(IsCodeReadOnly(0xffffffff), false);
+  CHECK_EQ(IsCodeReadOnly(0x2000), false);
+}
 }  // namespace
 
 int main()
 {
   TestBlockCache();
   TestTopOfAddressSpace();
+  TestProtectCode();
   if (s_failures != 0)
   {
     std::fprintf(stderr, "%d check(s) failed\n", s_failures);
