@@ -37,6 +37,10 @@ namespace
 {
 int s_failures = 0;
 
+// The core every test runs on; main runs the tests once for each.
+PowerPC::CoreType g_core = PowerPC::CoreType::Interpreter;
+bool Cached() { return g_core == PowerPC::CoreType::CachedInterpreter; }
+
 // The layout the JITs address (upstream PowerPC.h). A field a JIT loads or stores with a sized
 // instruction has that size and alignment; on x86_64 the hot ones are within the first 0x100 bytes.
 #define OFFSET(member) offsetof(PowerPC::PowerPCState, member)
@@ -142,6 +146,13 @@ class TestHost final : public PowerPC::Host
 public:
   void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
   {
+    // The sc after the code of Machine::RunLoaded ends the run, and is not the code's own
+    if (stop_pc != 0 && ppc_state.pc == stop_pc)
+    {
+      ppc_state.npc = stop_pc;
+      context->Stop();
+      return;
+    }
     syscalls++;
     last_sc = inst;
     last_r0 = ppc_state.gpr[0];
@@ -165,6 +176,8 @@ public:
 
   u64 TimeBase() override { return 0x0000000123456789ull; }
 
+  PowerPC::CPUContext* context = nullptr;
+  u32 stop_pc = 0;
   int syscalls = 0;
   u32 last_sc = 0;
   u32 last_r0 = 0;
@@ -181,14 +194,23 @@ public:
 
 struct Machine
 {
-  Machine() : memory(MEMORY_SIZE), mmu(memory.data()), interpreter(state, mmu, host) { Init(); }
+  Machine()
+      : memory(MEMORY_SIZE), context(reinterpret_cast<uintptr_t>(memory.data()), g_core),
+        state(context.GetPPCState()), mmu(context.GetMMU())
+  {
+    Init();
+  }
   // Another thread of the process of `other`, which shares its memory
-  explicit Machine(Machine& other) : mmu(other.mmu), interpreter(state, mmu, host) { Init(); }
+  explicit Machine(Machine& other)
+      : context(other.mmu.GetBase(), g_core), state(context.GetPPCState()), mmu(context.GetMMU())
+  {
+    Init();
+  }
 
   void Init()
   {
-    state.msr.PR = 1;
-    state.msr.FP = 1;
+    host.context = &context;
+    context.SetHost(&host);
   }
 
   // Runs `code` from CODE until execution reaches its end.
@@ -198,26 +220,31 @@ struct Machine
     CHECK_EQ(RunLoaded(code.size(), max_steps), CODE + u32(code.size()) * 4);
   }
 
+  // Writes `code` and an sc after it, which ends RunLoaded. A cached core has translated what was
+  // there before.
   void Load(const std::vector<u32>& code)
   {
+    context.InvalidateCode(CODE, u32(code.size() + 1) * 4);
     for (size_t i = 0; i < code.size(); i++)
       mmu.Write<u32>(code[i], CODE + u32(i) * 4);
+    mmu.Write<u32>(SC, CODE + u32(code.size()) * 4);
   }
 
+  // Runs from CODE until pc reaches the end of `length` instructions (a core that counts blocks
+  // may run on a little past `max_steps`)
   u32 RunLoaded(size_t length, int max_steps)
   {
     state.pc = CODE;
-    const u32 end = CODE + u32(length) * 4;
-    for (int i = 0; i < max_steps && state.pc != end; i++)
-      interpreter.SingleStep();
+    host.stop_pc = CODE + u32(length) * 4;
+    CHECK_EQ(context.Run(host, max_steps) == PowerPC::RunEnd::Stop, true);
     return state.pc;
   }
 
   std::vector<u8> memory;
-  PowerPC::PowerPCState state;
-  PowerPC::MMU mmu;
+  PowerPC::CPUContext context;
+  PowerPC::PowerPCState& state;
+  PowerPC::MMU& mmu;
   TestHost host;
-  Interpreter interpreter;
 };
 
 void TestIntegerArithmetic()
@@ -531,12 +558,12 @@ public:
     ppc_state.Exceptions = 0;
     ppc_state.npc = ppc_state.pc + 4;
     if (isi)
-      interpreter->Stop();
+      context->Stop();
   }
 
   u64 TimeBase() override { return 0; }
 
-  Interpreter* interpreter = nullptr;
+  PowerPC::CPUContext* context = nullptr;
   std::vector<u32> exceptions;
   std::vector<u32> pcs;
   std::vector<u32> dars;
@@ -568,20 +595,18 @@ void TestHostFault()
   sigaction(SIGSEGV, &action, &old_segv);
   sigaction(SIGBUS, &action, &old_bus);
 
-  PowerPC::PowerPCState state;
-  state.msr.PR = 1;
-  state.msr.FP = 1;
-  PowerPC::MMU mmu(memory);
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  PowerPC::MMU& mmu = context.GetMMU();
   FaultHost host;
-  Interpreter interpreter(state, mmu, host);
-  host.interpreter = &interpreter;
+  host.context = &context;
   const std::vector<u32> code = {li(4, BLOCK), lwz(3, 0, 4), stw(3, 4, 4), lwzu(6, 8, 4), li(5, 7),
                                  b(BLOCK - 5 * 4)};
   for (size_t i = 0; i < code.size(); i++)
     mmu.Write<u32>(code[i], u32(i) * 4);
   state.gpr[3] = 0x55;
   state.pc = 0;
-  interpreter.Run();
+  context.Run(host);
 
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
@@ -621,7 +646,7 @@ public:
       PowerPC::PowerPCState saved(ppc_state);
       ppc_state.pc = NESTED_CODE;
       depth++;
-      interpreter->Run();
+      context->Run();
       depth--;
       nested_r10 = ppc_state.gpr[10];
       // Not copy-assignable (its bit fields are not); PowerPC.h asserts that memcpy is defined
@@ -629,7 +654,10 @@ public:
     }
     else
     {
-      interpreter->Stop();
+      // Any depth: the outer run sits in its loop and finds its blocks again by pc
+      if (clear_cache)
+        context->ClearCache();
+      context->Stop();
     }
   }
 
@@ -646,7 +674,8 @@ public:
 
   static constexpr u32 NESTED_CODE = 0x100;
   static constexpr u32 BLOCK = 0x4000;  // li takes at most 0x7fff
-  Interpreter* interpreter = nullptr;
+  PowerPC::CPUContext* context = nullptr;
+  bool clear_cache = false;  // in the nested run's last system call
   int syscalls = 0;
   int depth = 0;
   u32 nested_r10 = 0;
@@ -655,14 +684,15 @@ public:
   std::vector<int> depths;
 };
 
-// Runs `outer` from 0 and `nested` from NESTED_CODE, in memory whose second BLOCK is inaccessible
-void RunNested(NestedHost& host, const std::vector<u32>& outer, const std::vector<u32>& nested,
-               PowerPC::PowerPCState& state)
+// Runs `outer` from 0 and `nested` from NESTED_CODE, in memory whose second BLOCK is inaccessible.
+// Returns the registers when the outer run ended.
+PowerPC::PowerPCState RunNested(NestedHost& host, const std::vector<u32>& outer,
+                                const std::vector<u32>& nested, u32 initial_r6 = 0)
 {
   constexpr u32 BLOCK = NestedHost::BLOCK;
   CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
   if (sysconf(_SC_PAGESIZE) > BLOCK)
-    return;
+    return PowerPC::PowerPCState();
   u8* memory = static_cast<u8*>(
       mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   CHECK_EQ(memory != MAP_FAILED, true);
@@ -675,31 +705,32 @@ void RunNested(NestedHost& host, const std::vector<u32>& outer, const std::vecto
   sigaction(SIGSEGV, &action, &old_segv);
   sigaction(SIGBUS, &action, &old_bus);
 
-  state.msr.PR = 1;
-  state.msr.FP = 1;
-  PowerPC::MMU mmu(memory);
-  Interpreter interpreter(state, mmu, host);
-  host.interpreter = &interpreter;
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  PowerPC::MMU& mmu = context.GetMMU();
+  host.context = &context;
+  state.gpr[6] = initial_r6;
   for (size_t i = 0; i < outer.size(); i++)
     mmu.Write<u32>(outer[i], u32(i) * 4);
   for (size_t i = 0; i < nested.size(); i++)
     mmu.Write<u32>(nested[i], NestedHost::NESTED_CODE + u32(i) * 4);
   state.pc = 0;
-  interpreter.Run();
+  context.Run(host);
 
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
+  PowerPC::PowerPCState result(state);
   munmap(memory, 3 * BLOCK);
+  return result;
 }
 
 void TestNestedRun()
 {
   NestedHost host;
-  PowerPC::PowerPCState state;
   // The nested run's sc stops only that run. The outer run then executes another block (the one
   // after its sc), and a second sc stops it with its own registers.
-  RunNested(host, {li(3, 5), SC, li(4, 7), addi(3, 3, 1), SC},
-            {li(10, 99), li(3, 1000), SC}, state);
+  const PowerPC::PowerPCState state =
+      RunNested(host, {li(3, 5), SC, li(4, 7), addi(3, 3, 1), SC}, {li(10, 99), li(3, 1000), SC});
   CHECK_EQ(host.syscalls, 3);
   CHECK_EQ(host.nested_r10, 99u);
   CHECK_EQ(state.gpr[10], 0u);
@@ -708,16 +739,30 @@ void TestNestedRun()
   CHECK_EQ(state.pc, 5u * 4);
 }
 
+// The nested run clears the cache, as a run that fills the code space does, in its own system
+// call: the outer run, in the middle of its own, goes on from the host call and compiles again.
+void TestClearCacheInNestedRun()
+{
+  NestedHost host;
+  host.clear_cache = true;
+  const PowerPC::PowerPCState state =
+      RunNested(host, {li(3, 5), SC, li(4, 7), addi(3, 3, 1), SC}, {li(10, 99), li(3, 1000), SC});
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.nested_r10, 99u);
+  CHECK_EQ(state.gpr[3], 6u);
+  CHECK_EQ(state.gpr[4], 7u);
+  CHECK_EQ(state.pc, 5u * 4);
+}
+
 void TestFaultAfterNestedRun()
 {
   NestedHost host;
-  PowerPC::PowerPCState state;
   constexpr u32 BLOCK = NestedHost::BLOCK;
-  state.gpr[6] = 0x55;
   // A fault in the nested run is taken by its guard; after it returns, one in the outer run is
   // taken by the outer guard, with its own DAR.
-  RunNested(host, {li(3, 5), SC, li(4, BLOCK), lwz(6, 8, 4), li(7, 9), SC},
-            {li(4, BLOCK), lwz(6, 0, 4), li(10, 99), SC}, state);
+  const PowerPC::PowerPCState state =
+      RunNested(host, {li(3, 5), SC, li(4, BLOCK), lwz(6, 8, 4), li(7, 9), SC},
+                {li(4, BLOCK), lwz(6, 0, 4), li(10, 99), SC}, 0x55);
   CHECK_EQ(host.syscalls, 3);
   CHECK_EQ(host.exceptions.size(), size_t(2));
   if (host.exceptions.size() == 2)
@@ -739,39 +784,42 @@ void TestFaultAfterNestedRun()
 class StopHost final : public PowerPC::Host
 {
 public:
-  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { interpreter->Stop(); }
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { context->Stop(); }
   void Exception(PowerPC::PowerPCState& ppc_state) override {}
   u64 TimeBase() override { return 0; }
 
-  Interpreter* interpreter = nullptr;
+  PowerPC::CPUContext* context = nullptr;
 };
 
 void TestCPUContext()
 {
   std::vector<u8> memory(MEMORY_SIZE);
-  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()));
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()), g_core);
+  CHECK_EQ(context.GetCoreType() == g_core, true);
   PowerPC::PowerPCState& state = context.GetPPCState();
   CHECK_EQ(state.msr.PR, 1u);
   CHECK_EQ(state.msr.FP, 1u);
   CHECK_EQ(state.mem_ptr == memory.data(), true);
   CHECK_EQ(context.GetMMU().GetBase(), reinterpret_cast<uintptr_t>(memory.data()));
 
-  // The host can be swapped between steps; Run(host) uses its own for that run only
+  // The host can be swapped between steps; Run(host) uses its own for that run only. A step is an
+  // instruction on the interpreter and a block on a cached core: li, sc | sc | li, sc.
   TestHost first, second;
   StopHost stop;
-  stop.interpreter = &context.GetInterpreter();
+  stop.context = &context;
   const std::vector<u32> code = {li(3, 1), SC, SC, li(4, 4), SC};
   for (size_t i = 0; i < code.size(); i++)
     context.GetMMU().Write<u32>(code[i], CODE + u32(i) * 4);
   state.pc = CODE;
   context.SetHost(&first);
-  context.GetInterpreter().SingleStep();
-  context.GetInterpreter().SingleStep();
+  context.SingleStep();
+  if (!Cached())
+    context.SingleStep();
   CHECK_EQ(first.syscalls, 1);
   context.SetHost(&second);
-  context.GetInterpreter().SingleStep();
+  context.SingleStep();
   CHECK_EQ(second.syscalls, 1);
-  context.GetInterpreter().Run(stop);
+  context.Run(stop);
   CHECK_EQ(&context.GetHost() == &second, true);
   CHECK_EQ(state.gpr[3], 3u);
   CHECK_EQ(state.gpr[4], 4u);
@@ -786,9 +834,10 @@ void TestInstructionBudget()
   m.Load({addi(3, 3, 1), b(-4)});
   m.state.pc = CODE;
   m.state.downcount = 77;
-  CHECK_EQ(m.interpreter.Run(101) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(m.context.Run(101) == PowerPC::RunEnd::Budget, true);
+  // A cached core counts cycles a block at a time: it stops at a block's end, never short
   CHECK_EQ(m.state.gpr[3], 51u);
-  CHECK_EQ(m.state.pc, CODE + 4);
+  CHECK_EQ(m.state.pc, Cached() ? CODE : CODE + 4);
   CHECK_EQ(m.state.downcount, 77);  // put back
   CHECK_EQ(m.host.syscalls, 0);
 
@@ -796,29 +845,107 @@ void TestInstructionBudget()
   Machine spin;
   spin.Load({b(0)});
   spin.state.pc = CODE;
-  CHECK_EQ(spin.interpreter.Run(10000) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(spin.context.Run(10000) == PowerPC::RunEnd::Budget, true);
   CHECK_EQ(spin.state.pc, CODE);
 
   // A run that stops before its budget runs out ends with Stop, and one without a budget has none
   StopHost stop;
   Machine stopping;
-  stop.interpreter = &stopping.interpreter;
+  stop.context = &stopping.context;
   stopping.Load({li(3, 5), SC, li(3, 6)});
   stopping.state.pc = CODE;
-  CHECK_EQ(stopping.interpreter.Run(stop, 100) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(stopping.context.Run(stop, 100) == PowerPC::RunEnd::Stop, true);
   CHECK_EQ(stopping.state.gpr[3], 5u);
   stopping.state.pc = CODE;
-  CHECK_EQ(stopping.interpreter.Run(stop) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(stopping.context.Run(stop) == PowerPC::RunEnd::Stop, true);
 
   // The sc counts as an instruction: with a host that does not stop on it, a budget of 2 ends
   // after the sc, before the instruction that follows it
   Machine counting;
   counting.Load({li(3, 1), SC, li(4, 2), li(5, 3)});
   counting.state.pc = CODE;
-  CHECK_EQ(counting.interpreter.Run(2) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(counting.context.Run(2) == PowerPC::RunEnd::Budget, true);
   CHECK_EQ(counting.host.syscalls, 1);
   CHECK_EQ(counting.state.pc, CODE + 8);
   CHECK_EQ(counting.state.gpr[4], 0u);
+}
+
+// bdnz to itself costs one instruction, and one cycle on a cached core, so a budget is used up
+// exactly: around the slice a cached core hands out at a time, and over several of them
+void TestBudgetCount()
+{
+  constexpr u32 START = 1000000;
+  for (const int budget : {1, 2, 999, 1000, 1001, 2000, 2500, 3017})
+  {
+    Machine m;
+    m.Load({bdnz(0)});
+    m.state.pc = CODE;
+    m.state.spr[SPR_CTR] = START;
+    CHECK_EQ(m.context.Run(budget) == PowerPC::RunEnd::Budget, true);
+    if (START - m.state.spr[SPR_CTR] != u32(budget))
+      std::printf("budget %d ran %u iterations\n", budget, START - m.state.spr[SPR_CTR]);
+    CHECK_EQ(START - m.state.spr[SPR_CTR], u32(budget));
+  }
+}
+
+// A host that gives an exception back to the instruction (npc = pc), as one that fixes the cause
+// can; the cap keeps a budget that fails to bound the run from hanging the suite
+class RetryHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { context->Stop(); }
+  void Exception(PowerPC::PowerPCState& ppc_state) override
+  {
+    ppc_state.Exceptions = 0;
+    ppc_state.npc = ppc_state.pc;
+    if (++calls >= 1000)
+      context->Stop();
+  }
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  int calls = 0;
+};
+
+// An ISI that the host retries, and an illegal instruction (0 cycles in PPCTables) that it
+// retries, each use up the budget of a run, as they do on the interpreter
+void TestRetryBudget()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+  {
+    // The branch lands in the inaccessible block, where the first word cannot be read
+    PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+    RetryHost host;
+    host.context = &context;
+    context.GetMMU().Write<u32>(b(BLOCK), 0);
+    context.GetPPCState().pc = 0;
+    CHECK_EQ(context.Run(host, 100) == PowerPC::RunEnd::Budget, true);
+    CHECK_EQ(host.calls < 1000, true);
+  }
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+  munmap(memory, 3 * BLOCK);
+
+  Machine m;
+  RetryHost illegal;
+  illegal.context = &m.context;
+  m.mmu.Write<u32>(0x10000000, CODE);  // an illegal instruction
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(illegal, 100) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(illegal.calls < 1000, true);
 }
 
 // A nested run with a budget of its own, started from the host's system call on the same state
@@ -830,15 +957,15 @@ public:
     const u32 pc = ppc_state.pc, npc = ppc_state.npc;
     before = ppc_state.downcount;
     ppc_state.pc = CODE + 0x100;  // b .
-    nested_end = interpreter->Run(*this, 5);
+    nested_end = context->Run(*this, 5);
     after = ppc_state.downcount;
     ppc_state.pc = pc;
     ppc_state.npc = npc;
   }
-  void Exception(PowerPC::PowerPCState& ppc_state) override { interpreter->Stop(); }
+  void Exception(PowerPC::PowerPCState& ppc_state) override { context->Stop(); }
   u64 TimeBase() override { return 0; }
 
-  Interpreter* interpreter = nullptr;
+  PowerPC::CPUContext* context = nullptr;
   PowerPC::RunEnd nested_end = PowerPC::RunEnd::Stop;
   int before = 0;
   int after = 0;
@@ -848,14 +975,16 @@ void TestNestedBudget()
 {
   Machine m;
   NestingHost host;
-  host.interpreter = &m.interpreter;
-  m.Load({li(3, 1), SC, li(4, 2)});  // the zero after them is an illegal instruction
+  host.context = &m.context;
+  m.Load({li(3, 1), SC, li(4, 2), 0});  // the zero is an illegal instruction
   m.mmu.Write<u32>(b(0), CODE + 0x100);
   m.state.pc = CODE;
-  CHECK_EQ(m.interpreter.Run(host, 10) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(m.context.Run(host, 10) == PowerPC::RunEnd::Stop, true);
   CHECK_EQ(host.nested_end == PowerPC::RunEnd::Budget, true);
   CHECK_EQ(host.after, host.before);
-  CHECK_EQ(host.before, 8);  // the outer run has taken li and sc
+  // The outer run has taken li and sc: an instruction each on the interpreter, 1 + 2 cycles on a
+  // cached core
+  CHECK_EQ(host.before, Cached() ? 7 : 8);
   CHECK_EQ(m.state.gpr[4], 2u);
 }
 
@@ -895,6 +1024,77 @@ ChildResult RunInChild(void (*function)())
   return result;
 }
 
+// What a host does in TimeBase, which a cached core calls from inside a block (mftb)
+enum class TimeBaseAction
+{
+  Run,
+  ClearCache,
+  InvalidateCode,
+};
+TimeBaseAction g_time_base_action;
+
+class TimeBaseHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { context->Stop(); }
+  void Exception(PowerPC::PowerPCState& ppc_state) override { context->Stop(); }
+  u64 TimeBase() override
+  {
+    switch (g_time_base_action)
+    {
+    case TimeBaseAction::Run:
+      context->Run(*this, 1);
+      break;
+    case TimeBaseAction::ClearCache:
+      context->ClearCache();
+      break;
+    case TimeBaseAction::InvalidateCode:
+      context->InvalidateCode(CODE, 12);
+      break;
+    }
+    return 5;
+  }
+
+  PowerPC::CPUContext* context = nullptr;
+};
+
+// Runs mftb, addi, sc twice, with the action on in TimeBase
+void RunTimeBaseCode()
+{
+  Machine m;
+  TimeBaseHost host;
+  host.context = &m.context;
+  m.Load({mftb(3, 268), addi(4, 4, 1)});
+  for (int i = 1; i <= 2; i++)
+  {
+    m.state.pc = CODE;
+    m.context.Run(host);
+    CHECK_EQ(m.state.gpr[3], 5u);
+    CHECK_EQ(m.state.gpr[4], u32(i));
+  }
+}
+
+// A run, or a ClearCache, from inside a block aborts a cached core, naming the cause; an
+// InvalidateCode does not, and the code is translated again. The interpreter has no blocks.
+void TestTimeBaseInBlock()
+{
+  g_time_base_action = TimeBaseAction::InvalidateCode;
+  RunTimeBaseCode();
+  if (!Cached())
+    return;
+  const std::pair<TimeBaseAction, const char*> aborts[] = {
+      {TimeBaseAction::Run, "a run was entered from inside a block"},
+      {TimeBaseAction::ClearCache, "ClearCache was called from inside a block"},
+  };
+  for (const auto& [action, message] : aborts)
+  {
+    g_time_base_action = action;
+    const ChildResult result = RunInChild(RunTimeBaseCode);
+    CHECK_EQ(result.signal, SIGABRT);
+    CHECK_EQ(result.output.find(message) != std::string::npos, true);
+  }
+}
+
 void TestCoreSelection()
 {
   using PowerPC::CoreType;
@@ -919,8 +1119,8 @@ void TestCoreSelection()
   unsetenv("DARLING_PPC_CORE");
 }
 
-// A CPUContext makes a panic alert fatal. This runs before TestCPUContext, which makes one in this
-// process, so the first child still has the alerts off.
+// A CPUContext makes a panic alert fatal. This runs before any test makes one in this process, so
+// the first child still has the alerts off.
 void TestPanicAbortsWithContext()
 {
   const ChildResult without = RunInChild([] { PanicAlertFmt("a panic without a context"); });
@@ -936,6 +1136,19 @@ void TestPanicAbortsWithContext()
 
 int main()
 {
+  // A context makes a panic alert fatal for the process, so this runs before any context exists.
+  // It and the core selection do not depend on the core.
+  const std::pair<const char*, void (*)()> once[] = {
+      {"PanicAbortsWithContext", TestPanicAbortsWithContext},
+      {"CoreSelection", TestCoreSelection},
+  };
+  for (const auto& [name, test] : once)
+  {
+    const int before = s_failures;
+    test();
+    std::printf("%s: %s\n", name, s_failures == before ? "ok" : "FAILED");
+  }
+
   const std::pair<const char*, void (*)()> tests[] = {
       {"IntegerArithmetic", TestIntegerArithmetic},
       {"BigEndianMemory", TestBigEndianMemory},
@@ -956,18 +1169,26 @@ int main()
       {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
       {"NestedRun", TestNestedRun},
+      {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
       {"InstructionBudget", TestInstructionBudget},
+      {"BudgetCount", TestBudgetCount},
+      {"RetryBudget", TestRetryBudget},
       {"NestedBudget", TestNestedBudget},
-      {"CoreSelection", TestCoreSelection},
-      {"PanicAbortsWithContext", TestPanicAbortsWithContext},
       {"CPUContext", TestCPUContext},
+      {"TimeBaseInBlock", TestTimeBaseInBlock},
   };
-  for (const auto& [name, test] : tests)
+  for (const PowerPC::CoreType core :
+       {PowerPC::CoreType::Interpreter, PowerPC::CoreType::CachedInterpreter})
   {
-    const int before = s_failures;
-    test();
-    std::printf("%s: %s\n", name, s_failures == before ? "ok" : "FAILED");
+    g_core = core;
+    const char* const core_name = Cached() ? "cached" : "interpreter";
+    for (const auto& [name, test] : tests)
+    {
+      const int before = s_failures;
+      test();
+      std::printf("%s %s: %s\n", core_name, name, s_failures == before ? "ok" : "FAILED");
+    }
   }
   return s_failures == 0 ? 0 : 1;
 }
