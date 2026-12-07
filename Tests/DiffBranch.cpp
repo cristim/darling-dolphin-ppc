@@ -14,6 +14,8 @@
 #include "DiffGroups.h"
 
 #include <array>
+#include <iterator>
+#include <string>
 
 namespace
 {
@@ -287,6 +289,212 @@ std::vector<u32> GenerateBranch(std::mt19937_64& rng, u32 length, const GenOptio
     stream.Item({});
   return std::move(stream.words);
 }
+
+// What a targeted case starts with: CR from r3, CTR from r4, LR from r7, then the branch under
+// test, which skips two addi on r5 and r6 when it is taken
+constexpr u32 R_CR = 3, R_CTR = 4, R_LR = 7;
+
+Case Targeted(std::string name, std::vector<u32> stream, u32 cr, u32 ctr, u32 lr = 0)
+{
+  Case c;
+  c.name = std::move(name);
+  c.stream = std::move(stream);
+  c.gprs = {{R_CR, cr}, {R_CTR, ctr}, {R_LR, lr}};
+  return c;
+}
+
+std::string Describe(const char* what, u32 bo, u32 bi, u32 lk, bool cond, u32 ctr)
+{
+  return std::string(what) + (lk ? "l" : "") + " bo " + std::to_string(bo) + " bi " +
+         std::to_string(bi) + (cond ? " set" : " clear") + " ctr " + std::to_string(ctr);
+}
+
+// A CR with only bit bi set, or with every bit but that one set, so that a branch on the wrong bit
+// differs from the branch on the right one
+u32 CrFor(u32 bi, bool cond) { return cond ? 1u << (31 - bi) : ~(1u << (31 - bi)); }
+
+std::vector<Case> BranchEdgeCases()
+{
+  constexpr std::array<u32, 4> CTRS = {0, 1, 2, 0xffffffff};
+  constexpr std::array<u32, 8> SOME_BITS = {0, 1, 2, 3, 4, 17, 30, 31};
+  constexpr s32 SKIP = 3 * 4;  // from the branch over the two addi to the end
+  const u32 addi_r5 = Addi(5, 5, 1), addi_r6 = Addi(6, 6, 1);
+  std::vector<Case> cases;
+
+  for (const u32 lk : {0u, 1u})
+  {
+    for (const u32 bo : BO_ALL)
+    {
+      for (u32 bi = 0; bi < 32; bi++)
+      {
+        for (const bool cond : {false, true})
+        {
+          for (const u32 ctr : CTRS)
+          {
+            cases.push_back(Targeted(Describe("bc", bo, bi, lk, cond, ctr),
+                                     {Mtcrf(0xff, R_CR), Mtspr(SPR_CTR, R_CTR),
+                                      Bc(bo, bi, SKIP, lk), addi_r5, addi_r6},
+                                     CrFor(bi, cond), ctr));
+          }
+        }
+      }
+    }
+    // bclr to the end of the stream, with the low bits of LR set or clear
+    for (const u32 bo : BO_ALL)
+    {
+      for (const u32 bi : SOME_BITS)
+      {
+        for (const bool cond : {false, true})
+        {
+          for (const u32 ctr : CTRS)
+          {
+            const u32 lr = CODE_ADDRESS + 6 * 4 + (ctr & 3);
+            cases.push_back(Targeted(Describe("bclr", bo, bi, lk, cond, ctr),
+                                     {Mtcrf(0xff, R_CR), Mtspr(SPR_CTR, R_CTR),
+                                      Mtspr(SPR_LR, R_LR), Bclr(bo, bi, lk), addi_r5, addi_r6},
+                                     CrFor(bi, cond), ctr, lr));
+          }
+        }
+      }
+    }
+    // bcctr: CTR is the target, and BO never decrements it
+    for (const u32 bo : BO_ALL)
+    {
+      for (u32 bi = 0; bi < 32; bi++)
+      {
+        for (const bool cond : {false, true})
+        {
+          for (const u32 low : {0u, 3u})
+          {
+            cases.push_back(Targeted(Describe("bcctr", bo, bi, lk, cond, low),
+                                     {Mtcrf(0xff, R_CR), Mtspr(SPR_CTR, R_CTR),
+                                      Bcctr(bo, bi, lk), addi_r5, addi_r6},
+                                     CrFor(bi, cond), CODE_ADDRESS + 5 * 4 + low));
+          }
+        }
+      }
+    }
+  }
+
+  // A CR field that only the branch has read when mfcr follows: for a BO that decrements CTR and
+  // tests a CR bit, the CTR test can skip the first read, and a core that loads the field there
+  // has nothing in its register when the branch falls through. The CR is the random initial one.
+  for (const u32 bo : {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u})
+  {
+    for (u32 bi = 0; bi < 32; bi++)
+    {
+      for (const u32 ctr : {0u, 1u, 2u})
+      {
+        cases.push_back(Targeted(Describe("bc then mfcr", bo, bi, 0, false, ctr),
+                                 {Mtspr(SPR_CTR, R_CTR), Bc(bo, bi, 8), Mfcr(5)}, 0, ctr));
+        cases.push_back(Targeted(Describe("bclr then mfcr", bo, bi, 0, false, ctr),
+                                 {Mtspr(SPR_CTR, R_CTR), Mtspr(SPR_LR, R_LR), Bclr(bo, bi), Mfcr(5)},
+                                 0, ctr, CODE_ADDRESS + 4 * 4));
+      }
+    }
+  }
+
+  // b and bl over 0 to 3 instructions, then bl to the next instruction
+  for (const u32 lk : {0u, 1u})
+  {
+    for (u32 skip = 0; skip < 4; skip++)
+    {
+      std::vector<u32> stream = {B(s32(skip + 1) * 4, lk)};
+      for (u32 i = 0; i < skip; i++)
+        stream.push_back(Addi(5 + i, 5 + i, 1));
+      stream.push_back(addi_r6);
+      cases.push_back(Targeted(std::string("b") + (lk ? "l" : "") + " over " + std::to_string(skip),
+                               std::move(stream), 0, 0));
+    }
+  }
+
+  // Loops that close on every BO that decrements, with the condition false at the first test or
+  // not, and counts that end at once or after a few trips
+  for (const u32 bo : BO_LOOP)
+  {
+    for (const bool cond : {false, true})
+    {
+      for (const u32 ctr : {1u, 2u, 3u, 5u})
+      {
+        const u32 bi = 6;
+        cases.push_back(Targeted(Describe("loop", bo, bi, 0, cond, ctr),
+                                 {Mtcrf(0xff, R_CR), Mtspr(SPR_CTR, R_CTR), addi_r5,
+                                  Bc(bo, bi, -4)},
+                                 CrFor(bi, cond), ctr));
+      }
+    }
+  }
+  return cases;
+}
+
+// A second source of CR cases: logical operations on every pair of bits, mcrf, mcrxr, mfcr, mtcrf
+std::vector<Case> CrEdgeCases()
+{
+  constexpr u32 BACKGROUND = 0x6c5a3e91;
+  std::vector<Case> cases;
+  // Each (op, A, B) once, with a CR where A and B have one of their four value pairs, and the other
+  // bits are junk. D is A, B or one of two other bits.
+  for (u32 op = 0; op < CR_OPS.size(); op++)
+  {
+    for (u32 a = 0; a < 32; a++)
+    {
+      for (u32 b = 0; b < 32; b++)
+      {
+        const u32 combo = (a + b + op) % 4;
+        u32 cr = BACKGROUND;
+        const auto put = [&](u32 bit, u32 value) {
+          cr = (cr & ~(1u << (31 - bit))) | value << (31 - bit);
+        };
+        put(a, combo & 1);
+        if (a != b)
+          put(b, combo >> 1);
+        const u32 d = combo == 0 ? a : combo == 1 ? b : (a * 5 + b * 3 + op * 7 + combo) % 32;
+        cases.push_back(Targeted("crop " + std::to_string(CR_OPS[op]) + " d " + std::to_string(d) +
+                                     " a " + std::to_string(a) + " b " + std::to_string(b),
+                                 {Mtcrf(0xff, R_CR), CrOp(CR_OPS[op], d, a, b)}, cr, 0));
+      }
+    }
+  }
+  for (u32 crm = 0; crm < 256; crm++)
+  {
+    for (const u32 value : {0u, 0xffffffffu, BACKGROUND})
+    {
+      Case c = Targeted("mtcrf " + std::to_string(crm), {Mtcrf(crm, 8), Mfcr(9)}, BACKGROUND, 0);
+      c.gprs.emplace_back(8, value);
+      cases.push_back(std::move(c));
+    }
+  }
+  for (u32 d = 0; d < 8; d++)
+  {
+    for (u32 s = 0; s < 8; s++)
+    {
+      for (const u32 cr : {BACKGROUND, 0xffffffffu, ~BACKGROUND})
+        cases.push_back(Targeted("mcrf " + std::to_string(d) + "," + std::to_string(s),
+                                 {Mtcrf(0xff, R_CR), Mcrf(d, s), Mfcr(9)}, cr, 0));
+    }
+    for (u32 ca = 0; ca < 2; ca++)
+    {
+      for (u32 so_ov = 0; so_ov < 4; so_ov++)
+      {
+        Case c = Targeted("mcrxr " + std::to_string(d), {Mtcrf(0xff, R_CR), Mcrxr(d), Mfcr(9)},
+                          BACKGROUND, 0);
+        c.preset_xer = true;
+        c.xer_ca = ca;
+        c.xer_so_ov = so_ov;
+        cases.push_back(std::move(c));
+      }
+    }
+  }
+  return cases;
+}
+
+std::vector<Case> AllEdgeCases()
+{
+  std::vector<Case> cases = BranchEdgeCases();
+  std::vector<Case> cr = CrEdgeCases();
+  cases.insert(cases.end(), std::make_move_iterator(cr.begin()), std::make_move_iterator(cr.end()));
+  return cases;
+}
 }  // namespace
 
-const Group BRANCH_GROUP = {"branch", GenerateBranch, nullptr, true};
+const Group BRANCH_GROUP = {"branch", GenerateBranch, AllEdgeCases, true};
