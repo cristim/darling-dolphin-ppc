@@ -6,11 +6,9 @@
 #include "Common/Arm64Emitter.h"
 #include "Common/CommonTypes.h"
 
-#include "Core/Core.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 using namespace Arm64Gen;
 
@@ -66,6 +64,11 @@ void JitArm64::bcx(UGeckoInstruction inst)
   auto WB = (inst.LK && js.op->branchAction == PPCAnalyst::BranchAction::Normal) ?
                 gpr.GetScopedReg() :
                 Arm64GPRCache::ScopedARM64Reg(WA.GetReg());
+
+  // The CR field is loaded where it is first read. The CTR test below can jump over the condition
+  // test, and the register cache would then think the field is loaded when it is not.
+  if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
+    gpr.CR(inst.BI >> 2);
 
   {
     FixupBranch pCTRDontBranch;
@@ -138,9 +141,9 @@ void JitArm64::bcctrx(UGeckoInstruction inst)
   // BO_2 == 011zy -> b if true
   FALLBACK_IF(!(inst.BO_2 & BO_DONT_CHECK_CONDITION));
 
-  // bcctrx doesn't decrement and/or test CTR
-  ASSERT_MSG(DYNA_REC, inst.BO_2 & BO_DONT_DECREMENT_FLAG,
-             "bcctrx with decrement and test CTR option is invalid!");
+  // bcctrx doesn't decrement and/or test CTR: BO_2 == 1z0zz is an invalid form, which the
+  // interpreter runs as a branch that always happens and leaves CTR alone
+  FALLBACK_IF(!(inst.BO_2 & BO_DONT_DECREMENT_FLAG));
 
   // BO_2 == 1z1zz -> b always
 
@@ -176,6 +179,10 @@ void JitArm64::bclrx(UGeckoInstruction inst)
   Arm64GPRCache::ScopedARM64Reg WB;
   if (conditional || inst.LK)
     WB = gpr.GetScopedReg();
+
+  // As in bcx: load the CR field before the CTR test that can skip its first read
+  if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
+    gpr.CR(inst.BI >> 2);
 
   {
     FixupBranch pCTRDontBranch;

@@ -43,7 +43,8 @@ namespace
 {
 constexpr u32 WINDOW = 0x10000000;
 constexpr u32 WINDOW_SIZE = 0x10000;
-constexpr u32 CODE = WINDOW + 0x1000;
+constexpr u32 CODE = CODE_ADDRESS;
+static_assert(CODE == WINDOW + 0x1000);
 constexpr u32 DATA = WINDOW + 0x4000;
 constexpr u32 MAX_LEN = (DATA - CODE) / 4 - 1;  // the stream and its sc fit before the data
 constexpr u32 SC = 0x44000002;
@@ -400,7 +401,7 @@ std::vector<u32> GeneratePlaceholder(std::mt19937_64& rng, u32 length, const Gen
 }
 
 const Group PLACEHOLDER_GROUP = {"placeholder", GeneratePlaceholder, nullptr, true};
-const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP};
+const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP, &BRANCH_GROUP};
 constexpr const char* DEFAULT_GROUP = "int";
 
 const Group* FindGroup(const std::string& name)

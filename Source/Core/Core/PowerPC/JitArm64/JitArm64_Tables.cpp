@@ -17,11 +17,13 @@ struct JitArm64OpTemplate
   JitArm64::Instruction fn;
 };
 
-constexpr std::array<JitArm64OpTemplate, 25> s_primary_table{{
+constexpr std::array<JitArm64OpTemplate, 27> s_primary_table{{
     {19, &JitArm64::DynaRunTable19},  // RunTable19
     {31, &JitArm64::DynaRunTable31},  // RunTable31
     {59, &JitArm64::DynaRunTable59},  // RunTable59
     {63, &JitArm64::DynaRunTable63},  // RunTable63
+    {16, &JitArm64::bcx},  // bcx
+    {18, &JitArm64::bx},   // bx
     {17, &JitArm64::sc},  // sc
 
     {7, &JitArm64::mulli},   // mulli
@@ -49,9 +51,22 @@ constexpr std::array<JitArm64OpTemplate, 25> s_primary_table{{
     {36, &JitArm64::stX},  // stw
 }};
 
-constexpr std::array<JitArm64OpTemplate, 0> s_table19{};
+constexpr std::array<JitArm64OpTemplate, 11> s_table19{{
+    {528, &JitArm64::bcctrx},  // bcctrx
+    {16, &JitArm64::bclrx},    // bclrx
+    {257, &JitArm64::crXXX},  // crand
+    {129, &JitArm64::crXXX},  // crandc
+    {289, &JitArm64::crXXX},  // creqv
+    {225, &JitArm64::crXXX},  // crnand
+    {33, &JitArm64::crXXX},   // crnor
+    {449, &JitArm64::crXXX},  // cror
+    {417, &JitArm64::crXXX},  // crorc
+    {193, &JitArm64::crXXX},  // crxor
 
-constexpr std::array<JitArm64OpTemplate, 48> s_table31{{
+    {0, &JitArm64::mcrf},  // mcrf
+}};
+
+constexpr std::array<JitArm64OpTemplate, 51> s_table31{{
     {266, &JitArm64::addx},     // addx
     {778, &JitArm64::addx},     // addox
     {10, &JitArm64::addcx},     // addcx
@@ -100,6 +115,10 @@ constexpr std::array<JitArm64OpTemplate, 48> s_table31{{
     {792, &JitArm64::srawx},   // srawx
     {824, &JitArm64::srawix},  // srawix
     {24, &JitArm64::slwx},     // slwx
+
+    {19, &JitArm64::mfcr},    // mfcr
+    {144, &JitArm64::mtcrf},  // mtcrf
+    {512, &JitArm64::mcrxr},  // mcrxr
 
     {982, &JitArm64::icbi},  // icbi
 }};
@@ -218,8 +237,11 @@ void JitArm64::CompileInstruction(PPCAnalyst::CodeOp& op)
              "A privileged instruction must run in the interpreter");
   ASSERT_MSG(DYNA_REC, op.inst.OPCD != 17 || !m_fell_back, "sc must not run in the interpreter");
   // The analyzer ends the block at such an op and the closing exit is written only for a broken
-  // block, so a native row has to write its own exit (sc does)
-  ASSERT_MSG(DYNA_REC, !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17,
+  // block, so a native row has to write its own exit (sc does). A branch writes its exits too, or
+  // the analyzer carried the block on past it (a followed or a conditional branch).
+  ASSERT_MSG(DYNA_REC,
+             !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17 ||
+                 op.opinfo->type == ::OpType::Branch,
              "A native op that ends the block must write its own exit");
 
   PPCTables::CountInstructionCompile(op.opinfo, js.compilerPC);
