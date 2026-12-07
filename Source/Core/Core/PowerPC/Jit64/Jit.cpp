@@ -76,12 +76,6 @@ constexpr size_t TRAMPOLINE_SIZE = 1024 * 1024 * 4;
 // (which are
 // expensive anyway since we need to return to dispatcher, except when they can be predicted).
 
-// TODO: SERIOUS synchronization problem with the video backend setting tokens and breakpoints in
-// dual core mode!!!
-//       Somewhat fixed by disabling idle skipping when certain interrupts are enabled
-//       This is no permanent reliable fix
-// TODO: Zeldas go whacko when you hang the gfx thread
-
 // Idea - Accurate exception handling
 // Compute register state at a certain instruction by running the JIT in "dry mode", and stopping at
 // the right place.
@@ -89,11 +83,8 @@ constexpr size_t TRAMPOLINE_SIZE = 1024 * 1024 * 4;
 
 // Optimization Ideas -
 /*
-  * Assume SP is in main RAM (in Wii mode too?) - partly done
   * Assume all floating point loads and double precision loads+stores are to/from main ram
-    (single precision stores can be used in write gather pipe, specialized fast check added)
   * AMD only - use movaps instead of movapd when loading ps from memory?
-  * HLE functions like floorf, sin, memcpy, etc - they can be much faster
   * ABI optimizations - drop F0-F13 on blr, for example. Watch out for context switching.
     CR2-CR4 are non-volatile, rest of CR is volatile -> dropped on blr.
   R5-R12 are volatile -> dropped on blr.
@@ -111,7 +102,7 @@ constexpr size_t TRAMPOLINE_SIZE = 1024 * 1024 * 4;
 */
 
 Jit64::Jit64(PowerPC::CPUContext& context, size_t code_size)
-    : JitBase(context), QuantizedMemoryRoutines(*this), m_code_size(code_size)
+    : JitBase(context), EmuCodeBlock(*this), m_code_size(code_size)
 {
 }
 
@@ -295,13 +286,6 @@ void Jit64::DoNothing(UGeckoInstruction _inst)
   // Yup, just don't do anything.
 }
 
-bool Jit64::Cleanup()
-{
-  bool did_something = false;
-
-  return did_something;
-}
-
 void Jit64::FakeBLCall(u32 after)
 {
   if (!m_enable_blr_optimization)
@@ -326,8 +310,6 @@ void Jit64::WriteExit(u32 destination, bool bl, u32 after)
 {
   if (!m_enable_blr_optimization)
     bl = false;
-
-  Cleanup();
 
   if (bl)
   {
@@ -387,7 +369,6 @@ void Jit64::WriteExitDestInRSCRATCH(bool bl, u32 after)
   if (!m_enable_blr_optimization)
     bl = false;
   MOV(32, PPCSTATE(pc), R(RSCRATCH));
-  Cleanup();
 
   if (bl)
   {
@@ -416,9 +397,6 @@ void Jit64::WriteBLRExit()
     return;
   }
   MOV(32, PPCSTATE(pc), R(RSCRATCH));
-  bool disturbed = Cleanup();
-  if (disturbed)
-    MOV(32, R(RSCRATCH), PPCSTATE(pc));
   if (m_ppc_state.feature_flags != 0)
   {
     MOV(32, R(RSCRATCH2), Imm32(m_ppc_state.feature_flags));
@@ -451,7 +429,6 @@ void Jit64::sc(UGeckoInstruction inst)
 // not be running in.
 void Jit64::WriteExceptionExit()
 {
-  Cleanup();
   SUB(32, PPCSTATE(downcount), Imm32(js.downcountAmount));
   JMP(asm_routines.do_timing);
 }
@@ -684,10 +661,7 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       js.isLastInstruction = true;
     }
 
-    if (op.skip)
-    {
-    }
-    else
+    if (!op.skip)
     {
       if (bJITRegisterCacheOff)
       {

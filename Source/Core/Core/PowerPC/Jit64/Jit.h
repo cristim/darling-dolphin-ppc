@@ -39,7 +39,7 @@ struct CodeBlock;
 struct CodeOp;
 }  // namespace PPCAnalyst
 
-class Jit64 : public JitBase, public QuantizedMemoryRoutines
+class Jit64 : public JitBase, public EmuCodeBlock
 {
 public:
   Jit64(PowerPC::CPUContext& context, size_t code_size);
@@ -98,8 +98,6 @@ public:
   void WriteExitDestInRSCRATCH(bool bl = false, u32 after = 0);
   void WriteBLRExit();
   void WriteExceptionExit();
-
-  bool Cleanup();
 
   void GenerateConstantOverflow(bool overflow);
   void GenerateConstantOverflow(s64 val);

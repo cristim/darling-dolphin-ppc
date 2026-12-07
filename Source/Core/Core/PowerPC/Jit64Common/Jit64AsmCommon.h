@@ -9,16 +9,10 @@
 
 class Jit64;
 
-class QuantizedMemoryRoutines : public EmuCodeBlock
+class CommonAsmRoutines : public CommonAsmRoutinesBase, public EmuCodeBlock
 {
 public:
-  explicit QuantizedMemoryRoutines(Jit64& jit) : EmuCodeBlock(jit) {}
-};
-
-class CommonAsmRoutines : public CommonAsmRoutinesBase, public QuantizedMemoryRoutines
-{
-public:
-  explicit CommonAsmRoutines(Jit64& jit) : QuantizedMemoryRoutines(jit) {}
+  explicit CommonAsmRoutines(Jit64& jit) : EmuCodeBlock(jit) {}
   void GenFrsqrte();
   void GenFres();
   void GenMfcr();
