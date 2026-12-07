@@ -60,6 +60,7 @@ public:
   void FallBackToInterpreter(UGeckoInstruction inst);
   void DoNothing(UGeckoInstruction inst);
   void icbi(UGeckoInstruction inst);
+  void isync(UGeckoInstruction inst);
 
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
@@ -137,7 +138,7 @@ public:
   void ExitIfMisalignedMultiple(Arm64Gen::ARM64Reg addr_reg);
   void stmw(UGeckoInstruction inst);
   void dcbz(UGeckoInstruction inst);
-  void eieio(UGeckoInstruction inst);
+  void sync(UGeckoInstruction inst);
 
   // LoadStore floating point
   void lfXX(UGeckoInstruction inst);

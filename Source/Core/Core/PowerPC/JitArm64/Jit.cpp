@@ -272,6 +272,16 @@ void JitArm64::icbi(UGeckoInstruction inst)
   FallBackToInterpreter(inst);
 }
 
+// An acquire fence, as the interpreter's: lwz; cmp; bne; isync orders the loads after it behind the
+// load the branch depends on, which a branch does not do on aarch64. The analyzer ends the block here.
+void JitArm64::isync(UGeckoInstruction inst)
+{
+  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+  fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+  DMB(BarrierType::ISHLD);
+  WriteExit(js.compilerPC + 4);
+}
+
 void JitArm64::DoNothing(UGeckoInstruction inst)
 {
   // Yup, just don't do anything.

@@ -711,8 +711,11 @@ void JitArm64::dcbz(UGeckoInstruction inst)
     SetJumpTarget(end_dcbz_hack);
 }
 
-void JitArm64::eieio(UGeckoInstruction inst)
+// sync, lwsync and eieio are all the interpreter's full fence
+void JitArm64::sync(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreOff);
+
+  DMB(BarrierType::ISH);
 }

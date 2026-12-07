@@ -66,7 +66,7 @@ constexpr std::array<JitArm64OpTemplate, 40> s_primary_table{{
     {47, &JitArm64::stmw},  // stmw
 }};
 
-constexpr std::array<JitArm64OpTemplate, 11> s_table19{{
+constexpr std::array<JitArm64OpTemplate, 12> s_table19{{
     {528, &JitArm64::bcctrx},  // bcctrx
     {16, &JitArm64::bclrx},    // bclrx
     {257, &JitArm64::crXXX},  // crand
@@ -79,9 +79,11 @@ constexpr std::array<JitArm64OpTemplate, 11> s_table19{{
     {193, &JitArm64::crXXX},  // crxor
 
     {0, &JitArm64::mcrf},  // mcrf
+
+    {150, &JitArm64::isync},  // isync
 }};
 
-constexpr std::array<JitArm64OpTemplate, 69> s_table31{{
+constexpr std::array<JitArm64OpTemplate, 77> s_table31{{
     {266, &JitArm64::addx},     // addx
     {778, &JitArm64::addx},     // addox
     {10, &JitArm64::addcx},     // addcx
@@ -155,7 +157,16 @@ constexpr std::array<JitArm64OpTemplate, 69> s_table31{{
     {662, &JitArm64::stX},  // stwbrx
     {918, &JitArm64::stX},  // sthbrx
 
-    {982, &JitArm64::icbi},  // icbi
+    {1014, &JitArm64::dcbz},      // dcbz
+    {54, &JitArm64::DoNothing},   // dcbst
+    {86, &JitArm64::DoNothing},   // dcbf
+    {246, &JitArm64::DoNothing},  // dcbtst
+    {278, &JitArm64::DoNothing},  // dcbt
+    {758, &JitArm64::DoNothing},  // dcba
+
+    {598, &JitArm64::sync},   // sync
+    {854, &JitArm64::sync},   // eieio
+    {982, &JitArm64::icbi},   // icbi
 }};
 
 constexpr std::array<JitArm64OpTemplate, 0> s_table59{};
@@ -272,11 +283,12 @@ void JitArm64::CompileInstruction(PPCAnalyst::CodeOp& op)
              "A privileged instruction must run in the interpreter");
   ASSERT_MSG(DYNA_REC, op.inst.OPCD != 17 || !m_fell_back, "sc must not run in the interpreter");
   // The analyzer ends the block at such an op and the closing exit is written only for a broken
-  // block, so a native row has to write its own exit (sc does). A branch writes its exits too, or
-  // the analyzer carried the block on past it (a followed or a conditional branch).
+  // block, so a native row has to write its own exit (sc and isync do). A branch writes its exits
+  // too, or the analyzer carried the block on past it (a followed or a conditional branch).
   ASSERT_MSG(DYNA_REC,
              !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17 ||
-                 op.opinfo->type == ::OpType::Branch,
+                 op.opinfo->type == ::OpType::Branch ||
+                 op.opinfo->type == ::OpType::InstructionCache,
              "A native op that ends the block must write its own exit");
 
   PPCTables::CountInstructionCompile(op.opinfo, js.compilerPC);
