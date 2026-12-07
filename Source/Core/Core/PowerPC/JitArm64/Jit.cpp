@@ -723,7 +723,8 @@ void JitArm64::RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault
   // The routine's first poll hands out the budget. A host fault ends the instruction that made
   // it: the cycle that the block did not get to charge is taken here.
   jit.m_ppc_state.downcount = after_fault ? jit.m_ppc_state.downcount - 1 : 0;
-  reinterpret_cast<CompiledCode>(jit.enter_code)();
+  CompiledCode exec_addr = (CompiledCode)jit.enter_code;
+  exec_addr();
   frame.in_block = false;
 }
 
