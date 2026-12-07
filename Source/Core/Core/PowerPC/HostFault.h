@@ -26,4 +26,11 @@ bool Guarded(uintptr_t base, F access)
 // tries, in order, a fastmem site of this thread's JIT, an armed guard and the interpreter's run.
 // The first two do not return when they take the fault. Returns false if the fault is the host's own.
 bool HandleHostFault(const void* fault_address, void* ucontext);
+
+// Gives the calling thread an alternate signal stack if it has none, so that the handler above runs
+// on a stack that guest code cannot have broken (JIT code may run on a host stack that is not the
+// thread's own, or with it nearly full). The handler must be installed with SA_ONSTACK. A stack the
+// host set up is left alone; the one made here is freed when the thread ends. A thread that runs
+// guest code has one: Interpreter::RunFrameLoop calls this.
+void EnsureSignalStack();
 }  // namespace PowerPC

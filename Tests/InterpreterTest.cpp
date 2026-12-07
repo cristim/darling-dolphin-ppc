@@ -528,8 +528,17 @@ public:
   std::vector<u32> dars;
 };
 
+// Whether the last fault was handled on the thread's alternate signal stack
+std::atomic<bool> g_fault_on_altstack = false;
+
 void HostFaultHandler(int sig, siginfo_t* info, void* context)
 {
+  stack_t altstack;
+  sigaltstack(nullptr, &altstack);
+  const char* const here = reinterpret_cast<const char*>(&altstack);
+  g_fault_on_altstack = !(altstack.ss_flags & SS_DISABLE) &&
+                        here >= static_cast<const char*>(altstack.ss_sp) &&
+                        here < static_cast<const char*>(altstack.ss_sp) + altstack.ss_size;
   if (!PowerPC::HandleHostFault(info->si_addr, context))
     std::signal(sig, SIG_DFL);  // not the guest's: the fault happens again and ends the test
 }
@@ -549,7 +558,7 @@ void TestHostFault()
 
   struct sigaction action = {}, old_segv, old_bus;
   action.sa_sigaction = HostFaultHandler;
-  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
   sigemptyset(&action.sa_mask);
   sigaction(SIGSEGV, &action, &old_segv);
   sigaction(SIGBUS, &action, &old_bus);
@@ -570,6 +579,8 @@ void TestHostFault()
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
 
+  // The handler ran on the alternate stack that the run gave this thread
+  CHECK_EQ(g_fault_on_altstack.load(), true);
   // lwz, stw and lwzu raise a DSI with the guest address in DAR, the branch an ISI at its target
   CHECK_EQ(host.exceptions.size(), size_t(4));
   if (host.exceptions.size() == 4)
@@ -784,6 +795,78 @@ void TestCPUContext()
   CHECK_EQ(state.gpr[4], 4u);
   CHECK_EQ(first.syscalls, 1);
   CHECK_EQ(second.syscalls, 1);
+}
+
+// What the alternate signal stack of a thread was when its thread_locals were destroyed
+std::atomic<void*> g_stack_at_exit = nullptr;
+struct StackAtExit
+{
+  ~StackAtExit()
+  {
+    stack_t current;
+    sigaltstack(nullptr, &current);
+    g_stack_at_exit = (current.ss_flags & SS_DISABLE) ? nullptr : current.ss_sp;
+  }
+};
+
+// A thread that runs guest code has an alternate signal stack for the host's fault handler: the run
+// makes one if the host did not, leaves the host's own alone, and the thread gives its own back.
+void TestSignalStack()
+{
+  const auto run_on_thread = [](char* own_stack, size_t own_size, stack_t& before, stack_t& after) {
+    std::thread([&] {
+      if (own_stack != nullptr)
+      {
+        stack_t own = {};
+        own.ss_sp = own_stack;
+        own.ss_size = own_size;
+        CHECK_EQ(sigaltstack(&own, nullptr), 0);
+      }
+      sigaltstack(nullptr, &before);
+      Machine m;
+      m.Run({li(3, 1)});
+      sigaltstack(nullptr, &after);
+    }).join();
+  };
+  const auto mappings = [] {
+    FILE* const maps = std::fopen("/proc/self/maps", "r");
+    int lines = 0;
+    for (int c; (c = std::fgetc(maps)) != EOF;)
+      lines += c == '\n';
+    std::fclose(maps);
+    return lines;
+  };
+
+  stack_t before, after;
+  run_on_thread(nullptr, 0, before, after);
+  CHECK_EQ(before.ss_flags & SS_DISABLE, SS_DISABLE);
+  CHECK_EQ(after.ss_flags & SS_DISABLE, 0);
+  CHECK_EQ(after.ss_size >= MINSIGSTKSZ, true);
+
+  std::vector<char> own(1 << 16);
+  run_on_thread(own.data(), own.size(), before, after);
+  CHECK_EQ(after.ss_sp == own.data(), true);
+
+  // A stack that the host installs after the run's is not disabled when the thread ends. This
+  // thread_local is made first, so it is destroyed after the run's own.
+  g_stack_at_exit = nullptr;
+  std::thread([&] {
+    static thread_local StackAtExit at_exit;
+    (void)&at_exit;
+    Machine m;
+    m.Run({li(3, 1)});
+    stack_t host_stack = {};
+    host_stack.ss_sp = own.data();
+    host_stack.ss_size = own.size();
+    CHECK_EQ(sigaltstack(&host_stack, nullptr), 0);
+  }).join();
+  CHECK_EQ(g_stack_at_exit.load() == own.data(), true);
+
+  // A leaked stack and its guard page would add two mappings for every thread
+  const int mappings_before = mappings();
+  for (int i = 0; i < 100; i++)
+    run_on_thread(nullptr, 0, before, after);
+  CHECK_EQ(mappings() < mappings_before + 20, true);
 }
 
 void TestInstructionBudget()
@@ -1605,6 +1688,7 @@ int main()
       {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
       {"NestedRun", TestNestedRun},
+      {"SignalStack", TestSignalStack},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
       {"InstructionBudget", TestInstructionBudget},

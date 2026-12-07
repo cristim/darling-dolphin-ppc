@@ -3,7 +3,15 @@
 
 #include "Core/PowerPC/HostFault.h"
 
+#include <algorithm>
 #include <csetjmp>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
@@ -20,7 +28,71 @@ struct Guard
 
 // The library is dlopen'ed, and the default TLS model could call malloc from the signal handler.
 __attribute__((tls_model("initial-exec"))) thread_local Guard* t_guard = nullptr;
+
+// The alternate stack that EnsureSignalStack made for the thread, with a PROT_NONE page below it
+struct SignalStack
+{
+  void* memory = nullptr;
+  size_t size = 0;
+  void* stack = nullptr;  // the usable part of `memory`
+
+  ~SignalStack()
+  {
+    if (memory == nullptr)
+      return;
+    // A stack the host installed after ours stays
+    stack_t current;
+    if (sigaltstack(nullptr, &current) == 0 && current.ss_sp == stack)
+    {
+      stack_t disabled = {};
+      disabled.ss_flags = SS_DISABLE;
+      sigaltstack(&disabled, nullptr);
+    }
+    munmap(memory, size);
+  }
+};
+
+thread_local SignalStack t_signal_stack;
+thread_local bool t_signal_stack_checked = false;
+
+[[noreturn]] void FailSignalStack(const char* what)
+{
+  std::perror(what);
+  std::abort();
+}
 }  // namespace
+
+void EnsureSignalStack()
+{
+  if (t_signal_stack_checked)
+    return;
+  stack_t current;
+  if (sigaltstack(nullptr, &current) != 0)
+    FailSignalStack("EnsureSignalStack: sigaltstack");
+  if (current.ss_flags & SS_DISABLE)
+  {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    // The kernel's signal frame is larger with SVE or SME; AT_MINSIGSTKSZ says by how much
+    const size_t min_size = std::max<size_t>(getauxval(AT_MINSIGSTKSZ), 4096);
+    const size_t stack_size = (64 * 1024 + 2 * min_size + page - 1) / page * page;
+    const size_t size = stack_size + page;
+    void* const memory =
+        mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED)
+      FailSignalStack("EnsureSignalStack: mmap");
+    if (mprotect(memory, page, PROT_NONE) != 0)
+      FailSignalStack("EnsureSignalStack: mprotect");
+    stack_t stack = {};
+    stack.ss_sp = static_cast<char*>(memory) + page;
+    stack.ss_size = stack_size;
+    if (sigaltstack(&stack, nullptr) != 0)
+      FailSignalStack("EnsureSignalStack: sigaltstack");
+    t_signal_stack.memory = memory;
+    t_signal_stack.stack = stack.ss_sp;
+    t_signal_stack.size = size;
+  }
+  t_signal_stack_checked = true;
+}
 
 bool RunGuarded(uintptr_t base, void (*access)(void*), void* arg)
 {
