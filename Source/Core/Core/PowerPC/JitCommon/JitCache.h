@@ -87,9 +87,6 @@ typedef void (*CompiledCode)();
 class JitBaseBlockCache
 {
 public:
-  // The size of the fast map is determined like this:
-  // ((4 GiB guest memory space) / (4-byte alignment) * sizeof(JitBlock*)) << (3 feature flag bits)
-  static constexpr u64 FAST_BLOCK_MAP_SIZE = 0x10'0000'0000;
   static constexpr u32 FAST_BLOCK_MAP_FALLBACK_ELEMENTS = 0x10000;
   static constexpr u32 FAST_BLOCK_MAP_FALLBACK_MASK = FAST_BLOCK_MAP_FALLBACK_ELEMENTS - 1;
 
@@ -102,13 +99,11 @@ public:
   [[nodiscard]] bool Reset();
 
   // Code Cache
-  u8** GetEntryPoints();
   JitBlock** GetFastBlockMapFallback();
   std::size_t GetBlockCount() const { return block_map.size(); }
 
   JitBlock* AllocateBlock(u32 em_address);
-  void FinalizeBlock(JitBlock& block, bool block_link, const PPCAnalyst::CodeBlock& code_block,
-                     const PPCAnalyst::CodeBuffer& code_buffer);
+  void FinalizeBlock(JitBlock& block, bool block_link, const PPCAnalyst::CodeBlock& code_block);
 
   // Look for the block in the slow but accurate way.
   // This function shall be used if FastLookupIndexForAddress() failed.
@@ -145,7 +140,7 @@ private:
   JitBlock* MoveBlockIntoFastCache(u32 em_address, CPUEmuFeatureFlags feature_flags);
 
   // Fast but risky block lookup based on fast_block_map.
-  size_t FastLookupIndexForAddress(u32 address, u32 msr);
+  size_t FastLookupIndexForAddress(u32 address);
 
   // links_to hold all exit points of all valid blocks in a reverse way.
   // It is used to query all blocks which links to an address.
@@ -167,14 +162,7 @@ private:
   static constexpr u32 VALID_BLOCK_CACHE_LINE_SIZE = 32;
   Common::LazyMemoryRegionBitSet valid_block{(1ULL << 32) / VALID_BLOCK_CACHE_LINE_SIZE};
 
-  // This contains the entry points for each block.
-  // It is used by the assembly dispatcher to quickly
-  // know where to jump based on pc and msr bits.
-  Common::LazyMemoryRegion m_entry_points_arena;
-  u8** m_entry_points_ptr = nullptr;
-
-  // An alternative for the above but without a shm segment
-  // in case the shm memory region couldn't be allocated.
+  // The block for each pc, for the assembly dispatcher to jump to quickly.
   std::array<JitBlock*, FAST_BLOCK_MAP_FALLBACK_ELEMENTS>
       m_fast_block_map_fallback{};  // start_addr & mask -> number
 };

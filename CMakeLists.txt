@@ -26,6 +26,8 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStore.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_Tables.cpp
+	Source/Core/Core/PowerPC/JitCommon/JitBase.cpp
+	Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
 )
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
@@ -51,6 +53,8 @@ target_include_directories(dolphin-ppc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Source
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
 	# Dolphin's name for the host architecture
 	target_compile_definitions(dolphin-ppc PUBLIC _M_X86_64=1)
+elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+	target_compile_definitions(dolphin-ppc PUBLIC _M_ARM_64=1)
 endif()
 
 if (PROJECT_IS_TOP_LEVEL)
