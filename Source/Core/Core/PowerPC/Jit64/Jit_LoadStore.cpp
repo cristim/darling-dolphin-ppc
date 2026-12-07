@@ -14,16 +14,10 @@
 #include "Common/x64ABI.h"
 #include "Common/x64Emitter.h"
 
-#include "Core/ConfigManager.h"
-#include "Core/CoreTiming.h"
-#include "Core/HW/CPU.h"
-#include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Jit64/RegCache/JitRegCache.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
-#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 using namespace Gen;
 
@@ -229,155 +223,6 @@ void Jit64::lXXx(UGeckoInstruction inst)
     BSWAP(accessSize, Rd);
 }
 
-void Jit64::dcbx(UGeckoInstruction inst)
-{
-  INSTRUCTION_START
-  JITDISABLE(bJITLoadStoreOff);
-  FALLBACK_IF(m_accurate_cpu_cache_enabled);
-
-  // See Interpreter::dcbf comment on explanation of why this exists.
-
-  // Check if the next instructions match a known looping pattern:
-  // - dcbx rX
-  // - addi rX,rX,32
-  // - bdnz+ -8
-  const bool make_loop = inst.RA == 0 && inst.RB != 0 && CanMergeNextInstructions(2) &&
-                         (js.op[1].inst.hex & 0xfc00'ffff) == 0x38000020 &&
-                         js.op[1].inst.RA_6 == inst.RB && js.op[1].inst.RD_2 == inst.RB &&
-                         js.op[2].inst.hex == 0x4200fff8;
-
-  RCOpArg Ra = inst.RA ? gpr.Use(inst.RA, RCMode::Read) : RCOpArg::Imm32(0);
-  RCX64Reg Rb = gpr.Bind(inst.RB, make_loop ? RCMode::ReadWrite : RCMode::Read);
-  RegCache::Realize(Ra, Rb);
-
-  RCX64Reg loop_counter;
-  if (make_loop)
-  {
-    // We'll execute somewhere between one single cacheline invalidation and however many are needed
-    // to reduce the downcount to zero, never exceeding the amount requested by the game.
-    // To stay consistent with the rest of the code we adjust the involved registers (CTR and Rb)
-    // by the amount of cache lines we invalidate minus one -- since we'll run the regular addi and
-    // bdnz afterwards! So if we invalidate a single cache line, we don't adjust the registers at
-    // all, if we invalidate 2 cachelines we adjust the registers by one step, and so on.
-
-    RCX64Reg reg_cycle_count = gpr.Scratch();
-    RCX64Reg reg_downcount = gpr.Scratch();
-    loop_counter = gpr.Scratch();
-    RegCache::Realize(reg_cycle_count, reg_downcount, loop_counter);
-
-    // This must be true in order for us to pick up the DIV results and not trash any data.
-    static_assert(RSCRATCH == Gen::EAX && RSCRATCH2 == Gen::EDX);
-
-    // Alright, now figure out how many loops we want to do.
-    const u8 cycle_count_per_loop =
-        js.op[0].opinfo->num_cycles + js.op[1].opinfo->num_cycles + js.op[2].opinfo->num_cycles;
-
-    // This is both setting the adjusted loop count to 0 for the downcount <= 0 case and clearing
-    // the upper bits for the DIV instruction in the downcount > 0 case.
-    XOR(32, R(RSCRATCH2), R(RSCRATCH2));
-
-    MOV(32, R(RSCRATCH), PPCSTATE(downcount));
-    TEST(32, R(RSCRATCH), R(RSCRATCH));                       // if (downcount <= 0)
-    FixupBranch downcount_is_zero_or_negative = J_CC(CC_LE);  // only do 1 invalidation; else:
-    MOV(32, R(loop_counter), PPCSTATE_CTR);
-    MOV(32, R(reg_downcount), R(RSCRATCH));
-    MOV(32, R(reg_cycle_count), Imm32(cycle_count_per_loop));
-    DIV(32, R(reg_cycle_count));                  // RSCRATCH = downcount / cycle_count
-    LEA(32, RSCRATCH2, MDisp(loop_counter, -1));  // RSCRATCH2 = CTR - 1
-    // ^ Note that this CTR-1 implicitly handles the CTR == 0 case correctly.
-    CMP(32, R(RSCRATCH), R(RSCRATCH2));
-    CMOVcc(32, RSCRATCH2, R(RSCRATCH), CC_B);  // RSCRATCH2 = min(RSCRATCH, RSCRATCH2)
-
-    // RSCRATCH2 now holds the amount of loops to execute minus 1, which is the amount we need to
-    // adjust downcount, CTR, and Rb by to exit the loop construct with the right values in those
-    // registers.
-    SUB(32, R(loop_counter), R(RSCRATCH2));
-    MOV(32, PPCSTATE_CTR, R(loop_counter));  // CTR -= RSCRATCH2
-    IMUL(32, reg_cycle_count, R(RSCRATCH2));
-    // ^ Note that this cannot overflow because it's limited by (downcount/cycle_count).
-    SUB(32, R(reg_downcount), R(reg_cycle_count));
-    MOV(32, PPCSTATE(downcount), R(reg_downcount));  // downcount -= (RSCRATCH2 * reg_cycle_count)
-
-    SetJumpTarget(downcount_is_zero_or_negative);
-
-    // Load the loop_counter register with the amount of invalidations to execute.
-    LEA(32, loop_counter, MDisp(RSCRATCH2, 1));
-  }
-
-  X64Reg effective_address = RSCRATCH;
-  MOV_sum(32, effective_address, Ra, Rb);
-
-  if (make_loop)
-  {
-    // This is the best place to adjust Rb to what it should be since RSCRATCH2 still has the
-    // adjusted loop count and we're done reading from Rb.
-    SHL(32, R(RSCRATCH2), Imm8(5));
-    ADD(32, R(Rb), R(RSCRATCH2));  // Rb += (RSCRATCH2 * 32)
-  }
-
-  X64Reg tmp = RSCRATCH2;
-  RCX64Reg addr = gpr.Scratch();
-  RegCache::Realize(addr);
-
-  FixupBranch bat_lookup_failed;
-  const u8* loop_start = GetCodePtr();
-  MOV(32, R(addr), R(effective_address));
-  if (m_ppc_state.feature_flags & FEATURE_FLAG_MSR_IR)
-  {
-    // Translate effective address to physical address.
-    bat_lookup_failed = BATAddressLookup(addr, tmp, m_jit.m_mmu.GetIBATTable().data());
-    MOV(32, R(tmp), R(effective_address));
-    AND(32, R(tmp), Imm32(PowerPC::BAT_PAGE_SIZE - 1));
-    AND(32, R(addr), Imm32(~(PowerPC::BAT_PAGE_SIZE - 1)));
-    OR(32, R(addr), R(tmp));
-  }
-
-  // Check whether a JIT cache line needs to be invalidated.
-  SHR(32, R(addr), Imm8(5 + 5));  // >> 5 for cache line size, >> 5 for width of bitset
-  MOV(64, R(tmp), ImmPtr(GetBlockCache()->GetBlockBitSet()));
-  MOV(32, R(addr), MComplex(tmp, addr, SCALE_4, 0));
-  MOV(32, R(tmp), R(effective_address));
-  SHR(32, R(tmp), Imm8(5));
-  BT(32, R(addr), R(tmp));
-  FixupBranch invalidate_needed = J_CC(CC_C, Jump::Near);
-
-  if (make_loop)
-  {
-    ADD(32, R(effective_address), Imm8(32));
-    SUB(32, R(loop_counter), Imm8(1));
-    J_CC(CC_NZ, loop_start);
-  }
-
-  SwitchToFarCode();
-  SetJumpTarget(invalidate_needed);
-  if (m_ppc_state.feature_flags & FEATURE_FLAG_MSR_IR)
-    SetJumpTarget(bat_lookup_failed);
-
-  BitSet32 registersInUse = CallerSavedRegistersInUse();
-  registersInUse[X64Reg(tmp)] = false;
-  registersInUse[X64Reg(effective_address)] = false;
-  registersInUse[X64Reg(addr)] = false;
-  if (make_loop)
-    registersInUse[X64Reg(loop_counter)] = false;
-  ABI_PushRegistersAndAdjustStack(registersInUse, 0);
-  if (make_loop)
-  {
-    ABI_CallFunctionPRR(JitInterface::InvalidateICacheLinesFromJIT, &m_system.GetJitInterface(),
-                        effective_address, loop_counter);
-  }
-  else
-  {
-    ABI_CallFunctionPR(JitInterface::InvalidateICacheLineFromJIT, &m_system.GetJitInterface(),
-                       effective_address);
-  }
-  ABI_PopRegistersAndAdjustStack(registersInUse, 0);
-  asm_routines.ResetStack(*this);
-
-  FixupBranch done = J(Jump::Near);
-  SwitchToNearCode();
-  SetJumpTarget(done);
-}
-
 // Zero cache line.
 void Jit64::dcbz(UGeckoInstruction inst)
 {
@@ -396,27 +241,6 @@ void Jit64::dcbz(UGeckoInstruction inst)
     AND(32, R(RSCRATCH), Imm32(~31));
   }
 
-  FixupBranch end_dcbz_hack;
-  if (m_low_dcbz_hack)
-  {
-    // HACK: Don't clear any memory in the [0x8000'0000, 0x8000'8000) region.
-    CMP(32, R(RSCRATCH), Imm32(0x8000'8000));
-    end_dcbz_hack = J_CC(CC_L);
-  }
-
-  bool emit_fast_path = (m_ppc_state.feature_flags & FEATURE_FLAG_MSR_DR) &&
-                        m_jit.jo.fastmem_arena && !m_accurate_cpu_cache_enabled;
-
-  if (emit_fast_path)
-  {
-    // Perform lookup to see if we can use fast path.
-    MOV(64, R(RSCRATCH2), ImmPtr(m_mmu.GetDBATTable().data()));
-    PUSH(RSCRATCH);
-    SHR(32, R(RSCRATCH), Imm8(PowerPC::BAT_INDEX_SHIFT));
-    TEST(32, MComplex(RSCRATCH2, RSCRATCH, SCALE_4, 0), Imm32(PowerPC::BAT_PHYSICAL_BIT));
-    POP(RSCRATCH);
-    FixupBranch slow = J_CC(CC_Z, Jump::Near);
-
     // Fast path: compute full address, then zero out 32 bytes of memory.
     if (cpu_info.bAVX)
     {
@@ -430,26 +254,6 @@ void Jit64::dcbz(UGeckoInstruction inst)
       MOVAPS(MComplex(RMEM, RSCRATCH, SCALE_1, 0), XMM0);
       MOVAPS(MComplex(RMEM, RSCRATCH, SCALE_1, 16), XMM0);
     }
-
-    // Slow path: call the general-case code.
-    SwitchToFarCode();
-    SetJumpTarget(slow);
-  }
-  FlushPCBeforeSlowAccess();
-  BitSet32 registersInUse = CallerSavedRegistersInUse();
-  ABI_PushRegistersAndAdjustStack(registersInUse, 0);
-  ABI_CallFunctionPR(PowerPC::ClearDCacheLineFromJit, &m_mmu, RSCRATCH);
-  ABI_PopRegistersAndAdjustStack(registersInUse, 0);
-
-  if (emit_fast_path)
-  {
-    FixupBranch end_far_code = J(Jump::Near);
-    SwitchToNearCode();
-    SetJumpTarget(end_far_code);
-  }
-
-  if (m_low_dcbz_hack)
-    SetJumpTarget(end_dcbz_hack);
 }
 
 void Jit64::stX(UGeckoInstruction inst)
