@@ -649,10 +649,4 @@ void Jit64::eieio(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreOff);
-
-  // optimizeGatherPipe generally postpones FIFO checks to the end of the JIT block,
-  // which is generally safe. However postponing FIFO writes across eieio instructions
-  // is incorrect (would crash NBA2K11 strap screen if we improve our FIFO detection).
-  if (jo.optimizeGatherPipe && js.fifoBytesSinceCheck > 0)
-    js.mustCheckFifo = true;
 }

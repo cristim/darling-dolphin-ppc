@@ -10,7 +10,6 @@
 #include "Common/x64Emitter.h"
 
 #include "Core/CoreTiming.h"
-#include "Core/HW/ProcessorInterface.h"
 #include "Core/PowerPC/Jit64/RegCache/JitRegCache.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -446,15 +445,9 @@ void Jit64::mtmsr(UGeckoInstruction inst)
        Imm32(EXCEPTION_EXTERNAL_INT | EXCEPTION_PERFORMANCE_MONITOR | EXCEPTION_DECREMENTER));
   FixupBranch noExceptionsPending = J_CC(CC_Z, Jump::Near);
 
-  // Check if a CP interrupt is waiting and keep the GPU emulation in sync (issue 4336)
-  MOV(64, R(RSCRATCH), ImmPtr(&m_system.GetProcessorInterface().m_interrupt_cause));
-  TEST(32, MatR(RSCRATCH), Imm32(ProcessorInterface::INT_CAUSE_CP));
-  FixupBranch cpInt = J_CC(CC_NZ, Jump::Near);
-
   MOV(32, PPCSTATE(pc), Imm32(js.compilerPC + 4));
   WriteExternalExceptionExit();
 
-  SetJumpTarget(cpInt);
   SetJumpTarget(noExceptionsPending);
   SetJumpTarget(eeDisabled);
 
