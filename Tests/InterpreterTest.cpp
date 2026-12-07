@@ -14,6 +14,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,6 +45,8 @@ int s_failures = 0;
 
 // The core every test runs on; main runs the tests once for each.
 PowerPC::CoreType g_core = PowerPC::CoreType::Interpreter;
+// Only the cached interpreter takes the code space size of CPUContext
+bool Cached() { return g_core == PowerPC::CoreType::CachedInterpreter; }
 // The cached interpreter and the JIT run blocks, and count and step in them
 bool BlockBased() { return g_core != PowerPC::CoreType::Interpreter; }
 
@@ -152,10 +155,12 @@ public:
 struct Machine
 {
   // The memory is the guest's [top - MEMORY_SIZE, top); top 0 is the end of the address space. Code
-  // starts at `code`.
-  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE)
+  // starts at `code`. `code_size` is the cached core's code space.
+  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE,
+                   size_t code_size = PowerPC::CPUContext::DEFAULT_CODE_SIZE)
       : memory(MEMORY_SIZE),
-        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core),
+        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core,
+                code_size),
         state(context.GetPPCState()), mmu(context.GetMMU()), code_start(code)
   {
     Init();
@@ -497,15 +502,16 @@ void TestReservationThreads()
 
   Machine first;
   first.Load(code);
-  std::vector<std::unique_ptr<Machine>> machines;
-  for (int i = 0; i < THREADS; i++)
-    machines.push_back(std::make_unique<Machine>(first));
 
+  // Each thread makes its own context, as a guest thread does, and it ends with the thread
   std::vector<u32> ends(THREADS);
   std::vector<std::thread> threads;
   for (int i = 0; i < THREADS; i++)
   {
-    threads.emplace_back([&, i] { ends[i] = machines[i]->RunLoaded(code.size(), 100000000); });
+    threads.emplace_back([&, i] {
+      Machine machine(first);
+      ends[i] = machine.RunLoaded(code.size(), 100000000);
+    });
   }
   for (auto& thread : threads)
     thread.join();
@@ -624,15 +630,20 @@ void TestIsyncAcquire()
       bdnz(-32),                           // loop
   };
 
-  Machine reader;
-  reader.Load(code);
+  // The reader is a guest thread of the writer's process: it makes its own context
+  Machine writer;
+  writer.Load(code);
   std::atomic<bool> done = false;
+  u32 end_pc = 0;
+  u32 stale_reads = 0;
   std::thread reader_thread([&] {
-    reader.RunLoaded(code.size(), 1 << 30);
+    Machine reader(writer);
+    end_pc = reader.RunLoaded(code.size(), 1 << 30);
+    stale_reads = reader.state.gpr[9];
     done.store(true, std::memory_order_relaxed);
   });
   auto word = [&](u32 address) {
-    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(reader.mmu.HostAddress(address)));
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(writer.mmu.HostAddress(address)));
   };
   // i stays below 2^31, as cmpw compares signed
   for (u32 i = 1; !done.load(std::memory_order_relaxed); i += i < 0x7fffffff)
@@ -641,8 +652,8 @@ void TestIsyncAcquire()
     word(FLAG).store(std::byteswap(i), std::memory_order_release);
   }
   reader_thread.join();
-  CHECK_EQ(reader.state.pc, CODE + u32(code.size()) * 4);
-  CHECK_EQ(reader.state.gpr[9], 0u);
+  CHECK_EQ(end_pc, CODE + u32(code.size()) * 4);
+  CHECK_EQ(stale_reads, 0u);
 }
 
 // Records the exceptions of a guest whose memory has a hole, and stops at an ISI
@@ -671,8 +682,17 @@ public:
   std::vector<u32> dars;
 };
 
+// Whether the last fault was handled on the thread's alternate signal stack
+std::atomic<bool> g_fault_on_altstack = false;
+
 void HostFaultHandler(int sig, siginfo_t* info, void* context)
 {
+  stack_t altstack;
+  sigaltstack(nullptr, &altstack);
+  const char* const here = reinterpret_cast<const char*>(&altstack);
+  g_fault_on_altstack = !(altstack.ss_flags & SS_DISABLE) &&
+                        here >= static_cast<const char*>(altstack.ss_sp) &&
+                        here < static_cast<const char*>(altstack.ss_sp) + altstack.ss_size;
   if (!PowerPC::HandleHostFault(info->si_addr, context))
     std::signal(sig, SIG_DFL);  // not the guest's: the fault happens again and ends the test
 }
@@ -692,7 +712,7 @@ void TestHostFault()
 
   struct sigaction action = {}, old_segv, old_bus;
   action.sa_sigaction = HostFaultHandler;
-  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
   sigemptyset(&action.sa_mask);
   sigaction(SIGSEGV, &action, &old_segv);
   sigaction(SIGBUS, &action, &old_bus);
@@ -713,6 +733,8 @@ void TestHostFault()
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
 
+  // The handler ran on the alternate stack that the run gave this thread
+  CHECK_EQ(g_fault_on_altstack.load(), true);
   // lwz, stw and lwzu raise a DSI with the guest address in DAR, the branch an ISI at its target
   CHECK_EQ(host.exceptions.size(), size_t(4));
   if (host.exceptions.size() == 4)
@@ -959,13 +981,17 @@ public:
     if (syscalls == 1)
     {
       PowerPC::PowerPCState saved(ppc_state);
-      ppc_state.pc = NESTED_CODE;
+      ppc_state.pc = nested_pc;
+      if (nested_r6_in)
+        ppc_state.gpr[6] = *nested_r6_in;
+      blocks_before = context->GetTranslationCounts().blocks;
       depth++;
       context->Run();
       depth--;
+      blocks_after = context->GetTranslationCounts().blocks;
       nested_r10 = ppc_state.gpr[10];
-      // Not copy-assignable (its bit fields are not); PowerPC.h asserts that memcpy is defined
-      std::memcpy(static_cast<void*>(&ppc_state), &saved, sizeof(saved));
+      nested_r6 = ppc_state.gpr[6];
+      PowerPC::CopyState(ppc_state, saved);
     }
     else
     {
@@ -991,9 +1017,14 @@ public:
   static constexpr u32 BLOCK = 0x4000;  // li takes at most 0x7fff
   PowerPC::CPUContext* context = nullptr;
   bool clear_cache = false;  // in the nested run's last system call
+  u32 nested_pc = NESTED_CODE;
+  std::optional<u32> nested_r6_in;  // the nested run's own r6
   int syscalls = 0;
   int depth = 0;
   u32 nested_r10 = 0;
+  u32 nested_r6 = 0;
+  u64 blocks_before = 0;  // what the context had translated when the nested run started and ended
+  u64 blocks_after = 0;
   std::vector<u32> exceptions;
   std::vector<u32> dars;
   std::vector<int> depths;
@@ -1069,6 +1100,24 @@ void TestClearCacheInNestedRun()
   CHECK_EQ(state.pc, 5u * 4);
 }
 
+// The nested run starts at the outer run's own first block, which the outer run translated: it finds
+// that block, runs it on its own registers, and the outer run goes on with its own.
+void TestNestedSharedBlock()
+{
+  NestedHost host;
+  host.nested_pc = 0;
+  host.nested_r6_in = 100;
+  const PowerPC::PowerPCState state =
+      RunNested(host, {addi(6, 6, 1), SC, addi(6, 6, 1), SC}, {}, 10);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.nested_r6, 101u);
+  CHECK_EQ(state.gpr[6], 12u);
+  CHECK_EQ(state.pc, 4u * 4);
+  if (BlockBased())
+    CHECK_EQ(host.blocks_before > 0, true);
+  CHECK_EQ(host.blocks_after, host.blocks_before);
+}
+
 void TestFaultAfterNestedRun()
 {
   NestedHost host;
@@ -1093,6 +1142,79 @@ void TestFaultAfterNestedRun()
   CHECK_EQ(state.gpr[6], 0x55u);
   CHECK_EQ(state.gpr[7], 9u);
   CHECK_EQ(state.pc, 6u * 4);
+}
+
+// The outer run's first system call runs a nested guest of many small blocks, which fills a code
+// space that is too small for them; its second one stops the outer run.
+class FillHost final : public PowerPC::Host
+{
+public:
+  static constexpr u32 NESTED_CODE = 0x2000;
+  static constexpr int BLOCKS = 3000;
+
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (depth > 0)
+    {
+      if (++nested_syscalls == BLOCKS)
+        context->Stop();
+      return;
+    }
+    if (++outer_syscalls > 1)
+    {
+      context->Stop();
+      return;
+    }
+    PowerPC::PowerPCState saved(ppc_state);
+    ppc_state.pc = NESTED_CODE;
+    clears_before = context->GetTranslationCounts().cache_clears;
+    depth = 1;
+    context->Run();
+    depth = 0;
+    clears_after = context->GetTranslationCounts().cache_clears;
+    nested_r6 = ppc_state.gpr[6];
+    PowerPC::CopyState(ppc_state, saved);
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override { exceptions++; }
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  int depth = 0;
+  int outer_syscalls = 0;
+  int nested_syscalls = 0;
+  int exceptions = 0;
+  u64 clears_before = 0;
+  u64 clears_after = 0;
+  u32 nested_r6 = 0;
+};
+
+// The cached core's code space is 128 KiB, which 3000 blocks overflow: the nested run clears the
+// cache while the outer run, which translated a block before, has a block of its own in it. The
+// outer run goes on, translates that block again and ends with its own registers.
+void TestTinyCodeSpace()
+{
+  Machine m(MEMORY_SIZE, CODE, 128 * 1024);
+  m.Load({addi(7, 7, 1), SC, b(-8)});
+  for (u32 i = 0; i < u32(FillHost::BLOCKS); i++)
+  {
+    m.mmu.Write<u32>(addi(6, 6, 1), FillHost::NESTED_CODE + i * 8);
+    m.mmu.Write<u32>(SC, FillHost::NESTED_CODE + i * 8 + 4);
+  }
+  FillHost host;
+  host.context = &m.context;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 100000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.outer_syscalls, 2);
+  CHECK_EQ(host.nested_syscalls, FillHost::BLOCKS);
+  CHECK_EQ(host.nested_r6, u32(FillHost::BLOCKS));
+  CHECK_EQ(host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[6], 0u);
+  CHECK_EQ(m.state.gpr[7], 2u);
+  CHECK_EQ(m.state.pc, CODE + 8);
+  const PowerPC::TranslationCounts counts = m.context.GetTranslationCounts();
+  CHECK_EQ(host.clears_after > host.clears_before, Cached());
+  CHECK_EQ(counts.blocks >= u64(FillHost::BLOCKS + 2), Cached());
 }
 
 // A system call stops the run it is made in
@@ -1140,6 +1262,78 @@ void TestCPUContext()
   CHECK_EQ(state.gpr[4], 4u);
   CHECK_EQ(first.syscalls, 1);
   CHECK_EQ(second.syscalls, 1);
+}
+
+// What the alternate signal stack of a thread was when its thread_locals were destroyed
+std::atomic<void*> g_stack_at_exit = nullptr;
+struct StackAtExit
+{
+  ~StackAtExit()
+  {
+    stack_t current;
+    sigaltstack(nullptr, &current);
+    g_stack_at_exit = (current.ss_flags & SS_DISABLE) ? nullptr : current.ss_sp;
+  }
+};
+
+// A thread that runs guest code has an alternate signal stack for the host's fault handler: the run
+// makes one if the host did not, leaves the host's own alone, and the thread gives its own back.
+void TestSignalStack()
+{
+  const auto run_on_thread = [](char* own_stack, size_t own_size, stack_t& before, stack_t& after) {
+    std::thread([&] {
+      if (own_stack != nullptr)
+      {
+        stack_t own = {};
+        own.ss_sp = own_stack;
+        own.ss_size = own_size;
+        CHECK_EQ(sigaltstack(&own, nullptr), 0);
+      }
+      sigaltstack(nullptr, &before);
+      Machine m;
+      m.Run({li(3, 1)});
+      sigaltstack(nullptr, &after);
+    }).join();
+  };
+  const auto mappings = [] {
+    FILE* const maps = std::fopen("/proc/self/maps", "r");
+    int lines = 0;
+    for (int c; (c = std::fgetc(maps)) != EOF;)
+      lines += c == '\n';
+    std::fclose(maps);
+    return lines;
+  };
+
+  stack_t before, after;
+  run_on_thread(nullptr, 0, before, after);
+  CHECK_EQ(before.ss_flags & SS_DISABLE, SS_DISABLE);
+  CHECK_EQ(after.ss_flags & SS_DISABLE, 0);
+  CHECK_EQ(after.ss_size >= MINSIGSTKSZ, true);
+
+  std::vector<char> own(1 << 16);
+  run_on_thread(own.data(), own.size(), before, after);
+  CHECK_EQ(after.ss_sp == own.data(), true);
+
+  // A stack that the host installs after the run's is not disabled when the thread ends. This
+  // thread_local is made first, so it is destroyed after the run's own.
+  g_stack_at_exit = nullptr;
+  std::thread([&] {
+    static thread_local StackAtExit at_exit;
+    (void)&at_exit;
+    Machine m;
+    m.Run({li(3, 1)});
+    stack_t host_stack = {};
+    host_stack.ss_sp = own.data();
+    host_stack.ss_size = own.size();
+    CHECK_EQ(sigaltstack(&host_stack, nullptr), 0);
+  }).join();
+  CHECK_EQ(g_stack_at_exit.load() == own.data(), true);
+
+  // A leaked stack and its guard page would add two mappings for every thread
+  const int mappings_before = mappings();
+  for (int i = 0; i < 100; i++)
+    run_on_thread(nullptr, 0, before, after);
+  CHECK_EQ(mappings() < mappings_before + 20, true);
 }
 
 void TestInstructionBudget()
@@ -2009,6 +2203,9 @@ int main()
       {"DsiInBlock", TestDsiInBlock},
       {"EffectiveAddressWrap", TestEffectiveAddressWrap},
       {"NestedRun", TestNestedRun},
+      {"NestedSharedBlock", TestNestedSharedBlock},
+      {"TinyCodeSpace", TestTinyCodeSpace},
+      {"SignalStack", TestSignalStack},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
       {"InstructionBudget", TestInstructionBudget},

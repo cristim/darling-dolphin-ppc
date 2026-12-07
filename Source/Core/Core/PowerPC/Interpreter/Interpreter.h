@@ -42,7 +42,11 @@ public:
   // other cores count at block granularity, see RunFrame). A run with a budget owns
   // PowerPCState::downcount, and puts back the value it found. A host callback may call Run()
   // again, on the same state or another: each run has its own frame, Stop() stops only the
-  // innermost run and a host fault goes to its guard.
+  // innermost run and a host fault goes to its guard. The registers are the host's to save and
+  // restore (PowerPC::CopyState) around a nested run that needs its own.
+  //
+  // A thread that leaves a nested run by longjmp or an exception (a guest thread that exits)
+  // leaves the frame pointer dangling: the context is not used again on that thread.
   PowerPC::RunEnd Run(int max_instructions = 0);
   PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0);
   // Stops the innermost run; outside a run it does nothing.
