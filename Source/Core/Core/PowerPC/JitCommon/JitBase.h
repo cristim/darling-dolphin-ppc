@@ -213,6 +213,7 @@ public:
   bool CodeUnchanged(const JitBlock& block) const;
   // Counts a block that was finalized, once, for GetTranslationCounts
   void CountTranslatedBlock(const JitBlock& block);
+  void CountCacheClear() { m_translation_counts.cache_clears++; }
   PowerPC::TranslationCounts GetTranslationCounts() const { return m_translation_counts; }
 
   virtual void EraseSingleBlock(const JitBlock& block) = 0;

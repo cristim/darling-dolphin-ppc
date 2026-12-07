@@ -12,7 +12,7 @@
 
 namespace PowerPC
 {
-CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
+CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
     : m_mmu(mmu_base), m_interpreter(m_ppc_state, m_mmu), m_core(core)
 {
   // A panic alert means the core's own invariants broke (for example, no executable memory), and
@@ -28,7 +28,7 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
   case CoreType::Interpreter:
     break;
   case CoreType::CachedInterpreter:
-    m_cached = std::make_unique<CachedInterpreter>(*this);
+    m_cached = std::make_unique<CachedInterpreter>(*this, code_size);
     if (!m_cached->Init())
     {
       std::fprintf(stderr, "CPUContext: the cached interpreter failed to start\n");

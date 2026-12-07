@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -150,10 +151,12 @@ public:
 struct Machine
 {
   // The memory is the guest's [top - MEMORY_SIZE, top); top 0 is the end of the address space. Code
-  // starts at `code`.
-  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE)
+  // starts at `code`. `code_size` is the cached core's code space.
+  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE,
+                   size_t code_size = PowerPC::CPUContext::DEFAULT_CODE_SIZE)
       : memory(MEMORY_SIZE),
-        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core),
+        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core,
+                code_size),
         state(context.GetPPCState()), mmu(context.GetMMU()), code_start(code)
   {
     Init();
@@ -354,15 +357,16 @@ void TestReservationThreads()
 
   Machine first;
   first.Load(code);
-  std::vector<std::unique_ptr<Machine>> machines;
-  for (int i = 0; i < THREADS; i++)
-    machines.push_back(std::make_unique<Machine>(first));
 
+  // Each thread makes its own context, as a guest thread does, and it ends with the thread
   std::vector<u32> ends(THREADS);
   std::vector<std::thread> threads;
   for (int i = 0; i < THREADS; i++)
   {
-    threads.emplace_back([&, i] { ends[i] = machines[i]->RunLoaded(code.size(), 100000000); });
+    threads.emplace_back([&, i] {
+      Machine machine(first);
+      ends[i] = machine.RunLoaded(code.size(), 100000000);
+    });
   }
   for (auto& thread : threads)
     thread.join();
@@ -481,15 +485,20 @@ void TestIsyncAcquire()
       bdnz(-32),                           // loop
   };
 
-  Machine reader;
-  reader.Load(code);
+  // The reader is a guest thread of the writer's process: it makes its own context
+  Machine writer;
+  writer.Load(code);
   std::atomic<bool> done = false;
+  u32 end_pc = 0;
+  u32 stale_reads = 0;
   std::thread reader_thread([&] {
-    reader.RunLoaded(code.size(), 1 << 30);
+    Machine reader(writer);
+    end_pc = reader.RunLoaded(code.size(), 1 << 30);
+    stale_reads = reader.state.gpr[9];
     done.store(true, std::memory_order_relaxed);
   });
   auto word = [&](u32 address) {
-    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(reader.mmu.HostAddress(address)));
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(writer.mmu.HostAddress(address)));
   };
   // i stays below 2^31, as cmpw compares signed
   for (u32 i = 1; !done.load(std::memory_order_relaxed); i += i < 0x7fffffff)
@@ -498,8 +507,8 @@ void TestIsyncAcquire()
     word(FLAG).store(std::byteswap(i), std::memory_order_release);
   }
   reader_thread.join();
-  CHECK_EQ(reader.state.pc, CODE + u32(code.size()) * 4);
-  CHECK_EQ(reader.state.gpr[9], 0u);
+  CHECK_EQ(end_pc, CODE + u32(code.size()) * 4);
+  CHECK_EQ(stale_reads, 0u);
 }
 
 // Records the exceptions of a guest whose memory has a hole, and stops at an ISI
@@ -614,13 +623,17 @@ public:
     if (syscalls == 1)
     {
       PowerPC::PowerPCState saved(ppc_state);
-      ppc_state.pc = NESTED_CODE;
+      ppc_state.pc = nested_pc;
+      if (nested_r6_in)
+        ppc_state.gpr[6] = *nested_r6_in;
+      blocks_before = context->GetTranslationCounts().blocks;
       depth++;
       context->Run();
       depth--;
+      blocks_after = context->GetTranslationCounts().blocks;
       nested_r10 = ppc_state.gpr[10];
-      // Not copy-assignable (its bit fields are not); PowerPC.h asserts that memcpy is defined
-      std::memcpy(static_cast<void*>(&ppc_state), &saved, sizeof(saved));
+      nested_r6 = ppc_state.gpr[6];
+      PowerPC::CopyState(ppc_state, saved);
     }
     else
     {
@@ -646,9 +659,14 @@ public:
   static constexpr u32 BLOCK = 0x4000;  // li takes at most 0x7fff
   PowerPC::CPUContext* context = nullptr;
   bool clear_cache = false;  // in the nested run's last system call
+  u32 nested_pc = NESTED_CODE;
+  std::optional<u32> nested_r6_in;  // the nested run's own r6
   int syscalls = 0;
   int depth = 0;
   u32 nested_r10 = 0;
+  u32 nested_r6 = 0;
+  u64 blocks_before = 0;  // what the context had translated when the nested run started and ended
+  u64 blocks_after = 0;
   std::vector<u32> exceptions;
   std::vector<u32> dars;
   std::vector<int> depths;
@@ -724,6 +742,24 @@ void TestClearCacheInNestedRun()
   CHECK_EQ(state.pc, 5u * 4);
 }
 
+// The nested run starts at the outer run's own first block, which the outer run translated: it finds
+// that block, runs it on its own registers, and the outer run goes on with its own.
+void TestNestedSharedBlock()
+{
+  NestedHost host;
+  host.nested_pc = 0;
+  host.nested_r6_in = 100;
+  const PowerPC::PowerPCState state =
+      RunNested(host, {addi(6, 6, 1), SC, addi(6, 6, 1), SC}, {}, 10);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.nested_r6, 101u);
+  CHECK_EQ(state.gpr[6], 12u);
+  CHECK_EQ(state.pc, 4u * 4);
+  if (Cached())
+    CHECK_EQ(host.blocks_before > 0, true);
+  CHECK_EQ(host.blocks_after, host.blocks_before);
+}
+
 void TestFaultAfterNestedRun()
 {
   NestedHost host;
@@ -748,6 +784,79 @@ void TestFaultAfterNestedRun()
   CHECK_EQ(state.gpr[6], 0x55u);
   CHECK_EQ(state.gpr[7], 9u);
   CHECK_EQ(state.pc, 6u * 4);
+}
+
+// The outer run's first system call runs a nested guest of many small blocks, which fills a code
+// space that is too small for them; its second one stops the outer run.
+class FillHost final : public PowerPC::Host
+{
+public:
+  static constexpr u32 NESTED_CODE = 0x2000;
+  static constexpr int BLOCKS = 3000;
+
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (depth > 0)
+    {
+      if (++nested_syscalls == BLOCKS)
+        context->Stop();
+      return;
+    }
+    if (++outer_syscalls > 1)
+    {
+      context->Stop();
+      return;
+    }
+    PowerPC::PowerPCState saved(ppc_state);
+    ppc_state.pc = NESTED_CODE;
+    clears_before = context->GetTranslationCounts().cache_clears;
+    depth = 1;
+    context->Run();
+    depth = 0;
+    clears_after = context->GetTranslationCounts().cache_clears;
+    nested_r6 = ppc_state.gpr[6];
+    PowerPC::CopyState(ppc_state, saved);
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override { exceptions++; }
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  int depth = 0;
+  int outer_syscalls = 0;
+  int nested_syscalls = 0;
+  int exceptions = 0;
+  u64 clears_before = 0;
+  u64 clears_after = 0;
+  u32 nested_r6 = 0;
+};
+
+// The cached core's code space is 128 KiB, which 3000 blocks overflow: the nested run clears the
+// cache while the outer run, which translated a block before, has a block of its own in it. The
+// outer run goes on, translates that block again and ends with its own registers.
+void TestTinyCodeSpace()
+{
+  Machine m(MEMORY_SIZE, CODE, 128 * 1024);
+  m.Load({addi(7, 7, 1), SC, b(-8)});
+  for (u32 i = 0; i < u32(FillHost::BLOCKS); i++)
+  {
+    m.mmu.Write<u32>(addi(6, 6, 1), FillHost::NESTED_CODE + i * 8);
+    m.mmu.Write<u32>(SC, FillHost::NESTED_CODE + i * 8 + 4);
+  }
+  FillHost host;
+  host.context = &m.context;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 100000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.outer_syscalls, 2);
+  CHECK_EQ(host.nested_syscalls, FillHost::BLOCKS);
+  CHECK_EQ(host.nested_r6, u32(FillHost::BLOCKS));
+  CHECK_EQ(host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[6], 0u);
+  CHECK_EQ(m.state.gpr[7], 2u);
+  CHECK_EQ(m.state.pc, CODE + 8);
+  const PowerPC::TranslationCounts counts = m.context.GetTranslationCounts();
+  CHECK_EQ(host.clears_after > host.clears_before, Cached());
+  CHECK_EQ(counts.blocks >= u64(FillHost::BLOCKS + 2), Cached());
 }
 
 // A system call stops the run it is made in
@@ -1688,6 +1797,8 @@ int main()
       {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
       {"NestedRun", TestNestedRun},
+      {"NestedSharedBlock", TestNestedSharedBlock},
+      {"TinyCodeSpace", TestTinyCodeSpace},
       {"SignalStack", TestSignalStack},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},

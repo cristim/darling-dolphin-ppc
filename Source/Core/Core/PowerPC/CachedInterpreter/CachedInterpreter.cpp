@@ -18,7 +18,6 @@
 
 namespace
 {
-constexpr size_t CODE_SIZE = 1024 * 1024 * 32;
 // The cycles between two polls of the dispatcher, which is where the invalidations of other
 // threads will be drained (plan section 3): the most a linked loop can delay them
 constexpr int DOWNCOUNT_SLICE = 1000;
@@ -30,8 +29,8 @@ constexpr int DOWNCOUNT_SLICE = 1000;
 }
 }  // namespace
 
-CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context)
-    : JitBase(context), m_block_cache(*this)
+CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context, size_t code_size)
+    : JitBase(context), m_code_size(code_size), m_block_cache(*this)
 {
 }
 
@@ -41,7 +40,7 @@ bool CachedInterpreter::Init()
 {
   RefreshConfig();
 
-  AllocCodeSpace(CODE_SIZE);
+  AllocCodeSpace(m_code_size);
   ResetFreeMemoryRanges();
 
   jo.enableBlocklink = false;
@@ -379,6 +378,7 @@ void CachedInterpreter::ClearCache()
 {
   if (m_context.GetInterpreter().GetFrame().in_block)
     AbortInBlock("ClearCache was called");
+  CountCacheClear();
   m_block_cache.Clear();
   m_block_cache.ClearRangesToFree();
   ClearCodeSpace();

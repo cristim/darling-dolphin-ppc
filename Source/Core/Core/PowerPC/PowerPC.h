@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <tuple>
 #include <type_traits>
 
@@ -180,5 +181,12 @@ static_assert(offsetof(PowerPCState, above_fits_in_first_0x100) <= 0x100,
 #define TU(ppc_state) (ppc_state).spr[SPR_TU]
 
 void RoundingModeUpdated(PowerPCState& ppc_state);
+
+// PowerPCState is trivially copyable but not copy-assignable (its bit fields are not), so a host
+// that runs a nested guest saves the state with the copy constructor and restores it with this.
+inline void CopyState(PowerPCState& to, const PowerPCState& from)
+{
+  std::memcpy(static_cast<void*>(&to), &from, sizeof(to));
+}
 
 }  // namespace PowerPC
