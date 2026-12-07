@@ -195,16 +195,6 @@ private:
   bool m_sign_extend;
 };
 
-void SwapPairs(ARM64XEmitter* emit, ARM64Reg dst_reg, ARM64Reg src_reg, u32 flags)
-{
-  if (flags & BackPatchInfo::FLAG_SIZE_32)
-    emit->ROR(dst_reg, src_reg, 32);
-  else if (flags & BackPatchInfo::FLAG_SIZE_16)
-    emit->ROR(dst_reg, src_reg, 16);
-  else
-    emit->REV16(dst_reg, src_reg);
-}
-
 void ByteswapAfterLoad(ARM64XEmitter* emit, ARM64FloatEmitter* float_emit, ARM64Reg dst_reg,
                        ARM64Reg src_reg, u32 flags, bool is_reversed, bool is_extended)
 {

@@ -13,9 +13,6 @@ namespace Core
 class System;
 }
 
-void SwapPairs(Arm64Gen::ARM64XEmitter* emit, Arm64Gen::ARM64Reg dst_reg,
-               Arm64Gen::ARM64Reg src_reg, u32 flags);
-
 void ByteswapAfterLoad(Arm64Gen::ARM64XEmitter* emit, Arm64Gen::ARM64FloatEmitter* float_emit,
                        Arm64Gen::ARM64Reg dst_reg, Arm64Gen::ARM64Reg src_reg, u32 flags,
                        bool is_reversed, bool is_extended);

@@ -214,13 +214,6 @@ void JitArm64::EmitBackpatchRoutine(u32 flags, MemAccessMode mode, ARM64Reg RS, 
         src_reg = dst_reg;
       }
 
-      if (flags & BackPatchInfo::FLAG_PAIR)
-      {
-        // Compensate for the Write_ functions swapping the whole write instead of each pair
-        SwapPairs(this, dst_reg, src_reg, flags);
-        src_reg = dst_reg;
-      }
-
       const bool reverse = (flags & BackPatchInfo::FLAG_REVERSE) != 0;
 
       if (access_size == 64)
@@ -273,14 +266,6 @@ void JitArm64::EmitBackpatchRoutine(u32 flags, MemAccessMode mode, ARM64Reg RS, 
     if (flags & BackPatchInfo::FLAG_LOAD)
     {
       ARM64Reg src_reg = access_size == 64 ? ARM64Reg::X0 : ARM64Reg::W0;
-
-      if (flags & BackPatchInfo::FLAG_PAIR)
-      {
-        // Compensate for the Read_ functions swapping the whole read instead of each pair
-        const ARM64Reg dst_reg = flags & BackPatchInfo::FLAG_FLOAT ? src_reg : RS;
-        SwapPairs(this, dst_reg, src_reg, flags);
-        src_reg = dst_reg;
-      }
 
       if (flags & BackPatchInfo::FLAG_FLOAT)
       {

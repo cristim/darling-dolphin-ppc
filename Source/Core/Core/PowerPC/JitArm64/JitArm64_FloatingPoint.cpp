@@ -768,29 +768,6 @@ void JitArm64::ConvertDoubleToSingleLower(size_t guest_reg, ARM64Reg dest_reg, A
   ABI_PopRegisters(gpr_saved);
 }
 
-void JitArm64::ConvertDoubleToSinglePair(size_t guest_reg, ARM64Reg dest_reg, ARM64Reg src_reg)
-{
-  if (js.fpr_is_store_safe[guest_reg] && js.op->fprIsSingle[guest_reg])
-  {
-    m_float_emit.FCVTN(32, EncodeRegToDouble(dest_reg), EncodeRegToDouble(src_reg));
-    return;
-  }
-
-  FlushCarry();
-
-  const BitSet32 gpr_saved = gpr.GetCallerSavedUsed() & BitSet32{0, 1, 2, 3, 30};
-  ABI_PushRegisters(gpr_saved);
-
-  m_float_emit.FMOV(ARM64Reg::X0, EncodeRegToDouble(src_reg));
-  BL(cdts);
-  m_float_emit.UMOV(64, ARM64Reg::X0, src_reg, 1);
-  m_float_emit.FMOV(EncodeRegToSingle(dest_reg), ARM64Reg::W1);
-  BL(cdts);
-  m_float_emit.INS(32, dest_reg, 1, ARM64Reg::W1);
-
-  ABI_PopRegisters(gpr_saved);
-}
-
 void JitArm64::ConvertSingleToDoubleLower(size_t guest_reg, ARM64Reg dest_reg, ARM64Reg src_reg,
                                           ARM64Reg scratch_reg)
 {
