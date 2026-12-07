@@ -13,9 +13,6 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
-#include "Core/Debugger/BranchWatch.h"
-#include "Core/HW/DSP.h"
-#include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
 #include "Core/PowerPC/JitArm64/Jit_Util.h"
@@ -133,24 +130,12 @@ void JitArm64::SafeLoadToReg(u32 dest, s32 addr, s32 offsetReg, u32 flags, s32 o
     regs_in_use[DecodeReg(dest_reg)] = false;
 
   u32 access_size = BackPatchInfo::GetFlagSize(flags);
-  u32 mmio_address = 0;
-  if (is_immediate)
-    mmio_address = m_mmu.IsOptimizableMMIOAccess(imm_addr, access_size);
 
   if (is_immediate && m_mmu.IsOptimizableRAMAddress(imm_addr, access_size))
   {
     set_addr_reg_if_needed();
     EmitBackpatchRoutine(flags, MemAccessMode::AlwaysFastAccess, dest_reg, XA, regs_in_use,
                          fprs_in_use);
-  }
-  else if (mmio_address)
-  {
-    regs_in_use[DecodeReg(ARM64Reg::W1)] = false;
-    regs_in_use[DecodeReg(ARM64Reg::W30)] = false;
-    regs_in_use[DecodeReg(dest_reg)] = false;
-    MMIOLoadToReg(m_system, m_system.GetMemory().GetMMIOMapping(), this, &m_float_emit, regs_in_use,
-                  fprs_in_use, dest_reg, mmio_address, flags);
-    addr_reg_set = false;
   }
   else
   {
@@ -280,9 +265,6 @@ void JitArm64::SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s
     regs_in_use[DecodeReg(ARM64Reg::W0)] = false;
 
   u32 access_size = BackPatchInfo::GetFlagSize(flags);
-  u32 mmio_address = 0;
-  if (is_immediate)
-    mmio_address = m_mmu.IsOptimizableMMIOAccess(imm_addr, access_size);
 
   if (is_immediate && jo.optimizeGatherPipe && m_mmu.IsOptimizableGatherPipeWrite(imm_addr))
   {
@@ -314,16 +296,6 @@ void JitArm64::SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s
   {
     set_addr_reg_if_needed();
     EmitBackpatchRoutine(flags, MemAccessMode::AlwaysFastAccess, RS, XA, regs_in_use, fprs_in_use);
-  }
-  else if (mmio_address)
-  {
-    regs_in_use[DecodeReg(ARM64Reg::W1)] = false;
-    regs_in_use[DecodeReg(ARM64Reg::W2)] = false;
-    regs_in_use[DecodeReg(ARM64Reg::W30)] = false;
-    regs_in_use[DecodeReg(RS)] = false;
-    MMIOWriteRegToAddr(m_system, m_system.GetMemory().GetMMIOMapping(), this, &m_float_emit,
-                       regs_in_use, fprs_in_use, RS, mmio_address, flags);
-    addr_reg_set = false;
   }
   else
   {
@@ -771,23 +743,6 @@ void JitArm64::dcbx(UGeckoInstruction inst)
 
     // Load the loop_counter register with the amount of invalidations to execute.
     ADD(loop_counter, WA, 1);
-
-    if (IsBranchWatchEnabled())
-    {
-      const BitSet32 gpr_caller_save =
-          gpr.GetCallerSavedUsed() &
-          ~BitSet32{DecodeReg(WB), DecodeReg(reg_cycle_count), DecodeReg(reg_downcount)};
-      ABI_PushRegisters(gpr_caller_save);
-      const BitSet32 fpr_caller_save = fpr.GetCallerSavedUsed();
-      m_float_emit.ABI_PushRegisters(fpr_caller_save, ARM64Reg::X8);
-      const PPCAnalyst::CodeOp& op = js.op[2];
-      ABI_CallFunction(m_ppc_state.msr.IR ? &Core::BranchWatch::HitVirtualTrue_fk_n :
-                                            &Core::BranchWatch::HitPhysicalTrue_fk_n,
-                       &m_branch_watch, Core::FakeBranchWatchCollectionKey{op.address, op.branchTo},
-                       op.inst.hex, WA);
-      m_float_emit.ABI_PopRegisters(fpr_caller_save, ARM64Reg::X8);
-      ABI_PopRegisters(gpr_caller_save);
-    }
   }
 
   constexpr ARM64Reg effective_addr = WB;
@@ -976,10 +931,4 @@ void JitArm64::eieio(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreOff);
-
-  // optimizeGatherPipe generally postpones FIFO checks to the end of the JIT block,
-  // which is generally safe. However postponing FIFO writes across eieio instructions
-  // is incorrect (would crash NBA2K11 strap screen if we improve our FIFO detection).
-  if (jo.optimizeGatherPipe && js.fifoBytesSinceCheck > 0)
-    js.mustCheckFifo = true;
 }

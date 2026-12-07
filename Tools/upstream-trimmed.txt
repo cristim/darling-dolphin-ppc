@@ -2,3 +2,14 @@
 # Format: <path> <git blob sha1 of the upstream original>. Checked by Tools/check-deletions-only.sh,
 # which allows deleted lines only.
 Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h 9a07cc61d59339ccc8e59946d475e287b7bd7997
+Source/Core/Core/PowerPC/JitArm64/Jit.cpp 25a5cb58795b34566d6af5b01fe20767b184dee6
+Source/Core/Core/PowerPC/JitArm64/Jit.h ebbae0205d63283e5b6462b14cae69736bffab28
+Source/Core/Core/PowerPC/JitArm64/JitArm64_BackPatch.cpp 5d4c3088798aff9b07269cdec4fc74bcdb96d853
+Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp d5406b2355cbdd64ca337da0e422aeef99a62111
+Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp 6e8c7e31f15331539f47103133df7d7efc93fceb
+Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp e2f6afa31bd987dfa9d4b32b7230551be683601c
+Source/Core/Core/PowerPC/JitArm64/JitArm64_SystemRegisters.cpp e0685664691e5752b189e73ffd9e18538a5e45c7
+Source/Core/Core/PowerPC/JitArm64/JitArm64_Tables.cpp 438d1ffc15df121162172351e3900097cfb59cb0
+Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp d215b8007f8d758d8f10ebd3bc03fb1d011aff3f
+Source/Core/Core/PowerPC/JitArm64/Jit_Util.cpp 19274d2793d362f4988bb39b8883692423f7541e
+Source/Core/Core/PowerPC/JitArm64/Jit_Util.h 80ffb9f2e9bb957f7c44da268e68727342974651

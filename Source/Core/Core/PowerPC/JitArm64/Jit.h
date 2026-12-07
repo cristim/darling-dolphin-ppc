@@ -54,18 +54,13 @@ public:
   void EraseSingleBlock(const JitBlock& block) override;
   std::vector<MemoryStats> GetMemoryStats() const override;
 
-  std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const override;
-  std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const override;
-
   const char* GetName() const override { return "JITARM64"; }
 
   // OPCODES
   using Instruction = void (JitArm64::*)(UGeckoInstruction);
   void FallBackToInterpreter(UGeckoInstruction inst);
   void DoNothing(UGeckoInstruction inst);
-  void HLEFunction(u32 hook_index);
 
-  void DynaRunTable4(UGeckoInstruction inst);
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
   void DynaRunTable59(UGeckoInstruction inst);
@@ -160,23 +155,8 @@ public:
   void fresx(UGeckoInstruction inst);
   void frsqrtex(UGeckoInstruction inst);
 
-  // Paired
-  void ps_mergeXX(UGeckoInstruction inst);
-  void ps_arith(UGeckoInstruction inst);
-  void ps_sel(UGeckoInstruction inst);
-  void ps_sumX(UGeckoInstruction inst);
-  void ps_res(UGeckoInstruction inst);
-  void ps_rsqrte(UGeckoInstruction inst);
-  void ps_cmpXX(UGeckoInstruction inst);
-
-  // Loadstore paired
-  void psq_lXX(UGeckoInstruction inst);
-  void psq_stXX(UGeckoInstruction inst);
-
   void ConvertDoubleToSingleLower(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
                                   Arm64Gen::ARM64Reg src_reg);
-  void ConvertDoubleToSinglePair(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
-                                 Arm64Gen::ARM64Reg src_reg);
   void ConvertSingleToDoubleLower(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
                                   Arm64Gen::ARM64Reg src_reg,
                                   Arm64Gen::ARM64Reg scratch_reg = Arm64Gen::ARM64Reg::INVALID_REG);
@@ -202,8 +182,6 @@ protected:
   void SetOptimizationEnabled(bool enabled);
 
   void CompileInstruction(PPCAnalyst::CodeOp& op);
-
-  bool HandleFunctionHooking(u32 address);
 
   // Simple functions to switch between near and far code emitting
   void SwitchToFarCode()
@@ -295,8 +273,6 @@ protected:
 
   bool DoJit(u32 em_address, JitBlock* b, u32 nextPC);
 
-  void Trace();
-
   // Finds a free memory region and sets the near and far code emitters to point at that region.
   // On success, returns the index of the memory region (either 0 or 1).
   // If either near code or far code is full, returns std::nullopt.
@@ -310,10 +286,6 @@ protected:
   void GenerateAsmAndResetFreeMemoryRanges();
   void ResetFreeMemoryRanges(size_t routines_near_size, size_t routines_far_size);
 
-  void IntializeSpeculativeConstants();
-
-  void LogGeneratedCode() const;
-
   // AsmRoutines
   void GenerateAsm();
   void GenerateCommonAsm();
@@ -323,21 +295,10 @@ protected:
   void GenerateConvertSingleToDouble();
   void GenerateFPRF(bool single);
   void GenerateFmaddsEft();
-  void GeneratePsMaddEft();
-  void GenerateQuantizedLoads();
-  void GenerateQuantizedStores();
 
   void EmitUpdateMembase();
   void MSRUpdated(u32 msr);
   void MSRUpdated(Arm64Gen::ARM64Reg msr);
-
-  // Branch Watch
-  template <bool condition>
-  void WriteBranchWatch(u32 origin, u32 destination, UGeckoInstruction inst,
-                        BitSet32 gpr_caller_save, BitSet32 fpr_caller_save);
-  void WriteBranchWatchDestInRegister(u32 origin, Arm64Gen::ARM64Reg destination,
-                                      UGeckoInstruction inst, BitSet32 gpr_caller_save,
-                                      BitSet32 fpr_caller_save);
 
   // Exits
   void

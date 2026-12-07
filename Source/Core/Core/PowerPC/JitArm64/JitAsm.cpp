@@ -10,12 +10,9 @@
 #include "Common/Arm64Emitter.h"
 #include "Common/CPUDetect.h"
 #include "Common/CommonTypes.h"
-#include "Common/Config/Config.h"
 #include "Common/FloatUtils.h"
-#include "Common/JitRegister.h"
 #include "Common/MathUtil.h"
 
-#include "Core/Config/MainSettings.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/CPU.h"
 #include "Core/HW/Memmap.h"
@@ -31,8 +28,6 @@ using namespace Arm64Gen;
 void JitArm64::GenerateAsm()
 {
   const Common::ScopedJITPageWriteAndNoExecute enable_jit_page_writes;
-
-  const bool enable_debugging = Config::IsDebuggingEnabled();
 
   // This value is all of the callee saved registers that we are required to save.
   // According to the AACPS64 we need to save R19 ~ R30 and Q8 ~ Q15.
@@ -84,15 +79,6 @@ void JitArm64::GenerateAsm()
   dispatcher_no_timing_check = GetCodePtr();
 
   auto& cpu = m_system.GetCPU();
-
-  FixupBranch debug_exit;
-  if (enable_debugging)
-  {
-    LDR(IndexType::Unsigned, ARM64Reg::W8, ARM64Reg::X8,
-        MOVPage2R(ARM64Reg::X8, cpu.GetStatePtr()));
-    static_assert(std::to_underlying(CPU::State::Running) == 0);
-    debug_exit = CBNZ(ARM64Reg::W8);
-  }
 
   dispatcher_no_check = GetCodePtr();
 
@@ -215,14 +201,6 @@ void JitArm64::GenerateAsm()
   // We can safely assume that downcount >= 1
   B(dispatcher_no_check);
 
-  if (enable_debugging)
-  {
-    SetJumpTarget(debug_exit);
-    static_assert(PPCSTATE_OFF(pc) <= 252);
-    static_assert(PPCSTATE_OFF(pc) + 4 == PPCSTATE_OFF(npc));
-    STP(IndexType::Signed, DISPATCHER_PC, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
-  }
-
   dispatcher_exit = GetCodePtr();
   SetJumpTarget(exit);
 
@@ -235,8 +213,6 @@ void JitArm64::GenerateAsm()
   ABI_PopRegisters(regs_to_save);
   RET(ARM64Reg::X30);
 
-  Common::JitRegister::Register(enter_code, GetCodePtr(), "JIT_Dispatcher");
-
   GenerateCommonAsm();
 
   FlushIcache();
@@ -246,36 +222,23 @@ void JitArm64::GenerateCommonAsm()
 {
   GetAsmRoutines()->fres = GetCodePtr();
   GenerateFres();
-  Common::JitRegister::Register(GetAsmRoutines()->fres, GetCodePtr(), "JIT_fres");
 
   GetAsmRoutines()->frsqrte = GetCodePtr();
   GenerateFrsqrte();
-  Common::JitRegister::Register(GetAsmRoutines()->frsqrte, GetCodePtr(), "JIT_frsqrte");
 
   GetAsmRoutines()->cdts = GetCodePtr();
   GenerateConvertDoubleToSingle();
-  Common::JitRegister::Register(GetAsmRoutines()->cdts, GetCodePtr(), "JIT_cdts");
 
   GetAsmRoutines()->cstd = GetCodePtr();
   GenerateConvertSingleToDouble();
-  Common::JitRegister::Register(GetAsmRoutines()->cstd, GetCodePtr(), "JIT_cstd");
 
   GetAsmRoutines()->fprf_single = GetCodePtr();
   GenerateFPRF(true);
   GetAsmRoutines()->fprf_double = GetCodePtr();
   GenerateFPRF(false);
-  Common::JitRegister::Register(GetAsmRoutines()->fprf_single, GetCodePtr(), "JIT_FPRF");
 
   GetAsmRoutines()->fmadds_eft = GetCodePtr();
   GenerateFmaddsEft();
-  Common::JitRegister::Register(GetAsmRoutines()->fmadds_eft, GetCodePtr(), "JIT_fmadds_eft");
-
-  GetAsmRoutines()->ps_madd_eft = GetCodePtr();
-  GeneratePsMaddEft();
-  Common::JitRegister::Register(GetAsmRoutines()->ps_madd_eft, GetCodePtr(), "JIT_ps_madd_eft");
-
-  GenerateQuantizedLoads();
-  GenerateQuantizedStores();
 }
 
 // Input: X1 contains input, and D0 contains result of running the input through AArch64 FRECPE.
@@ -554,485 +517,4 @@ void JitArm64::GenerateFmaddsEft()
   ADD(ARM64Reg::X0, ARM64Reg::X0, ARM64Reg::X1);
   m_float_emit.FMOV(ARM64Reg::D0, ARM64Reg::X0);
   RET();
-}
-
-// Inputs:
-// Q0: Results with potentially incorrect rounding
-// Q1: First error terms
-// Q2: Second error terms, negated
-//
-// Outputs results with corrected rounding in Q0. Clobbers X0, Q1-Q4, and flags.
-void JitArm64::GeneratePsMaddEft()
-{
-  // Check if Q0 has an even tie, i.e. check (input & 0x1fffffff) == 0x10000000
-  MOVI2R(ARM64Reg::X0, 0x8000'0000'0000'0000);
-  m_float_emit.SHL(64, ARM64Reg::Q3, ARM64Reg::Q0, 35);
-  m_float_emit.DUP(64, ARM64Reg::Q4, ARM64Reg::X0);
-  m_float_emit.CMEQ(64, ARM64Reg::Q3, ARM64Reg::Q3, ARM64Reg::Q4);
-
-  // Just for performance, exit early if there is no even tie
-  m_float_emit.XTN(32, ARM64Reg::D4, ARM64Reg::Q3);
-  FixupBranch even_tie;
-  if (cpu_info.bAFP)
-  {
-    m_float_emit.FCMP(ARM64Reg::D4);
-    even_tie = B(CCFlags::CC_NEQ);
-  }
-  else
-  {
-    // If we don't have AFP and the emulated software has NI set, subnormals will compare equal to
-    // zero, so we can't use FCMP unless we were to put some shuffle instruction before it.
-    // FMOV is a little slower than FCMP, but it's faster than adding an extra instruction.
-    m_float_emit.FMOV(ARM64Reg::X0, ARM64Reg::D4);
-    even_tie = CBNZ(ARM64Reg::X0);
-  }
-  RET();
-  SetJumpTarget(even_tie);
-
-  // Check if the error is zero
-  m_float_emit.FSUB(64, ARM64Reg::Q1, ARM64Reg::Q1, ARM64Reg::Q2);
-  MOVZ(ARM64Reg::X0, 1);
-  m_float_emit.FCMEQ(64, ARM64Reg::Q2, ARM64Reg::Q1);
-
-  // Store -1 or 1 in Q1 depending on whether we're rounding down or up
-  m_float_emit.EOR(ARM64Reg::Q1, ARM64Reg::Q1, ARM64Reg::Q0);
-  m_float_emit.DUP(64, ARM64Reg::Q4, ARM64Reg::X0);
-  m_float_emit.SSHR(64, ARM64Reg::Q1, ARM64Reg::Q1, 63);
-  m_float_emit.ORR(ARM64Reg::Q1, ARM64Reg::Q1, ARM64Reg::Q4);
-
-  // Round the elements that have both a non-zero error and an even tie
-  m_float_emit.BIC(ARM64Reg::Q2, ARM64Reg::Q3, ARM64Reg::Q2);
-  m_float_emit.AND(ARM64Reg::Q1, ARM64Reg::Q1, ARM64Reg::Q2);
-  m_float_emit.ADD(64, ARM64Reg::Q0, ARM64Reg::Q0, ARM64Reg::Q1);
-  RET();
-}
-
-void JitArm64::GenerateQuantizedLoads()
-{
-  // X0 is a temporary
-  // X1 is the address
-  // X2 is the scale
-  // X3 is a temporary (used in EmitBackpatchRoutine)
-  // X30 is LR
-  // Q0 is the return
-  // Q1 is a temporary
-  ARM64Reg temp_reg = ARM64Reg::X0;
-  ARM64Reg addr_reg = ARM64Reg::X1;
-  ARM64Reg scale_reg = ARM64Reg::X2;
-  BitSet32 gprs_to_push = CALLER_SAVED_GPRS & ~BitSet32{0, 3};
-  if (!jo.memcheck)
-    gprs_to_push &= ~BitSet32{1};
-  BitSet32 fprs_to_push = ~BitSet32{0, 1};
-  ARM64FloatEmitter float_emit(this);
-
-  const u8* start = GetCodePtr();
-  const u8* loadPairedIllegal = GetCodePtr();
-  BRK(100);
-  const u8* loadPairedFloatTwo = GetCodePtr();
-  {
-    constexpr u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_32;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg,
-                         gprs_to_push & ~BitSet32{DecodeReg(scale_reg)}, fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedU8Two = GetCodePtr();
-  {
-    constexpr u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.UXTL(8, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(ARM64Reg::X0, &m_dequantizeTableS);
-    ADD(scale_reg, ARM64Reg::X0, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedS8Two = GetCodePtr();
-  {
-    constexpr u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.SXTL(8, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(temp_reg, &m_dequantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedU16Two = GetCodePtr();
-  {
-    constexpr u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.UXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(temp_reg, &m_dequantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedS16Two = GetCodePtr();
-  {
-    constexpr u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.SXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(temp_reg, &m_dequantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-
-  const u8* loadPairedFloatOne = GetCodePtr();
-  {
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_32;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg,
-                         gprs_to_push & ~BitSet32{DecodeReg(scale_reg)}, fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedU8One = GetCodePtr();
-  {
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.UXTL(8, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(temp_reg, &m_dequantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedS8One = GetCodePtr();
-  {
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.SXTL(8, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(temp_reg, &m_dequantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedU16One = GetCodePtr();
-  {
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.UXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(temp_reg, &m_dequantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-  const u8* loadPairedS16One = GetCodePtr();
-  {
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    float_emit.SXTL(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
-
-    const s32 load_offset = MOVPage2R(temp_reg, &m_dequantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-    RET(ARM64Reg::X30);
-  }
-
-  Common::JitRegister::Register(start, GetCodePtr(), "JIT_QuantizedLoad");
-
-  paired_load_quantized = reinterpret_cast<const u8**>(AlignCode16());
-  ReserveCodeSpace(8 * sizeof(u8*));
-
-  paired_load_quantized[0] = loadPairedFloatTwo;
-  paired_load_quantized[1] = loadPairedIllegal;
-  paired_load_quantized[2] = loadPairedIllegal;
-  paired_load_quantized[3] = loadPairedIllegal;
-  paired_load_quantized[4] = loadPairedU8Two;
-  paired_load_quantized[5] = loadPairedU16Two;
-  paired_load_quantized[6] = loadPairedS8Two;
-  paired_load_quantized[7] = loadPairedS16Two;
-
-  single_load_quantized = reinterpret_cast<const u8**>(AlignCode16());
-  ReserveCodeSpace(8 * sizeof(u8*));
-
-  single_load_quantized[0] = loadPairedFloatOne;
-  single_load_quantized[1] = loadPairedIllegal;
-  single_load_quantized[2] = loadPairedIllegal;
-  single_load_quantized[3] = loadPairedIllegal;
-  single_load_quantized[4] = loadPairedU8One;
-  single_load_quantized[5] = loadPairedU16One;
-  single_load_quantized[6] = loadPairedS8One;
-  single_load_quantized[7] = loadPairedS16One;
-}
-
-void JitArm64::GenerateQuantizedStores()
-{
-  // X0 is a temporary
-  // X1 is the scale
-  // X2 is the address
-  // X3 is a temporary if jo.fastmem is false (used in EmitBackpatchRoutine)
-  // X30 is LR
-  // Q0 is the register
-  // Q1 is a temporary
-  ARM64Reg temp_reg = ARM64Reg::X0;
-  ARM64Reg scale_reg = ARM64Reg::X1;
-  ARM64Reg addr_reg = ARM64Reg::X2;
-  BitSet32 gprs_to_push = CALLER_SAVED_GPRS & ~BitSet32{0, 1};
-  if (!jo.memcheck)
-    gprs_to_push &= ~BitSet32{2};
-  if (!jo.fastmem)
-    gprs_to_push &= ~BitSet32{3};
-  BitSet32 fprs_to_push = ~BitSet32{0, 1};
-  ARM64FloatEmitter float_emit(this);
-
-  const u8* start = GetCodePtr();
-  const u8* storePairedIllegal = GetCodePtr();
-  BRK(0x101);
-  const u8* storePairedFloat = GetCodePtr();
-  {
-    constexpr u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_32;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storePairedU8 = GetCodePtr();
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-
-    float_emit.FCVTZU(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UQXTN(8, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storePairedS8 = GetCodePtr();
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-
-    float_emit.FCVTZS(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SQXTN(8, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storePairedU16 = GetCodePtr();
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-
-    float_emit.FCVTZU(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storePairedS16 = GetCodePtr();  // Used by Viewtiful Joe's intro movie
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
-
-    float_emit.FCVTZS(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT |
-                          BackPatchInfo::FLAG_PAIR | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-
-  const u8* storeSingleFloat = GetCodePtr();
-  {
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_32;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storeSingleU8 = GetCodePtr();  // Used by MKWii
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1);
-
-    float_emit.FCVTZU(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UQXTN(8, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storeSingleS8 = GetCodePtr();
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1);
-
-    float_emit.FCVTZS(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SQXTN(8, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_8;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storeSingleU16 = GetCodePtr();  // Used by MKWii
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1);
-
-    float_emit.FCVTZU(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.UQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-  const u8* storeSingleS16 = GetCodePtr();
-  {
-    const s32 load_offset = MOVPage2R(temp_reg, &m_quantizeTableS);
-    ADD(scale_reg, temp_reg, scale_reg, ArithOption(scale_reg, ShiftType::LSL, 3));
-    float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, scale_reg, load_offset);
-    float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1);
-
-    float_emit.FCVTZS(32, ARM64Reg::D0, ARM64Reg::D0);
-    float_emit.SQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
-
-    constexpr u32 flags =
-        BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_16;
-
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, addr_reg, gprs_to_push,
-                         fprs_to_push, true);
-
-    RET(ARM64Reg::X30);
-  }
-
-  Common::JitRegister::Register(start, GetCodePtr(), "JIT_QuantizedStore");
-
-  paired_store_quantized = reinterpret_cast<const u8**>(AlignCode16());
-  ReserveCodeSpace(8 * sizeof(u8*));
-
-  paired_store_quantized[0] = storePairedFloat;
-  paired_store_quantized[1] = storePairedIllegal;
-  paired_store_quantized[2] = storePairedIllegal;
-  paired_store_quantized[3] = storePairedIllegal;
-  paired_store_quantized[4] = storePairedU8;
-  paired_store_quantized[5] = storePairedU16;
-  paired_store_quantized[6] = storePairedS8;
-  paired_store_quantized[7] = storePairedS16;
-
-  single_store_quantized = reinterpret_cast<const u8**>(AlignCode16());
-  ReserveCodeSpace(8 * sizeof(u8*));
-
-  single_store_quantized[0] = storeSingleFloat;
-  single_store_quantized[1] = storePairedIllegal;
-  single_store_quantized[2] = storePairedIllegal;
-  single_store_quantized[3] = storePairedIllegal;
-  single_store_quantized[4] = storeSingleU8;
-  single_store_quantized[5] = storeSingleU16;
-  single_store_quantized[6] = storeSingleS8;
-  single_store_quantized[7] = storeSingleS16;
 }
