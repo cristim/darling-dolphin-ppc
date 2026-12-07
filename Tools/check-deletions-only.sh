@@ -31,9 +31,10 @@ while read -r path blob || [ -n "$path" ]; do
 		bad=1
 		continue
 	fi
-	# diff exits 0 or 1 for "same" or "different" and 2 on trouble.
+	# diff exits 0 or 1 for "same" or "different" and 2 on trouble. -d makes it find a minimal
+	# diff, so that a file that is a subsequence of the original shows no added lines.
 	rc=0
-	out=$(git -C "$upstream" cat-file blob "$blob" | diff - "$path") || rc=$?
+	out=$(git -C "$upstream" cat-file blob "$blob" | diff -d - "$path") || rc=$?
 	if [ "$rc" -gt 1 ]; then
 		echo "DIFF FAILED: $path (status $rc)" >&2
 		bad=1
