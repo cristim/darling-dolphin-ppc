@@ -102,6 +102,16 @@ void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int acc
     info->nonAtomicSwapStore = false;
   }
 
+  if (offset != 0)
+  {
+    // The guest's effective address wraps at 4 GiB; the host's sum with RMEM does not
+    ASSERT_MSG(DYNA_REC, reg_addr != RSCRATCH && !reg_value.IsSimpleReg(RSCRATCH),
+               "A store with a displacement needs RSCRATCH for the effective address");
+    LEA(32, RSCRATCH, MDisp(reg_addr, offset));
+    reg_addr = RSCRATCH;
+    offset = 0;
+  }
+
   OpArg dest = MComplex(RMEM, reg_addr, SCALE_1, offset);
   if (reg_value.IsImm())
   {
@@ -132,13 +142,8 @@ bool EmuCodeBlock::UnsafeLoadToReg(X64Reg reg_value, OpArg opAddress, int access
   OpArg memOperand;
   if (opAddress.IsSimpleReg())
   {
-    // Deal with potential wraparound.  (This is just a heuristic, and it would
-    // be more correct to actually mirror the first page at the end, but the
-    // only case where it probably actually matters is JitIL turning adds into
-    // offsets with the wrong sign, so whatever.  Since the original code
-    // *could* try to wrap an address around, however, this is the correct
-    // place to address the issue.)
-    if ((u32)offset >= 0x1000)
+    // The guest's effective address wraps at 4 GiB; the host's sum with RMEM does not
+    if (offset != 0)
     {
       // This method can potentially clobber the address if it shares a register
       // with the load target. In this case we can just subtract offset from the
