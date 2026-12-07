@@ -15,10 +15,6 @@
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
 
-namespace
-{
-}  // namespace
-
 CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context, size_t code_size)
     : JitBase(context), m_code_size(code_size), m_block_cache(*this)
 {
