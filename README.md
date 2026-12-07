@@ -24,6 +24,10 @@ The interpreter runs a PowerPC in user mode on a flat, big-endian 4 GiB memory (
 system calls, exceptions and the time base. CMake builds the static library `dolphin-ppc`; built on its own,
 it also builds the tests in `Tests/` (`ctest`).
 
+The host's SIGSEGV and SIGBUS handler, installed with `SA_NODEFER`, calls `PowerPC::HandleHostFault(si_addr,
+ucontext)` (`Core/PowerPC/HostFault.h`). A fault in the guest's memory then becomes the guest's DSI or ISI
+exception, or fails a guarded read (`MMU::TryReadInstruction`); any other fault is the host's, and it returns false.
+
 ## Testing on x86_64 from another host
 
 On an aarch64 host, clang and `qemu-x86_64-static` build and run the x86_64 tests. The sysroot is a pinned

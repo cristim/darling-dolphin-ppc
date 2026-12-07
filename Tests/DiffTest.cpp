@@ -33,6 +33,7 @@
 #include "Common/CommonTypes.h"
 #include "DiffGroups.h"
 #include "Core/PowerPC/Host.h"
+#include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -253,9 +254,9 @@ void OnBudget(int, siginfo_t*, void*)
     g_running->Stop();
 }
 
-void OnHostFault(int sig, siginfo_t* info, void*)
+void OnHostFault(int sig, siginfo_t* info, void* context)
 {
-  if (!Interpreter::HandleHostFault(info->si_addr))
+  if (!PowerPC::HandleHostFault(info->si_addr, context))
     std::signal(sig, SIG_DFL);  // not the guest's: the fault happens again and ends the test
 }
 

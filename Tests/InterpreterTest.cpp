@@ -21,6 +21,7 @@
 #include "Common/FPURoundMode.h"
 #include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Host.h"
+#include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
@@ -513,9 +514,9 @@ public:
   std::vector<u32> dars;
 };
 
-void HostFaultHandler(int sig, siginfo_t* info, void*)
+void HostFaultHandler(int sig, siginfo_t* info, void* context)
 {
-  if (!Interpreter::HandleHostFault(info->si_addr))
+  if (!PowerPC::HandleHostFault(info->si_addr, context))
     std::signal(sig, SIG_DFL);  // not the guest's: the fault happens again and ends the test
 }
 

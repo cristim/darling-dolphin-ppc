@@ -40,11 +40,11 @@ public:
   // Stops the innermost run; outside a run it does nothing.
   void Stop();
 
-  // For the host's SIGSEGV and SIGBUS handler, which has to be installed with SA_NODEFER. If the
-  // calling thread is running guest code in Run() and `host_address` is in the guest's memory, the
-  // instruction that made the access raises a DSI exception (an ISI one for an instruction fetch),
-  // with DAR set to the guest address, and this does not return. Otherwise it returns false: the
-  // fault is the host's own.
+  // The interpreter's part of PowerPC::HandleHostFault, which the host's SIGSEGV and SIGBUS handler
+  // calls (installed with SA_NODEFER). If the calling thread is running guest code in Run() and
+  // `host_address` is in the guest's memory, the instruction that made the access raises a DSI
+  // exception (an ISI one for an instruction fetch), with DAR set to the guest address, and this
+  // does not return. Otherwise it returns false: the fault is the host's own.
   static bool HandleHostFault(const void* host_address);
 
   // The host of the innermost run, or the one set by the constructor or SetHost outside a run

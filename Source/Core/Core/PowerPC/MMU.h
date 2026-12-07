@@ -10,13 +10,21 @@
 #include <type_traits>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/HostFault.h"
 
 namespace PowerPC
 {
+struct TryReadInstResult
+{
+  bool valid = false;
+  u32 hex = 0;
+  u32 physical_address = 0;  // the guest address: there is no translation
+};
+
 // The guest's memory as one flat, big-endian 4 GiB space: guest address `ea` is host address
 // base + ea, where base may be 0 (the guest's memory is the host's low 4 GiB). The host maps what is
 // valid; an access to anything else faults on the host, which the host turns into the guest's
-// exception with Interpreter::HandleHostFault. There is no address translation, cache or MMIO.
+// exception with PowerPC::HandleHostFault. There is no address translation, cache or MMIO.
 class MMU
 {
 public:
@@ -45,6 +53,16 @@ public:
 
   // The instruction at `address`. Never 0 for a fetch that worked: 0 is not a valid instruction.
   u32 Read_Opcode(u32 address) const { return Read<u32>(address); }
+
+  // The instruction at `address`, or valid = false if the host faults reading it. This is the
+  // translator's read: a word it cannot read ends a block and is not an exception.
+  TryReadInstResult TryReadInstruction(u32 address) const
+  {
+    TryReadInstResult result;
+    result.physical_address = address;
+    result.valid = Guarded(m_base, [&] { result.hex = Read_Opcode(address); });
+    return result;
+  }
 
   // sthbrx and stwbrx: the value is stored byte-reversed, that is little-endian.
   void Write_U16_Swap(u32 value, u32 address) const { Write<u16>(std::byteswap(u16(value)), address); }
