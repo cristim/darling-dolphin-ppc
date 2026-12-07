@@ -14,11 +14,6 @@
 #include "Core/PowerPC/Jit64Common/FarCodeCache.h"
 #include "Core/PowerPC/Jit64Common/TrampolineInfo.h"
 
-namespace MMIO
-{
-class Mapping;
-}
-
 class Jit64;
 
 // Like XCodeBlock but has some utilities for memory access.
@@ -66,11 +61,6 @@ public:
 
   bool UnsafeLoadToReg(Gen::X64Reg reg_value, Gen::OpArg opAddress, int accessSize, s32 offset,
                        bool signExtend, Gen::MovInfo* info = nullptr);
-
-  // Generate a load/write from the MMIO handler for a given address. Only
-  // call for known addresses in MMIO range (MMIO::IsMMIOAddress).
-  void MMIOLoadToReg(MMIO::Mapping* mmio, Gen::X64Reg reg_value, BitSet32 registers_in_use,
-                     u32 address, int access_size, bool sign_extend);
 
   enum SafeLoadStoreFlags
   {

@@ -64,8 +64,6 @@ Source/Core/Core/PowerPC/Jit64Common/BlockCache.cpp fef250e026132d252bff8dd8d241
 Source/Core/Core/PowerPC/Jit64Common/BlockCache.h af084ddc2c5336697397b52340b21ed69f57750e
 Source/Core/Core/PowerPC/Jit64Common/ConstantPool.cpp 519936aa6444a3b8379199cfa9dcb5f00740bede
 Source/Core/Core/PowerPC/Jit64Common/ConstantPool.h 52da04dfda414fd80510639b5efb42abea4a5b31
-Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.cpp a8a9300ffd69cc94b6f1d8b5adb550a67bbf7132
-Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.h 12805de98f73a67a2664e64abb2024022a3101f2
 Source/Core/Core/PowerPC/Jit64Common/FarCodeCache.cpp 0128508b7538fa1193ebac980feadde15573ae3e
 Source/Core/Core/PowerPC/Jit64Common/FarCodeCache.h 08cfe3f8abca16bf8a162ed46915d885e480fdf4
 Source/Core/Core/PowerPC/Jit64Common/Jit64Constants.h 39e16c7eeab6482ff4e01340ad9890028183fa64
