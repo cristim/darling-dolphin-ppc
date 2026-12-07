@@ -28,10 +28,20 @@ struct RunFrame
   bool end_block = false;
 
   // The run's instruction budget (Run's max_instructions) ran out. The interpreter counts
-  // instructions in PowerPCState::downcount. A block-based core counts each op's num_cycles, so
-  // its budget is a lower bound. It keeps the remaining budget here and refills downcount with
-  // min(slice, remaining) at its dispatcher poll, since downcount also triggers invalidation drains.
+  // instructions in PowerPCState::downcount. A block-based core counts each op's num_cycles (at
+  // least 1), so its budget is a lower bound: exact for blocks of cost-1 ops when no fault occurs,
+  // since a fault charges 1 for the ops of the block that ran. It keeps the remaining budget here
+  // and refills downcount with min(slice, remaining) at its dispatcher poll, since downcount also
+  // triggers invalidation drains.
   bool budget_exhausted = false;
+  bool has_budget = false;
+  // What is left of the budget, as of the last refill, and what that refill put in downcount
+  s64 budget_left = 0;
+  int downcount_granted = 0;
+
+  // The core is running the callbacks of a block. Guest code must not run then (plan section 3), so
+  // a run entered, or the cache cleared, while this is set aborts.
+  bool in_block = false;
 
   // Where Run() goes on after a guest access faulted on the host, and the guest address
   std::jmp_buf fault_return;

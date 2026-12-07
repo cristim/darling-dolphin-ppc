@@ -16,6 +16,6 @@ enum class CoreType
 // DEFAULT_CORE if it is not set. Any other value prints a message to stderr and aborts.
 CoreType SelectCore();
 
-// C4b and the JIT change this to the fastest core a host has.
+// The JIT changes this to the fastest core a host has.
 constexpr CoreType DEFAULT_CORE = CoreType::Interpreter;
 }  // namespace PowerPC

@@ -11,15 +11,13 @@
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/PPCAnalyst.h"
+#include "Core/PowerPC/RunFrame.h"
 
-namespace CPU
-{
-enum class State;
-}
 namespace PowerPC
 {
 class CPUContext;
-}
+class Host;
+}  // namespace PowerPC
 class Interpreter;
 
 class CachedInterpreter : public JitBase, public CachedInterpreterCodeBlock
@@ -38,7 +36,12 @@ public:
   bool HandleFault(uintptr_t access_address, SContext* ctx) override { return false; }
   void ClearCache() override;
 
+  // Runs guest code until Stop() or, if max_instructions is above 0, until at least that many
+  // cycles (the cycle counts of PPCTables) have run: blocks are not split, so it may run a block
+  // more. The run is Interpreter::RunFrameLoop's: the same frame, fault guard and host calls.
+  PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0);
   void Run() override;
+  // Runs one block, compiling it first if there is none yet
   void SingleStep() override;
 
   void Jit(u32 address) override;
@@ -53,6 +56,9 @@ public:
   const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
 
 private:
+  static void RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault);
+  void RunBlocks(PowerPC::RunFrame& frame, bool after_fault);
+  bool RefillDowncount(PowerPC::RunFrame& frame);
   void ExecuteOneBlock();
 
   void WriteEndBlock();
@@ -66,19 +72,12 @@ private:
 
   struct EndBlockOperands;
   struct InterpretOperands;
-  struct InterpretAndCheckExceptionsOperands;
   struct WriteBrokenBlockNPCOperands;
-  struct CheckHaltOperands;
 
   static s32 EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands& operands);
-  template <bool write_pc>
   static s32 Interpret(PowerPC::PowerPCState& ppc_state, const InterpretOperands& operands);
-  template <bool write_pc>
-  static s32 InterpretAndCheckExceptions(PowerPC::PowerPCState& ppc_state,
-                                         const InterpretAndCheckExceptionsOperands& operands);
   static s32 WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                  const WriteBrokenBlockNPCOperands& operands);
-  static s32 CheckFPU(PowerPC::PowerPCState& ppc_state, const CheckHaltOperands& operands);
 
   Common::RangeSizeSet<u8*> m_free_ranges;
   CachedInterpreterBlockCache m_block_cache;
@@ -96,23 +95,13 @@ struct CachedInterpreter::InterpretOperands
   void (*func)(Interpreter&, UGeckoInstruction);  // Interpreter::Instruction
   u32 current_pc;
   UGeckoInstruction inst;
-};
-
-struct CachedInterpreter::InterpretAndCheckExceptionsOperands : InterpretOperands
-{
-  PowerPC::PowerPCManager& power_pc;
+  // The cycles of the block up to and including this instruction, charged if it raises
   u32 downcount;
+  u32 : 32;
 };
 
 struct CachedInterpreter::WriteBrokenBlockNPCOperands
 {
   u32 current_pc;
   u32 : 32;
-};
-
-struct CachedInterpreter::CheckHaltOperands
-{
-  PowerPC::PowerPCManager& power_pc;
-  u32 current_pc;
-  u32 downcount;
 };

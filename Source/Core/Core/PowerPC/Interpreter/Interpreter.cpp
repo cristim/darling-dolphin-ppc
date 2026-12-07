@@ -120,7 +120,8 @@ PowerPC::RunEnd Interpreter::Run(PowerPC::Host& host, int max_instructions)
   return RunFrameLoop(&host, max_instructions);
 }
 
-PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructions)
+PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructions, RunLoop loop,
+                                          void* core)
 {
   if (host == nullptr)
   {
@@ -132,21 +133,37 @@ PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructi
     std::fprintf(stderr, "Interpreter::Run: negative instruction budget %d\n", max_instructions);
     std::abort();
   }
+  if (m_frame->in_block)
+  {
+    std::fprintf(stderr, "Interpreter::Run: a run was entered from inside a block\n");
+    std::abort();
+  }
   const bool has_budget = max_instructions > 0;
   // A run nested in a host callback must leave the outer run's budget as it found it
   const int outer_downcount = m_ppc_state.downcount;
-  if (has_budget)
+  // The interpreter counts down its budget in downcount. Another core keeps it in the frame.
+  if (has_budget && loop == nullptr)
     m_ppc_state.downcount = max_instructions;
   PowerPC::RoundingModeUpdated(m_ppc_state);
   PowerPC::RunFrame frame;
   frame.host = host;
+  frame.has_budget = has_budget;
+  frame.budget_left = max_instructions;
   PowerPC::RunFrame* const outer_frame = m_frame;
   Interpreter* const outer = t_guest_interpreter;
   m_frame = &frame;
   // HandleHostFault comes back here, in the guest's floating-point mode
+  bool after_fault = false;
   if (setjmp(frame.fault_return) != 0)
+  {
+    after_fault = true;
+    frame.in_block = false;
     RaiseHostFault();
+  }
   t_guest_interpreter = this;
+  // The loop of another core returns only when the frame has stopped
+  if (loop != nullptr && !frame.stop)
+    loop(core, frame, after_fault);
   while (!frame.stop)
   {
     frame.end_block = false;
@@ -168,8 +185,7 @@ PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructi
   t_guest_interpreter = outer;
   m_frame = outer_frame;
   Common::FPU::LoadDefaultSIMDState();
-  if (has_budget)
-    m_ppc_state.downcount = outer_downcount;
+  m_ppc_state.downcount = outer_downcount;
   return frame.budget_exhausted ? PowerPC::RunEnd::Budget : PowerPC::RunEnd::Stop;
 }
 

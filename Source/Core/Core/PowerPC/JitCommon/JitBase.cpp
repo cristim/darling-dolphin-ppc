@@ -70,11 +70,6 @@ JitBase::JitBase(PowerPC::CPUContext& context)
 
 JitBase::~JitBase() = default;
 
-bool JitBase::CheckValidity() const
-{
-  return true;
-}
-
 void JitBase::RefreshConfig()
 {
   analyzer.SetBranchFollowingEnabled(m_enable_branch_following);

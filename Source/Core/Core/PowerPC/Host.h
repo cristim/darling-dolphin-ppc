@@ -26,12 +26,16 @@ public:
   // ppc_state.Exceptions and sets ppc_state.npc to where execution goes on.
   virtual void Exception(PowerPCState& ppc_state) = 0;
 
-  // SystemCall and Exception run in the host's floating-point mode, not the guest's.
+  // SystemCall and Exception run in the host's floating-point mode, not the guest's. Only they are
+  // called from the run loop, so only they may run guest code (a nested Run) or call ClearCache.
 
-  // The 64-bit time base (TBU:TBL). Called in the guest's floating-point mode.
+  // The 64-bit time base (TBU:TBL). Called in the guest's floating-point mode, from inside a block
+  // on a cached core (mftb): it must not run guest code or call ClearCache. A cached core aborts
+  // if it does.
   virtual u64 TimeBase() = 0;
 
-  // icbi: the instructions of the cache block at `address` may have changed.
+  // icbi: the instructions of the cache block at `address` may have changed. Called like TimeBase,
+  // from inside a block, with the same limits. CPUContext::InvalidateCode is allowed there.
   virtual void InvalidateInstructionCache(u32 address) {}
 };
 }  // namespace PowerPC

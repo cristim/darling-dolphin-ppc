@@ -16,6 +16,9 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Common/MsgHandler.cpp
 	Source/Core/Common/StringUtil.cpp
 	Source/Core/Common/Thread.cpp
+	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
 	Source/Core/Core/PowerPC/ConditionRegister.cpp
 	Source/Core/Core/PowerPC/CoreType.cpp
 	Source/Core/Core/PowerPC/CPUContext.cpp

@@ -49,7 +49,7 @@ class StubJit final : public JitBase
 public:
   explicit StubJit(PowerPC::CPUContext& context) : JitBase(context), m_cache(*this) {}
 
-  bool Init() override { return CheckValidity() && m_cache.Init(); }
+  bool Init() override { return m_cache.Init(); }
   void Shutdown() override { m_cache.Shutdown(); }
   void ClearCache() override { m_cache.Clear(); }
   void Run() override {}
