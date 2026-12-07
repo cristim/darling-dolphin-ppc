@@ -29,6 +29,28 @@ namespace
 {
 int s_failures = 0;
 
+// The layout the JITs address (upstream PowerPC.h). A field a JIT loads or stores with a sized
+// instruction has that size and alignment; on x86_64 the hot ones are within the first 0x100 bytes.
+#define OFFSET(member) offsetof(PowerPC::PowerPCState, member)
+static_assert(OFFSET(pc) + 8 <= 260, "LDP and STP of pc and npc reach 260 bytes");
+static_assert(OFFSET(gpr) + sizeof(PowerPC::PowerPCState::gpr) <= 260);
+static_assert(OFFSET(stored_stack_pointer) % alignof(u8*) == 0);
+static_assert(OFFSET(mem_ptr) % alignof(u8*) == 0);
+static_assert(sizeof(PowerPC::PowerPCState::feature_flags) == 4 && OFFSET(feature_flags) % 4 == 0);
+static_assert(sizeof(PowerPC::PowerPCState::downcount) == 4 && OFFSET(downcount) % 4 == 0);
+static_assert(sizeof(PowerPC::PowerPCState::syscall_inst) == 4 && OFFSET(syscall_inst) % 4 == 0);
+static_assert(OFFSET(spr) % 8 == 0, "JitArm64 loads TL and TU as one 64-bit word");
+static_assert(OFFSET(ps) % 16 == 0);
+#ifdef _M_X86_64
+static_assert(OFFSET(stored_stack_pointer) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(feature_flags) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(downcount) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(syscall_inst) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(above_fits_in_first_0x100) <= 0x100);
+#else
+static_assert(OFFSET(ps) < 520, "AArch64 reaches ps with a scaled immediate");
+#endif
+
 #define CHECK_EQ(a, b)                                                                             \
   do                                                                                               \
   {                                                                                                \
