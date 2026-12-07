@@ -68,24 +68,15 @@ public:
   void EraseSingleBlock(const JitBlock& block) override;
   std::vector<MemoryStats> GetMemoryStats() const override;
 
-  std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const override;
-  std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const override;
-
   // Finds a free memory region and sets the near and far code emitters to point at that region.
   // Returns false if no free memory region can be found for either of the two.
   bool SetEmitterStateToFreeCodeRegion();
 
   BitSet32 CallerSavedRegistersInUse(BitSet32 additional_registers = {}) const;
-  BitSet8 ComputeStaticGQRs(const PPCAnalyst::CodeBlock&) const;
-
-  void IntializeSpeculativeConstants();
-
-  void FlushRegistersBeforeSlowAccess();
 
   JitCommon::ConstantPropagation& GetConstantPropagation() { return m_constant_propagation; }
 
   JitBlockCache* GetBlockCache() override { return &blocks; }
-  void Trace();
 
   void ClearCache() override;
 
@@ -107,10 +98,6 @@ public:
   void WriteExceptionExit();
   void WriteExternalExceptionExit();
   void WriteRfiExitDestInRSCRATCH();
-  void WriteIdleExit(u32 destination);
-  template <bool condition>
-  void WriteBranchWatch(u32 origin, u32 destination, UGeckoInstruction inst, BitSet32 caller_save);
-  void WriteBranchWatchDestInRSCRATCH(u32 origin, UGeckoInstruction inst, BitSet32 caller_save);
 
   bool Cleanup();
 
@@ -167,9 +154,7 @@ public:
   using Instruction = void (Jit64::*)(UGeckoInstruction instCode);
   void FallBackToInterpreter(UGeckoInstruction _inst);
   void DoNothing(UGeckoInstruction _inst);
-  void HLEFunction(u32 hook_index);
 
-  void DynaRunTable4(UGeckoInstruction inst);
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
   void DynaRunTable59(UGeckoInstruction inst);
@@ -216,14 +201,6 @@ public:
 
   void reg_imm(UGeckoInstruction inst);
 
-  void ps_mr(UGeckoInstruction inst);
-  void ps_mergeXX(UGeckoInstruction inst);
-  void ps_res(UGeckoInstruction inst);
-  void ps_rsqrte(UGeckoInstruction inst);
-  void ps_sum(UGeckoInstruction inst);
-  void ps_muls(UGeckoInstruction inst);
-  void ps_cmpXX(UGeckoInstruction inst);
-
   void fp_arith(UGeckoInstruction inst);
 
   void fcmpX(UGeckoInstruction inst);
@@ -240,8 +217,6 @@ public:
   void lfXXX(UGeckoInstruction inst);
   void stfXXX(UGeckoInstruction inst);
   void stfiwx(UGeckoInstruction inst);
-  void psq_lXX(UGeckoInstruction inst);
-  void psq_stXX(UGeckoInstruction inst);
 
   void fmaddXX(UGeckoInstruction inst);
   void fsign(UGeckoInstruction inst);
@@ -274,14 +249,8 @@ public:
 private:
   void CompileInstruction(PPCAnalyst::CodeOp& op);
 
-  bool HandleFunctionHooking(u32 address);
-
   void FreeRanges();
   void ResetFreeMemoryRanges();
-
-  void LogGeneratedCode() const;
-
-  static void ImHere(Jit64& jit);
 
   JitBlockCache blocks{*this};
   TrampolineCache trampolines{*this};
@@ -296,8 +265,5 @@ private:
   Common::RangeSizeSet<u8*> m_free_ranges_near;
   Common::RangeSizeSet<u8*> m_free_ranges_far;
 
-  const bool m_im_here_debug = false;
-  const bool m_im_here_log = false;
-  std::map<u32, int> m_been_here;
   std::unique_ptr<HostDisassembler> m_disassembler;
 };

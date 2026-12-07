@@ -17,7 +17,6 @@ struct Jit64OpTemplate
 };
 
 constexpr std::array<Jit64OpTemplate, 54> s_primary_table{{
-    {4, &Jit64::DynaRunTable4},    // RunTable4
     {19, &Jit64::DynaRunTable19},  // RunTable19
     {31, &Jit64::DynaRunTable31},  // RunTable31
     {59, &Jit64::DynaRunTable59},  // RunTable59
@@ -78,57 +77,7 @@ constexpr std::array<Jit64OpTemplate, 54> s_primary_table{{
     {54, &Jit64::stfXXX},  // stfd
     {55, &Jit64::stfXXX},  // stfdu
 
-    {56, &Jit64::psq_lXX},   // psq_l
-    {57, &Jit64::psq_lXX},   // psq_lu
-    {60, &Jit64::psq_stXX},  // psq_st
-    {61, &Jit64::psq_stXX},  // psq_stu
-
     // missing: 0, 1, 2, 5, 6, 9, 22, 30, 62, 58
-}};
-
-constexpr std::array<Jit64OpTemplate, 13> s_table4{{
-    // SUBOP10
-    {0, &Jit64::ps_cmpXX},      // ps_cmpu0
-    {32, &Jit64::ps_cmpXX},     // ps_cmpo0
-    {40, &Jit64::fsign},        // ps_neg
-    {136, &Jit64::fsign},       // ps_nabs
-    {264, &Jit64::fsign},       // ps_abs
-    {64, &Jit64::ps_cmpXX},     // ps_cmpu1
-    {72, &Jit64::ps_mr},        // ps_mr
-    {96, &Jit64::ps_cmpXX},     // ps_cmpo1
-    {528, &Jit64::ps_mergeXX},  // ps_merge00
-    {560, &Jit64::ps_mergeXX},  // ps_merge01
-    {592, &Jit64::ps_mergeXX},  // ps_merge10
-    {624, &Jit64::ps_mergeXX},  // ps_merge11
-
-    {1014, &Jit64::dcbz},  // dcbz_l
-}};
-
-constexpr std::array<Jit64OpTemplate, 17> s_table4_2{{
-    {10, &Jit64::ps_sum},     // ps_sum0
-    {11, &Jit64::ps_sum},     // ps_sum1
-    {12, &Jit64::ps_muls},    // ps_muls0
-    {13, &Jit64::ps_muls},    // ps_muls1
-    {14, &Jit64::fmaddXX},    // ps_madds0
-    {15, &Jit64::fmaddXX},    // ps_madds1
-    {18, &Jit64::fp_arith},   // ps_div
-    {20, &Jit64::fp_arith},   // ps_sub
-    {21, &Jit64::fp_arith},   // ps_add
-    {23, &Jit64::fselx},      // ps_sel
-    {24, &Jit64::ps_res},     // ps_res
-    {25, &Jit64::fp_arith},   // ps_mul
-    {26, &Jit64::ps_rsqrte},  // ps_rsqrte
-    {28, &Jit64::fmaddXX},    // ps_msub
-    {29, &Jit64::fmaddXX},    // ps_madd
-    {30, &Jit64::fmaddXX},    // ps_nmsub
-    {31, &Jit64::fmaddXX},    // ps_nmadd
-}};
-
-constexpr std::array<Jit64OpTemplate, 4> s_table4_3{{
-    {6, &Jit64::psq_lXX},    // psq_lx
-    {7, &Jit64::psq_stXX},   // psq_stx
-    {38, &Jit64::psq_lXX},   // psq_lux
-    {39, &Jit64::psq_stXX},  // psq_stux
 }};
 
 constexpr std::array<Jit64OpTemplate, 13> s_table19{{
@@ -348,42 +297,6 @@ constexpr std::array<Jit64::Instruction, 64> s_dyna_op_table = []() consteval {
   return table;
 }();
 
-constexpr std::array<Jit64::Instruction, 1024> s_dyna_op_table4 = []() consteval {
-  std::array<Jit64::Instruction, 1024> table{};
-  table.fill(&Jit64::FallBackToInterpreter);
-
-  for (u32 i = 0; i < 32; i++)
-  {
-    const u32 fill = i << 5;
-    for (const auto& tpl : s_table4_2)
-    {
-      const u32 op = fill + tpl.opcode;
-      ASSERT(table[op] == &Jit64::FallBackToInterpreter);
-      table[op] = tpl.fn;
-    }
-  }
-
-  for (u32 i = 0; i < 16; i++)
-  {
-    const u32 fill = i << 6;
-    for (const auto& tpl : s_table4_3)
-    {
-      const u32 op = fill + tpl.opcode;
-      ASSERT(table[op] == &Jit64::FallBackToInterpreter);
-      table[op] = tpl.fn;
-    }
-  }
-
-  for (const auto& tpl : s_table4)
-  {
-    const u32 op = tpl.opcode;
-    ASSERT(table[op] == &Jit64::FallBackToInterpreter);
-    table[op] = tpl.fn;
-  }
-
-  return table;
-}();
-
 constexpr std::array<Jit64::Instruction, 1024> s_dyna_op_table19 = []() consteval {
   std::array<Jit64::Instruction, 1024> table{};
   table.fill(&Jit64::FallBackToInterpreter);
@@ -448,11 +361,6 @@ constexpr std::array<Jit64::Instruction, 1024> s_dyna_op_table63 = []() consteva
 }();
 
 }  // Anonymous namespace
-
-void Jit64::DynaRunTable4(UGeckoInstruction inst)
-{
-  (this->*s_dyna_op_table4[inst.SUBOP10])(inst);
-}
 
 void Jit64::DynaRunTable19(UGeckoInstruction inst)
 {

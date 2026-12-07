@@ -7,7 +7,6 @@
 #include <utility>
 
 #include "Common/CommonTypes.h"
-#include "Common/JitRegister.h"
 #include "Common/x64ABI.h"
 #include "Common/x64Emitter.h"
 #include "Core/Config/MainSettings.h"
@@ -93,14 +92,6 @@ void Jit64AsmRoutineManager::Generate()
   dispatcher_no_timing_check = GetCodePtr();
 
   auto& system = m_jit.m_system;
-
-  FixupBranch dbg_exit;
-  if (enable_debugging)
-  {
-    MOV(64, R(RSCRATCH), ImmPtr(system.GetCPU().GetStatePtr()));
-    CMP(32, MatR(RSCRATCH), Imm32(std::to_underlying(CPU::State::Running)));
-    dbg_exit = J_CC(CC_NE, Jump::Near);
-  }
 
   SetJumpTarget(skipToRealDispatch);
 
@@ -234,8 +225,6 @@ void Jit64AsmRoutineManager::Generate()
 
   // Landing pad for drec space
   dispatcher_exit = GetCodePtr();
-  if (enable_debugging)
-    SetJumpTarget(dbg_exit);
 
   // Reset the stack pointer, since the BLR optimization may have pushed things onto the stack
   // without popping them.
@@ -243,8 +232,6 @@ void Jit64AsmRoutineManager::Generate()
 
   ABI_PopRegistersAndAdjustStack(ABI_ALL_CALLEE_SAVED, 8, 16);
   RET();
-
-  Common::JitRegister::Register(enter_code, GetCodePtr(), "JIT_Loop");
 
   GenerateCommon();
 }
@@ -266,11 +253,4 @@ void Jit64AsmRoutineManager::GenerateCommon()
   GenConvertDoubleToSingle();
   fmadds_eft = AlignCode4();
   GenerateFmaddsEft();
-  ps_madd_eft = AlignCode4();
-  GeneratePsMaddEft();
-
-  GenQuantizedLoads();
-  GenQuantizedSingleLoads();
-  GenQuantizedStores();
-  GenQuantizedSingleStores();
 }
