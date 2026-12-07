@@ -305,14 +305,6 @@ void JitArm64::FlushPPCStateBeforeSlowAccess(ARM64Reg temp_gpr, ARM64Reg temp_fp
   // interrupt checks, and printing accurate PC locations in debug logs.
   MOVI2R(temp_gpr, js.compilerPC);
   STR(IndexType::Unsigned, temp_gpr, PPC_REG, PPCSTATE_OFF(pc));
-
-  // Register values can be used by memory watchpoint conditions.
-  MemChecks& mem_checks = m_system.GetPowerPC().GetMemChecks();
-  if (mem_checks.HasAny())
-  {
-    gpr.FlushRegisters(mem_checks.GetGPRsUsedInConditions(), FlushMode::MaintainState, temp_gpr);
-    fpr.FlushRegisters(mem_checks.GetFPRsUsedInConditions(), FlushMode::MaintainState, temp_fpr);
-  }
 }
 
 bool JitArm64::HandleFastmemFault(SContext* ctx)

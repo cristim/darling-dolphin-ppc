@@ -5,16 +5,12 @@
 
 #include <cstdio>
 #include <optional>
-#include <span>
-#include <sstream>
 #include <utility>
 
 #include <fmt/format.h>
-#include <fmt/ostream.h>
 
 #include "Common/Arm64Emitter.h"
 #include "Common/CommonTypes.h"
-#include "Common/GekkoDisassembler.h"
 #include "Common/HostDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Common/MathUtil.h"
@@ -950,32 +946,6 @@ void JitArm64::SingleStep()
   UnprotectStack();
 }
 
-void JitArm64::Trace()
-{
-  std::string regs;
-  std::string fregs;
-
-#ifdef JIT_LOG_GPR
-  for (size_t i = 0; i < std::size(m_ppc_state.gpr); i++)
-  {
-    regs += fmt::format("r{:02d}: {:08x} ", i, m_ppc_state.gpr[i]);
-  }
-#endif
-
-#ifdef JIT_LOG_FPR
-  for (size_t i = 0; i < std::size(m_ppc_state.ps); i++)
-  {
-    fregs += fmt::format("f{:02d}: {:016x} ", i, m_ppc_state.ps[i].PS0AsU64());
-  }
-#endif
-
-  DEBUG_LOG_FMT(DYNA_REC,
-                "JitArm64 PC: {:08x} SRR0: {:08x} SRR1: {:08x} FPSCR: {:08x} "
-                "MSR: {:08x} LR: {:08x} {} {}",
-                m_ppc_state.pc, SRR0(m_ppc_state), SRR1(m_ppc_state), m_ppc_state.fpscr.Hex,
-                m_ppc_state.msr.Hex, m_ppc_state.spr[8], regs, fregs);
-}
-
 void JitArm64::Jit(u32 em_address)
 {
   Jit(em_address, true);
@@ -992,28 +962,6 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
   const Common::ScopedJITPageWriteAndNoExecute enable_jit_page_writes;
 
   std::size_t block_size = m_code_buffer.size();
-
-  auto& cpu = m_system.GetCPU();
-
-  if (IsDebuggingEnabled())
-  {
-    // We can link blocks as long as we are not single stepping
-    SetBlockLinkingEnabled(true);
-    SetOptimizationEnabled(true);
-
-    if (!IsProfilingEnabled())
-    {
-      if (cpu.IsStepping())
-      {
-        block_size = 1;
-
-        // Do not link this block to other blocks while single stepping
-        SetBlockLinkingEnabled(false);
-        SetOptimizationEnabled(false);
-      }
-      Trace();
-    }
-  }
 
   // Analyze the block, collect all instructions it is made of (including inlining,
   // if that is enabled), reorder instructions for optimal performance, and join joinable
@@ -1070,10 +1018,6 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
       }
 
       blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
-
-#ifdef JIT_LOG_GENERATED_CODE
-      LogGeneratedCode();
-#endif
       return;
     }
   }
@@ -1105,16 +1049,6 @@ std::vector<JitBase::MemoryStats> JitArm64::GetMemoryStats() const
           {"near_1", m_free_ranges_near_1.get_stats()},
           {"far_0", m_free_ranges_far_0.get_stats()},
           {"far_1", m_free_ranges_far_1.get_stats()}};
-}
-
-std::size_t JitArm64::DisassembleNearCode(const JitBlock& block, std::ostream& stream) const
-{
-  return m_disassembler->Disassemble(block.normalEntry, block.near_end, stream);
-}
-
-std::size_t JitArm64::DisassembleFarCode(const JitBlock& block, std::ostream& stream) const
-{
-  return m_disassembler->Disassemble(block.far_begin, block.far_end, stream);
 }
 
 std::optional<size_t> JitArm64::SetEmitterStateToFreeCodeRegion()
@@ -1167,8 +1101,6 @@ std::optional<size_t> JitArm64::SetEmitterStateToFreeCodeRegion()
 
 bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 {
-  auto& cpu = m_system.GetCPU();
-
   js.isLastInstruction = false;
   js.firstFPInstructionFound = false;
   js.blockStart = em_address;
@@ -1286,48 +1218,9 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
     if (op.skip)
     {
-      if (IsBranchWatchEnabled())
-      {
-        // The only thing that currently sets op.skip is the BLR following optimization.
-        // If any non-branch instruction starts setting that too, this will need to be changed.
-        ASSERT(op.inst.hex == 0x4e800020);
-        WriteBranchWatch<true>(op.address, op.branchTo, op.inst, gpr.GetCallerSavedUsed(),
-                               fpr.GetCallerSavedUsed());
-      }
     }
     else
     {
-      if (IsDebuggingEnabled() && !cpu.IsStepping() &&
-          m_system.GetPowerPC().GetBreakPoints().IsAddressBreakPoint(op.address))
-      {
-        FlushCarry();
-        gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-        fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-
-        static_assert(PPCSTATE_OFF(pc) <= 252);
-        static_assert(PPCSTATE_OFF(pc) + 4 == PPCSTATE_OFF(npc));
-
-        MOVI2R(DISPATCHER_PC, op.address);
-        STP(IndexType::Signed, DISPATCHER_PC, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
-        ABI_CallFunction(&PowerPC::CheckAndHandleBreakPointsFromJIT, &m_system.GetPowerPC());
-
-        LDR(IndexType::Unsigned, ARM64Reg::W0, ARM64Reg::X0,
-            MOVPage2R(ARM64Reg::X0, cpu.GetStatePtr()));
-        static_assert(std::to_underlying(CPU::State::Running) == 0);
-        FixupBranch no_breakpoint = CBZ(ARM64Reg::W0);
-
-        Cleanup();
-        if (IsProfilingEnabled())
-        {
-          ABI_CallFunction(&JitBlock::ProfileData::EndProfiling, b->profile_data.get(),
-                           js.downcountAmount);
-        }
-        DoDownCount();
-        B(dispatcher_exit);
-
-        SetJumpTarget(no_breakpoint);
-      }
-
       if ((opinfo->flags & FL_USE_FPU) && !js.firstFPInstructionFound)
       {
         FixupBranch b1;
@@ -1451,26 +1344,4 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   m_far_code.FlushIcache();
 
   return true;
-}
-
-void JitArm64::LogGeneratedCode() const
-{
-  std::ostringstream stream;
-
-  stream << "\nPPC Code Buffer:\n";
-  for (const PPCAnalyst::CodeOp& op :
-       std::span{m_code_buffer.data(), code_block.m_num_instructions})
-  {
-    fmt::print(stream, "0x{:08x}\t\t{}\n", op.address,
-               Common::GekkoDisassembler::Disassemble(op.inst.hex, op.address));
-  }
-
-  const JitBlock* const block = js.curBlock;
-  stream << "\nHost Near Code:\n";
-  m_disassembler->Disassemble(block->normalEntry, block->near_end, stream);
-  stream << "\nHost Far Code:\n";
-  m_disassembler->Disassemble(block->far_begin, block->far_end, stream);
-
-  // TODO C++20: std::ostringstream::view()
-  DEBUG_LOG_FMT(DYNA_REC, "{}", std::move(stream).str());
 }
