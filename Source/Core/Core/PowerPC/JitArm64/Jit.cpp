@@ -21,11 +21,8 @@
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/CPU.h"
-#include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
-#include "Core/HW/ProcessorInterface.h"
 #include "Core/Host.h"
-#include "Core/PatchEngine.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
@@ -332,17 +329,6 @@ void JitArm64::Break(UGeckoInstruction inst)
 
 void JitArm64::Cleanup()
 {
-  if (jo.optimizeGatherPipe && js.fifoBytesSinceCheck > 0)
-  {
-    static_assert(PPCSTATE_OFF(gather_pipe_ptr) <= 504);
-    static_assert(PPCSTATE_OFF(gather_pipe_ptr) + 8 == PPCSTATE_OFF(gather_pipe_base_ptr));
-    LDP(IndexType::Signed, ARM64Reg::X0, ARM64Reg::X1, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
-    SUB(ARM64Reg::X0, ARM64Reg::X0, ARM64Reg::X1);
-    CMP(ARM64Reg::X0, GPFifo::GATHER_PIPE_SIZE);
-    FixupBranch exit = B(CC_LT);
-    ABI_CallFunction(&GPFifo::UpdateGatherPipe, &m_system.GetGPFifo());
-    SetJumpTarget(exit);
-  }
 }
 
 void JitArm64::DoDownCount()
@@ -359,50 +345,6 @@ void JitArm64::ResetStack()
 
   LDR(IndexType::Unsigned, ARM64Reg::X0, PPC_REG, PPCSTATE_OFF(stored_stack_pointer));
   ADD(ARM64Reg::SP, ARM64Reg::X0, 0);
-}
-
-void JitArm64::IntializeSpeculativeConstants()
-{
-  // If the block depends on an input register which looks like a gather pipe or MMIO related
-  // constant, guess that it is actually a constant input, and specialize the block based on this
-  // assumption. This happens when there are branches in code writing to the gather pipe, but only
-  // the first block loads the constant.
-  // Insert a check at the start of the block to verify that the value is actually constant.
-  // This can save a lot of backpatching and optimize gather pipe writes in more places.
-  const u8* fail = nullptr;
-  for (auto i : code_block.m_gpr_inputs)
-  {
-    u32 compile_time_value = m_ppc_state.gpr[i];
-    if (m_mmu.IsOptimizableGatherPipeWrite(compile_time_value) ||
-        m_mmu.IsOptimizableGatherPipeWrite(compile_time_value - 0x8000) ||
-        compile_time_value == 0xCC000000)
-    {
-      if (!fail)
-      {
-        SwitchToFarCode();
-        fail = GetCodePtr();
-        MOVI2R(DISPATCHER_PC, js.blockStart);
-        STR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
-        ABI_CallFunction(&JitInterface::CompileExceptionCheckFromJIT, &m_system.GetJitInterface(),
-                         static_cast<u32>(JitInterface::ExceptionType::SpeculativeConstants));
-        B(dispatcher_no_check);
-        SwitchToNearCode();
-      }
-
-      {
-        auto tmp = gpr.GetScopedReg();
-        ARM64Reg value = gpr.R(i);
-        MOVI2R(tmp, compile_time_value);
-        CMP(value, tmp);
-      }
-
-      FixupBranch no_fail = B(CCFlags::CC_EQ);
-      B(fail);
-      SetJumpTarget(no_fail);
-
-      gpr.SetImmediate(i, compile_time_value, true);
-    }
-  }
 }
 
 void JitArm64::EmitUpdateMembase()
@@ -1051,8 +993,6 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.isLastInstruction = false;
   js.firstFPInstructionFound = false;
   js.blockStart = em_address;
-  js.fifoBytesSinceCheck = 0;
-  js.mustCheckFifo = false;
   js.downcountAmount = 0;
   js.skipInstructions = 0;
   js.curBlock = b;
@@ -1065,11 +1005,6 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   fpr.Start(js.fpa);
 
   m_constant_propagation.Clear();
-
-  if (!js.noSpeculativeConstantsAddresses.TestBit(js.blockStart / sizeof(UGeckoInstruction)))
-  {
-    IntializeSpeculativeConstants();
-  }
 
   // Translate instructions
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
@@ -1092,67 +1027,6 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     if (op.fregOut >= 0)
       fpr_used[op.fregOut] = true;
     fpr.UpdateLastUsed(fpr_used);
-
-    if (i != 0)
-    {
-      // Gather pipe writes using a non-immediate address are discovered by profiling.
-      const u32 prev_address = m_code_buffer[i - 1].address;
-      bool gatherPipeIntCheck =
-          js.fifoWriteAddresses.TestBit(prev_address / sizeof(UGeckoInstruction));
-
-      if (jo.optimizeGatherPipe &&
-          (js.fifoBytesSinceCheck >= GPFifo::GATHER_PIPE_SIZE || js.mustCheckFifo))
-      {
-        js.fifoBytesSinceCheck = 0;
-        js.mustCheckFifo = false;
-
-        gpr.Lock(ARM64Reg::W30);
-        BitSet32 regs_in_use = gpr.GetCallerSavedUsed();
-        BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
-        regs_in_use[DecodeReg(ARM64Reg::W30)] = false;
-
-        ABI_PushRegisters(regs_in_use);
-        m_float_emit.ABI_PushRegisters(fprs_in_use, ARM64Reg::X30);
-        ABI_CallFunction(&GPFifo::FastCheckGatherPipe, &m_system.GetGPFifo());
-        m_float_emit.ABI_PopRegisters(fprs_in_use, ARM64Reg::X30);
-        ABI_PopRegisters(regs_in_use);
-
-        gpr.Unlock(ARM64Reg::W30);
-        gatherPipeIntCheck = true;
-      }
-      // Gather pipe writes can generate an exception; add an exception check.
-      // TODO: This doesn't really match hardware; the CP interrupt is
-      // asynchronous.
-      if (jo.optimizeGatherPipe && gatherPipeIntCheck)
-      {
-        auto WA = gpr.GetScopedReg();
-        ARM64Reg XA = EncodeRegTo64(WA);
-
-        LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
-        FixupBranch no_ext_exception = TBZ(WA, MathUtil::IntLog2(EXCEPTION_EXTERNAL_INT));
-        FixupBranch exception = B();
-        SwitchToFarCode();
-        const u8* done_here = GetCodePtr();
-        FixupBranch exit = B();
-        SetJumpTarget(exception);
-        LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(msr));
-        TBZ(WA, 15, done_here);  // MSR.EE
-        LDR(IndexType::Unsigned, WA, XA,
-            MOVPage2R(XA, &m_system.GetProcessorInterface().m_interrupt_cause));
-        constexpr u32 cause_mask = ProcessorInterface::INT_CAUSE_CP |
-                                   ProcessorInterface::INT_CAUSE_PE_TOKEN |
-                                   ProcessorInterface::INT_CAUSE_PE_FINISH;
-        TST(WA, LogicalImm(cause_mask, GPRSize::B32));
-        B(CC_EQ, done_here);
-
-        gpr.Flush(FlushMode::MaintainState, WA);
-        fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
-        WriteExceptionExit(js.compilerPC, true, true);
-        SwitchToNearCode();
-        SetJumpTarget(no_ext_exception);
-        SetJumpTarget(exit);
-      }
-    }
 
     if (op.skip)
     {
