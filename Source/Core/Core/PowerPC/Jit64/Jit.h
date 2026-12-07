@@ -76,7 +76,6 @@ public:
   bool SetEmitterStateToFreeCodeRegion();
 
   BitSet32 CallerSavedRegistersInUse(BitSet32 additional_registers = {}) const;
-  BitSet8 ComputeStaticGQRs(const PPCAnalyst::CodeBlock&) const;
 
   void IntializeSpeculativeConstants();
 
@@ -169,7 +168,6 @@ public:
   void DoNothing(UGeckoInstruction _inst);
   void HLEFunction(u32 hook_index);
 
-  void DynaRunTable4(UGeckoInstruction inst);
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
   void DynaRunTable59(UGeckoInstruction inst);
@@ -216,14 +214,6 @@ public:
 
   void reg_imm(UGeckoInstruction inst);
 
-  void ps_mr(UGeckoInstruction inst);
-  void ps_mergeXX(UGeckoInstruction inst);
-  void ps_res(UGeckoInstruction inst);
-  void ps_rsqrte(UGeckoInstruction inst);
-  void ps_sum(UGeckoInstruction inst);
-  void ps_muls(UGeckoInstruction inst);
-  void ps_cmpXX(UGeckoInstruction inst);
-
   void fp_arith(UGeckoInstruction inst);
 
   void fcmpX(UGeckoInstruction inst);
@@ -240,8 +230,6 @@ public:
   void lfXXX(UGeckoInstruction inst);
   void stfXXX(UGeckoInstruction inst);
   void stfiwx(UGeckoInstruction inst);
-  void psq_lXX(UGeckoInstruction inst);
-  void psq_stXX(UGeckoInstruction inst);
 
   void fmaddXX(UGeckoInstruction inst);
   void fsign(UGeckoInstruction inst);
