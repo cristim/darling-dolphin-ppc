@@ -11,3 +11,4 @@ Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h 87d0b5cd8616c78fe
 Source/Core/Core/PowerPC/PPCAnalyst.cpp a426bf7b56958bd9aaa79973ba305e3744f1c3cf
 Source/Core/Core/PowerPC/PPCAnalyst.h b152baf0a73c35b7c502de0302931f2db644bd92
 Source/Core/Core/PowerPC/PPCTables.cpp 5e17d459eb2e8239fe8c9b9833c770ebe737bac8
+Source/Core/Core/PowerPC/PPCTables.h 847eaf40c2d1ae521043bfe8652eefa60bbee433

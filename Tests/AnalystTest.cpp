@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Checks the guarded read of guest code (the fault guard and TryReadInstruction), and that the code
-// analyzer ends a block at a word it cannot read, on real unmapped host pages.
+// analyzer ends a block at a word it cannot read, on real unmapped host pages. Also checks that the
+// translator's instruction table classifies every word as the interpreter's does.
 
 #include <csignal>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include <sys/mman.h>
@@ -14,8 +17,10 @@
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/HostFault.h"
+#include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
+#include "Core/PowerPC/PPCTables.h"
 
 namespace
 {
@@ -233,10 +238,101 @@ void TestFirstWordUnmapped()
   CHECK_EQ(analysis->block.m_num_instructions, 0u);
   CHECK_EQ(analysis->block.m_memory_exception, true);
 }
+
+constexpr u32 PRIMARY_SHIFT = 26;
+
+// Opcode 31 and 19 words, with the extended opcode in bits 1-10
+UGeckoInstruction Op31(u32 xo)
+{
+  return UGeckoInstruction{31u << PRIMARY_SHIFT | xo << 1};
+}
+UGeckoInstruction Op19(u32 xo)
+{
+  return UGeckoInstruction{19u << PRIMARY_SHIFT | xo << 1};
+}
+
+const GekkoOPInfo& Info(UGeckoInstruction inst)
+{
+  return *PPCTables::GetOpInfo(inst, 0);
+}
+
+void TestTableMatchesInterpreter()
+{
+  // The tables decode the primary opcode (bits 26-31) and bits 0-10, so these words cover them all.
+  std::map<std::string_view, Interpreter::Instruction> handler_of;
+  std::vector<u32> mismatches;
+  for (u32 opcode = 0; opcode < 64; opcode++)
+  {
+    for (u32 low = 0; low < 2048; low++)
+    {
+      const UGeckoInstruction inst{opcode << PRIMARY_SHIFT | low};
+      const GekkoOPInfo& info = Info(inst);
+      const Interpreter::Instruction handler = Interpreter::GetInterpreterOp(inst);
+      const bool interpreter_knows = handler != Interpreter::unknown_instruction;
+      const bool table_knows = info.type != OpType::Unknown && info.type != OpType::Invalid;
+      if (interpreter_knows != table_knows || PPCTables::IsValidInstruction(inst, 0) != table_knows)
+        mismatches.push_back(inst.hex);
+
+      const std::string_view name = info.opname;
+      CHECK_EQ(name.starts_with("ps_") || name.starts_with("psq_") || name == "dcbz_l", false);
+      if (interpreter_knows)
+      {
+        // One table entry is one interpreter function; some functions serve several entries
+        // (addx and addox)
+        // This cannot catch two names whose handlers are swapped: it only checks that each name
+        // keeps one handler.
+        const auto [it, inserted] = handler_of.emplace(name, handler);
+        if (it->second != handler)
+          mismatches.push_back(inst.hex);
+      }
+    }
+  }
+  if (!mismatches.empty())
+    std::fprintf(stderr, "first mismatch: %08x (%zu)\n", mismatches.front(), mismatches.size());
+  CHECK_EQ(mismatches.size(), size_t{0});
+  CHECK_EQ(Info(UGeckoInstruction{0}).type == OpType::Unknown, true);
+}
+
+void TestTableFlags()
+{
+  // Privileged in user mode: every one raises an exception, and no other instruction is flagged
+  const UGeckoInstruction privileged[] = {Op31(83),  Op31(146), Op19(50),  Op31(470), Op31(566),
+                                          Op31(306), Op31(595), Op31(659), Op31(210), Op31(242)};
+  for (const UGeckoInstruction inst : privileged)
+  {
+    CHECK_EQ((Info(inst).flags & FL_PRIVILEGED) != 0, true);
+    CHECK_EQ((Info(inst).flags & FL_PROGRAMEXCEPTION) != 0, true);
+  }
+  size_t flagged = 0;
+  for (u32 opcode = 0; opcode < 64; opcode++)
+  {
+    for (u32 xo = 0; xo < 1024; xo++)
+      flagged += (Info(UGeckoInstruction{opcode << PRIMARY_SHIFT | xo << 1}).flags & FL_PRIVILEGED) != 0;
+  }
+  // rfi, mfmsr and the like are each flagged by one (opcode, xo) pair
+  CHECK_EQ(flagged, std::size(privileged));
+
+  // sc is the host's system call, never run by the interpreter
+  const UGeckoInstruction sc{17u << PRIMARY_SHIFT | 2};
+  CHECK_EQ((Info(sc).flags & FL_ENDBLOCK) != 0, true);
+  CHECK_EQ((Info(sc).flags & FL_PRIVILEGED) != 0, false);
+
+  // icbi and isync end the block, which is where the next block sees other threads' invalidations
+  CHECK_EQ((Info(Op31(982)).flags & FL_ENDBLOCK) != 0, true);
+  CHECK_EQ((Info(Op19(150)).flags & FL_ENDBLOCK) != 0, true);
+
+  // fsqrt and fsqrts, which the Gekko lacks
+  CHECK_EQ(std::string_view(Info(UGeckoInstruction{63u << PRIMARY_SHIFT | 22 << 1}).opname),
+           std::string_view("fsqrtx"));
+  CHECK_EQ(std::string_view(Info(UGeckoInstruction{59u << PRIMARY_SHIFT | 22 << 1}).opname),
+           std::string_view("fsqrtsx"));
+}
 }  // namespace
 
 int main()
 {
+  TestTableMatchesInterpreter();
+  TestTableFlags();
   TestGuard();
   TestTryReadInstruction();
   TestBlockEndsBeforeUnmappedPage();

@@ -29,8 +29,7 @@ struct GekkoOPTemplate
 constexpr GekkoOPTemplate s_unknown_op_info = {0, "unknown_instruction", OpType::Unknown, 0,
                                                FL_ENDBLOCK};
 
-constexpr std::array<GekkoOPTemplate, 54> s_primary_table{{
-    {4, "RunTable4", OpType::Subtable, 0, 0},
+constexpr std::array<GekkoOPTemplate, 49> s_primary_table{{
     {19, "RunTable19", OpType::Subtable, 0, 0},
     {31, "RunTable31", OpType::Subtable, 0, 0},
     {59, "RunTable59", OpType::Subtable, 0, 0},
@@ -96,121 +95,7 @@ constexpr std::array<GekkoOPTemplate, 54> s_primary_table{{
     {55, "stfdu", OpType::StoreFP, 1,
      FL_IN_FLOAT_S | FL_OUT_A | FL_IN_A | FL_USE_FPU | FL_LOADSTORE},
 
-    {56, "psq_l", OpType::LoadPS, 1,
-     FL_OUT_FLOAT_D | FL_IN_A0 | FL_USE_FPU | FL_LOADSTORE | FL_PROGRAMEXCEPTION},
-    {57, "psq_lu", OpType::LoadPS, 1,
-     FL_OUT_FLOAT_D | FL_OUT_A | FL_IN_A | FL_USE_FPU | FL_LOADSTORE | FL_PROGRAMEXCEPTION},
-    {60, "psq_st", OpType::StorePS, 1,
-     FL_IN_FLOAT_S | FL_IN_A0 | FL_USE_FPU | FL_LOADSTORE | FL_PROGRAMEXCEPTION},
-    {61, "psq_stu", OpType::StorePS, 1,
-     FL_IN_FLOAT_S | FL_OUT_A | FL_IN_A | FL_USE_FPU | FL_LOADSTORE | FL_PROGRAMEXCEPTION},
-
-    // missing: 0, 1, 2, 5, 6, 9, 22, 30, 62, 58
-}};
-
-constexpr std::array<GekkoOPTemplate, 13> s_table4{{
-    // SUBOP10
-    {0, "ps_cmpu0", OpType::PS, 1,
-     FL_IN_FLOAT_AB | FL_SET_CRn | FL_USE_FPU | FL_READ_FPRF | FL_SET_FPRF | FL_PROGRAMEXCEPTION |
-         FL_FLOAT_EXCEPTION},
-    {32, "ps_cmpo0", OpType::PS, 1,
-     FL_IN_FLOAT_AB | FL_SET_CRn | FL_USE_FPU | FL_READ_FPRF | FL_SET_FPRF | FL_PROGRAMEXCEPTION |
-         FL_FLOAT_EXCEPTION},
-    {40, "ps_neg", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_IN_FLOAT_B_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {136, "ps_nabs", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_IN_FLOAT_B_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {264, "ps_abs", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_IN_FLOAT_B_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {64, "ps_cmpu1", OpType::PS, 1,
-     FL_IN_FLOAT_AB | FL_SET_CRn | FL_USE_FPU | FL_READ_FPRF | FL_SET_FPRF | FL_PROGRAMEXCEPTION |
-         FL_FLOAT_EXCEPTION},
-    {72, "ps_mr", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_IN_FLOAT_B_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {96, "ps_cmpo1", OpType::PS, 1,
-     FL_IN_FLOAT_AB | FL_SET_CRn | FL_USE_FPU | FL_READ_FPRF | FL_SET_FPRF | FL_PROGRAMEXCEPTION |
-         FL_FLOAT_EXCEPTION},
-    {528, "ps_merge00", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_IN_FLOAT_AB_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {560, "ps_merge01", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_IN_FLOAT_AB_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {592, "ps_merge10", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_IN_FLOAT_AB_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {624, "ps_merge11", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_IN_FLOAT_AB_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-
-    {1014, "dcbz_l", OpType::System, 1, FL_IN_A0B | FL_LOADSTORE | FL_PROGRAMEXCEPTION},
-}};
-
-constexpr std::array<GekkoOPTemplate, 17> s_table4_2{{
-    {10, "ps_sum0", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {11, "ps_sum1", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {12, "ps_muls0", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {13, "ps_muls1", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {14, "ps_madds0", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {15, "ps_madds1", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {18, "ps_div", OpType::PS, 17,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION | FL_FLOAT_DIV},
-    {20, "ps_sub", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {21, "ps_add", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {23, "ps_sel", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_IN_FLOAT_BC_BITEXACT | FL_RC_BIT_F | FL_USE_FPU |
-         FL_PROGRAMEXCEPTION},
-    {24, "ps_res", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF | FL_PROGRAMEXCEPTION |
-         FL_FLOAT_EXCEPTION | FL_FLOAT_DIV},
-    {25, "ps_mul", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_AC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {26, "ps_rsqrte", OpType::PS, 2,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF | FL_PROGRAMEXCEPTION |
-         FL_FLOAT_EXCEPTION | FL_FLOAT_DIV},
-    {28, "ps_msub", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {29, "ps_madd", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {30, "ps_nmsub", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-    {31, "ps_nmadd", OpType::PS, 1,
-     FL_OUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
-         FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION},
-}};
-
-constexpr std::array<GekkoOPTemplate, 4> s_table4_3{{
-    {6, "psq_lx", OpType::LoadPS, 1, FL_OUT_FLOAT_D | FL_IN_A0B | FL_USE_FPU | FL_LOADSTORE},
-    {7, "psq_stx", OpType::StorePS, 1, FL_IN_FLOAT_S | FL_IN_A0B | FL_USE_FPU | FL_LOADSTORE},
-    {38, "psq_lux", OpType::LoadPS, 1,
-     FL_OUT_FLOAT_D | FL_OUT_A | FL_IN_AB | FL_USE_FPU | FL_LOADSTORE},
-    {39, "psq_stux", OpType::StorePS, 1,
-     FL_IN_FLOAT_S | FL_OUT_A | FL_IN_AB | FL_USE_FPU | FL_LOADSTORE},
+    // missing: 0, 1, 2, 4 (paired singles on the Gekko), 5, 6, 9, 22, 30, 56, 57, 58, 60, 61, 62
 }};
 
 constexpr std::array<GekkoOPTemplate, 13> s_table19{{
@@ -225,11 +110,12 @@ constexpr std::array<GekkoOPTemplate, 13> s_table19{{
     {417, "crorc", OpType::CR, 1, 0},
     {193, "crxor", OpType::CR, 1, 0},
 
-    {150, "isync", OpType::InstructionCache, 1, FL_NO_REORDER},
+    // Ends the block: it is where the thread takes in another thread's invalidation of code.
+    {150, "isync", OpType::InstructionCache, 1, FL_ENDBLOCK | FL_NO_REORDER},
     {0, "mcrf", OpType::System, 1, FL_SET_CRn | FL_READ_CRn},
 
     {50, "rfi", OpType::System, 2,
-     FL_ENDBLOCK | FL_CHECKEXCEPTIONS | FL_PROGRAMEXCEPTION | FL_SET_MSR},
+     FL_ENDBLOCK | FL_CHECKEXCEPTIONS | FL_PROGRAMEXCEPTION | FL_SET_MSR | FL_PRIVILEGED},
 }};
 
 constexpr std::array<GekkoOPTemplate, 107> s_table31{{
@@ -292,7 +178,8 @@ constexpr std::array<GekkoOPTemplate, 107> s_table31{{
     {86, "dcbf", OpType::DataCache, 5, FL_IN_A0B | FL_LOADSTORE},
     {246, "dcbtst", OpType::DataCache, 2, 0},
     {278, "dcbt", OpType::DataCache, 2, 0},
-    {470, "dcbi", OpType::DataCache, 5, FL_IN_A0B | FL_LOADSTORE | FL_PROGRAMEXCEPTION},
+    {470, "dcbi", OpType::DataCache, 5,
+     FL_IN_A0B | FL_LOADSTORE | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
     {758, "dcba", OpType::DataCache, 5, 0},
     {1014, "dcbz", OpType::DataCache, 5, FL_IN_A0B | FL_LOADSTORE},
 
@@ -360,18 +247,19 @@ constexpr std::array<GekkoOPTemplate, 107> s_table31{{
     {983, "stfiwx", OpType::StoreFP, 1, FL_IN_FLOAT_S | FL_IN_A0B | FL_USE_FPU | FL_LOADSTORE},
 
     {19, "mfcr", OpType::System, 1, FL_OUT_D | FL_READ_ALL_CR},
-    {83, "mfmsr", OpType::System, 1, FL_OUT_D | FL_PROGRAMEXCEPTION},
+    {83, "mfmsr", OpType::System, 1, FL_OUT_D | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
     {144, "mtcrf", OpType::System, 1, FL_IN_S | FL_SET_ALL_CR | FL_READ_ALL_CR},
     {146, "mtmsr", OpType::System, 1,
-     FL_IN_S | FL_ENDBLOCK | FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION | FL_SET_MSR},
-    {210, "mtsr", OpType::System, 1, FL_IN_S | FL_PROGRAMEXCEPTION},
-    {242, "mtsrin", OpType::System, 1, FL_IN_SB | FL_PROGRAMEXCEPTION},
+     FL_IN_S | FL_ENDBLOCK | FL_PROGRAMEXCEPTION | FL_FLOAT_EXCEPTION | FL_SET_MSR |
+         FL_PRIVILEGED},
+    {210, "mtsr", OpType::System, 1, FL_IN_S | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
+    {242, "mtsrin", OpType::System, 1, FL_IN_SB | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
     {339, "mfspr", OpType::SPR, 1, FL_OUT_D | FL_PROGRAMEXCEPTION},
     {467, "mtspr", OpType::SPR, 2, FL_IN_S | FL_PROGRAMEXCEPTION},
     {371, "mftb", OpType::System, 1, FL_OUT_D | FL_TIMER | FL_PROGRAMEXCEPTION},
     {512, "mcrxr", OpType::System, 1, FL_SET_CRn | FL_READ_CA | FL_SET_CA},
-    {595, "mfsr", OpType::System, 3, FL_OUT_D | FL_PROGRAMEXCEPTION},
-    {659, "mfsrin", OpType::System, 3, FL_OUT_D | FL_IN_B | FL_PROGRAMEXCEPTION},
+    {595, "mfsr", OpType::System, 3, FL_OUT_D | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
+    {659, "mfsrin", OpType::System, 3, FL_OUT_D | FL_IN_B | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
 
     {4, "tw", OpType::System, 2, FL_IN_AB | FL_ENDBLOCK},
     {598, "sync", OpType::System, 3, 0},
@@ -381,11 +269,11 @@ constexpr std::array<GekkoOPTemplate, 107> s_table31{{
     {310, "eciwx", OpType::System, 1, FL_IN_A0B | FL_OUT_D | FL_LOADSTORE},
     {438, "ecowx", OpType::System, 1, FL_IN_A0B | FL_IN_S | FL_LOADSTORE},
     {854, "eieio", OpType::System, 1, 0},
-    {306, "tlbie", OpType::System, 1, FL_IN_B | FL_PROGRAMEXCEPTION},
-    {566, "tlbsync", OpType::System, 1, FL_PROGRAMEXCEPTION},
+    {306, "tlbie", OpType::System, 1, FL_IN_B | FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
+    {566, "tlbsync", OpType::System, 1, FL_PROGRAMEXCEPTION | FL_PRIVILEGED},
 }};
 
-constexpr std::array<GekkoOPTemplate, 9> s_table59{{
+constexpr std::array<GekkoOPTemplate, 10> s_table59{{
     {18, "fdivsx", OpType::SingleFP, 17,
      FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF | FL_FLOAT_EXCEPTION |
          FL_FLOAT_DIV},  // TODO
@@ -393,6 +281,8 @@ constexpr std::array<GekkoOPTemplate, 9> s_table59{{
      FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF | FL_FLOAT_EXCEPTION},
     {21, "faddsx", OpType::SingleFP, 1,
      FL_OUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF | FL_FLOAT_EXCEPTION},
+    {22, "fsqrtsx", OpType::SingleFP, 17,
+     FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF | FL_FLOAT_EXCEPTION},
     {24, "fresx", OpType::SingleFP, 1,
      FL_OUT_FLOAT_D | FL_IN_FLOAT_B | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF | FL_FLOAT_EXCEPTION |
          FL_FLOAT_DIV},
@@ -449,7 +339,7 @@ constexpr std::array<GekkoOPTemplate, 15> s_table63{{
      FL_RC_BIT_F | FL_IN_FLOAT_B | FL_USE_FPU | FL_READ_FPRF | FL_SET_FPRF | FL_FLOAT_EXCEPTION},
 }};
 
-constexpr std::array<GekkoOPTemplate, 10> s_table63_2{{
+constexpr std::array<GekkoOPTemplate, 11> s_table63_2{{
     {18, "fdivx", OpType::DoubleFP, 31,
      FL_INOUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
          FL_FLOAT_EXCEPTION | FL_FLOAT_DIV},
@@ -458,6 +348,9 @@ constexpr std::array<GekkoOPTemplate, 10> s_table63_2{{
          FL_FLOAT_EXCEPTION},
     {21, "faddx", OpType::DoubleFP, 1,
      FL_INOUT_FLOAT_D | FL_IN_FLOAT_AB | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
+         FL_FLOAT_EXCEPTION},
+    {22, "fsqrtx", OpType::DoubleFP, 31,
+     FL_INOUT_FLOAT_D | FL_IN_FLOAT_B | FL_RC_BIT_F | FL_USE_FPU | FL_SET_FPRF |
          FL_FLOAT_EXCEPTION},
     {23, "fselx", OpType::DoubleFP, 1,
      FL_INOUT_FLOAT_D | FL_IN_FLOAT_ABC | FL_IN_FLOAT_BC_BITEXACT | FL_RC_BIT_F | FL_USE_FPU},
@@ -482,15 +375,14 @@ constexpr std::array<GekkoOPTemplate, 10> s_table63_2{{
 }};
 
 constexpr size_t TOTAL_INSTRUCTION_COUNT =
-    1 + s_primary_table.size() + s_table4_2.size() + s_table4_3.size() + s_table4.size() +
-    s_table31.size() + s_table19.size() + s_table59.size() + s_table63.size() + s_table63_2.size();
+    1 + s_primary_table.size() + s_table31.size() + s_table19.size() + s_table59.size() +
+    s_table63.size() + s_table63_2.size();
 
 struct Tables
 {
   std::array<GekkoOPInfo, TOTAL_INSTRUCTION_COUNT> all_instructions{};
   u32 unknown_op_info;
   std::array<u32, 64> primary_table{};
-  std::array<u32, 1024> table4{};
   std::array<u32, 1024> table19{};
   std::array<u32, 1024> table31{};
   std::array<u32, 32> table59{};
@@ -506,6 +398,8 @@ constexpr Tables s_tables = []() consteval {
   u32 counter = 0;
   auto make_info = [&](const GekkoOPTemplate& inst) consteval -> u32 {
     ASSERT(counter < TOTAL_INSTRUCTION_COUNT);
+    // A privileged instruction raises an exception, so it may leave a block
+    ASSERT(!(inst.flags & FL_PRIVILEGED) || (inst.flags & FL_PROGRAMEXCEPTION));
     GekkoOPInfo* info = &tables.all_instructions[counter];
     info->opname = inst.opname;
     info->flags = inst.flags;
@@ -524,39 +418,6 @@ constexpr Tables s_tables = []() consteval {
     ASSERT(tables.primary_table[tpl.opcode] == unknown_op_info);
     tables.primary_table[tpl.opcode] = make_info(tpl);
   };
-
-  tables.table4.fill(unknown_op_info);
-
-  for (const auto& tpl : s_table4_2)
-  {
-    u32 info = make_info(tpl);
-    for (u32 i = 0; i < 32; i++)
-    {
-      const u32 fill = i << 5;
-      const u32 op = fill + tpl.opcode;
-      ASSERT(tables.table4[op] == unknown_op_info);
-      tables.table4[op] = info;
-    }
-  }
-
-  for (const auto& tpl : s_table4_3)
-  {
-    u32 info = make_info(tpl);
-    for (u32 i = 0; i < 16; i++)
-    {
-      const u32 fill = i << 6;
-      const u32 op = fill + tpl.opcode;
-      ASSERT(tables.table4[op] == unknown_op_info);
-      tables.table4[op] = info;
-    }
-  }
-
-  for (const auto& tpl : s_table4)
-  {
-    const u32 op = tpl.opcode;
-    ASSERT(tables.table4[op] == unknown_op_info);
-    tables.table4[op] = make_info(tpl);
-  }
 
   tables.table19.fill(unknown_op_info);
   for (auto& tpl : s_table19)
@@ -598,6 +459,12 @@ constexpr Tables s_tables = []() consteval {
     }
   }
 
+  // sc is the host's system call: it ends the block and is never run through the interpreter
+  constexpr u32 SC_OPCODE = 17;
+  const u32 sc = tables.primary_table[SC_OPCODE];
+  ASSERT(tables.all_instructions[sc].flags & FL_ENDBLOCK);
+  ASSERT(!(tables.all_instructions[sc].flags & FL_PRIVILEGED));
+
   ASSERT(counter == TOTAL_INSTRUCTION_COUNT);
   return tables;
 }();
@@ -609,8 +476,6 @@ const GekkoOPInfo* GetOpInfo(UGeckoInstruction inst, u32 pc)
   {
     switch (inst.OPCD)
     {
-    case 4:
-      return &s_tables.all_instructions[s_tables.table4[inst.SUBOP10]];
     case 19:
       return &s_tables.all_instructions[s_tables.table19[inst.SUBOP10]];
     case 31:
