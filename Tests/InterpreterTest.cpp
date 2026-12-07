@@ -373,7 +373,7 @@ void TestCarryAcrossDivide()
 }
 
 // A constant dividend that is only loaded on the path that divides is still there after a zero
-// divisor
+// divisor, and INT_MIN divided by -1 in a register is the interpreter's result
 void TestConstantDividend()
 {
   Machine m;
@@ -382,6 +382,25 @@ void TestConstantDividend()
   CHECK_EQ(m.state.gpr[7], 0xffffffffu);
   CHECK_EQ(m.state.gpr[9], 0xffffffffu);
   CHECK_EQ(m.state.gpr[16], 0xffffffffu);
+
+  // INT_MIN is a constant and the divisor is in a register, which is not known when the code is
+  // translated: -1 and 0 are the undefined results, 0xffffffff and 0 as the interpreter gives them
+  for (const s32 divisor : {-1, 0, 1, 2})
+  {
+    for (const u32 flags : {0u, 1u, 1u << 10, 1u | 1u << 10})
+    {
+      Machine d;
+      d.state.gpr[4] = u32(divisor);
+      d.Run({addis(3, 0, -0x8000), X(491, 5, 3, 4) | flags, mfcr(10)});
+      const bool undefined = divisor == 0 || divisor == -1;
+      const s32 quotient = DivideWord(INT32_MIN, divisor);
+      const u32 so_ov = flags & 1u << 10 && undefined ? 3u : 0u;
+      CHECK_EQ(d.state.gpr[5], u32(quotient));
+      CHECK_EQ(d.state.xer_so_ov, so_ov);
+      if (flags & 1)
+        CHECK_EQ(d.state.gpr[10] >> 28, (quotient < 0 ? 8u : quotient > 0 ? 4u : 2u) | (so_ov >> 1));
+    }
+  }
 }
 
 // addme and subfme have no rB: its field, 0, is not a read of r0

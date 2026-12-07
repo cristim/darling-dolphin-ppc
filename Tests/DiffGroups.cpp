@@ -218,6 +218,15 @@ constexpr std::array<u32, 12> EDGE_VALUES = {0,          1,          31,        
                                              63,         0x7fff,     0x7fffffff, 0x80000000,
                                              0x80000001, 0xffff8000, 0xfffffffe, 0xffffffff};
 constexpr std::array<u32, 5> FEW_VALUES = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff};
+// The register operand when the other one is a constant
+constexpr std::array<u32, 4> OTHER_VALUES = {0, 1, 0x80000000, 0xffffffff};
+// The divisors of a constant-divisor division are turned into a multiplier and a shift, which
+// fails for some divisors only: 3, 5 and 7 and their negatives, as well as the edge values
+constexpr std::array<u32, 18> DIVISORS = {0,          1,          31,         32,         63,
+                                          0x7fff,     0x7fffffff, 0x80000000, 0x80000001, 0xffff8000,
+                                          0xfffffffe, 0xffffffff, 3,          5,          7,
+                                          0xfffffffd, 0xfffffffb, 0xfffffff9};
+constexpr std::array<u32, 2> BOTH_VALUES = {0x80000000, 0xffffffff};
 constexpr std::array<u32, 3> ROTATE_VALUES = {0x80000001, 0x7fffffff, 0xffffffff};
 constexpr std::array<u32, 5> SHIFT_AMOUNTS = {0, 1, 31, 32, 63};
 // MB, ME of 24, 31 and 16, 31 make the 0xff and 0xffff masks, which a JIT may special-case when SH
@@ -278,11 +287,21 @@ std::vector<Fields> Variants(const Op& op, bool aliased)
   return variants;
 }
 
+constexpr u32 CONST_A = 1, CONST_B = 2;
+
+// lis and ori of `value` into `reg`
+void LoadConstant(std::vector<u32>& stream, u32 reg, u32 value)
+{
+  stream.push_back(Encode(Find("addis"), {reg, 0, 0, 0, 0, value >> 16}));
+  stream.push_back(Encode(Find("ori"), {reg, reg, 0, 0, 0, value & 0xffff}));
+}
+
 // Every instruction, with every OE and Rc combination, over the edge operands, and with its
 // registers aliased: one instruction per stream, with its operands preset. The first source is in
 // r3, the second in r4, the destination is r5 unless aliased. n cycles the CR field of a compare and
 // the XER bits that are not edge cases of their own; Rc=1 forms and compares read SO, and the
-// instructions that read CA get both values.
+// instructions that read CA get both values. Each of those is repeated with rA, rB or both loaded
+// by a lis and an ori before the instruction, which a JIT sees as constants.
 std::vector<Case> IntEdgeCases()
 {
   constexpr u32 JUNK = 0xa5c3a5c3;
@@ -301,24 +320,42 @@ std::vector<Case> IntEdgeCases()
     if (op.form == Form::Cmp)
       aliases.push_back(Alias::AB);
     for (const Alias alias : aliases)
+    for (const u32 consts : {0u, CONST_A, CONST_B, CONST_A | CONST_B})
     {
+      // The constants are tried with distinct registers; a rotate with a constant rS only
+      if (consts && (alias != Alias::None || (rotate && consts != CONST_A)))
+        continue;
+      if (consts & CONST_B && !reads_b)
+        continue;
       const bool aliased = alias != Alias::None;
       const bool uses_b = reads_b && op.form != Form::MReg;
       const std::span<const u32> some = FEW_VALUES;
       const std::span<const u32> all = aliased ? some : std::span<const u32>(EDGE_VALUES);
-      const std::span<const u32> a_values = rotate ? std::span<const u32>(ROTATE_VALUES) : all;
+      std::span<const u32> a_values = rotate ? std::span<const u32>(ROTATE_VALUES) : all;
       std::span<const u32> b_values = op.form == Form::MReg ? std::span<const u32>(SHIFT_AMOUNTS) :
                                       uses_b                ? all :
                                                               some.first(1);
       if (alias == Alias::AB)
         b_values = b_values.first(1);  // rB is rA
+      if (consts == CONST_A && uses_b)
+        b_values = OTHER_VALUES;
+      if (consts == CONST_B)
+        a_values = OTHER_VALUES;
+      if (consts == (CONST_A | CONST_B))
+        a_values = BOTH_VALUES;
+      if (consts & CONST_B && op.opcd == 31 && (op.xo == 491 || op.xo == 459))
+        b_values = DIVISORS;
       const u32 reg_a = 3, reg_b = alias == Alias::AB ? reg_a : 4;
       const u32 reg_d = alias == Alias::DestA ? reg_a : alias == Alias::DestB ? reg_b : 5;
       const char* const alias_name = alias == Alias::DestA   ? " d=a" :
                                      alias == Alias::DestB   ? " d=b" :
                                      alias == Alias::AB      ? " a=b" :
                                                                "";
-      for (Fields f : Variants(op, aliased))
+      const char* const const_name = consts == CONST_A ? " const a" :
+                                     consts == CONST_B ? " const b" :
+                                     consts          ? " const a b" :
+                                                       "";
+      for (Fields f : Variants(op, aliased || (consts && rotate)))
       {
         f.rt = DestIsRa(op.form) ? reg_a : reg_d;
         f.ra = DestIsRa(op.form) ? reg_d : reg_a;
@@ -331,8 +368,13 @@ std::vector<Case> IntEdgeCases()
             {
               f.crf = n % 8;
               Case c;
-              c.name = std::string(op.name) + (f.oe ? " oe" : "") + (f.rc ? " rc" : "") + alias_name;
-              c.stream = {Encode(op, f)};
+              c.name = std::string(op.name) + (f.oe ? " oe" : "") + (f.rc ? " rc" : "") +
+                       alias_name + const_name;
+              if (consts & CONST_A)
+                LoadConstant(c.stream, reg_a, a);
+              if (consts & CONST_B)
+                LoadConstant(c.stream, reg_b, b);
+              c.stream.push_back(Encode(op, f));
               c.gprs = {{reg_d, JUNK}, {reg_b, b}, {reg_a, a}};
               c.preset_xer = true;
               c.xer_ca = op.flags & USES_CA ? ca : n & 1;
