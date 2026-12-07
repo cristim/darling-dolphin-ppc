@@ -13,7 +13,6 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
-#include "Core/HW/DSP.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
@@ -958,10 +957,4 @@ void JitArm64::eieio(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreOff);
-
-  // optimizeGatherPipe generally postpones FIFO checks to the end of the JIT block,
-  // which is generally safe. However postponing FIFO writes across eieio instructions
-  // is incorrect (would crash NBA2K11 strap screen if we improve our FIFO detection).
-  if (jo.optimizeGatherPipe && js.fifoBytesSinceCheck > 0)
-    js.mustCheckFifo = true;
 }
