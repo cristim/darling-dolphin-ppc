@@ -19,3 +19,8 @@ add_executable(dolphin-ppc-jitbase-test JitBaseTest.cpp)
 target_link_libraries(dolphin-ppc-jitbase-test PRIVATE dolphin-ppc)
 set_target_properties(dolphin-ppc-jitbase-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 add_test(NAME jitbase COMMAND dolphin-ppc-jitbase-test)
+
+add_executable(dolphin-ppc-analyst-test AnalystTest.cpp)
+target_link_libraries(dolphin-ppc-analyst-test PRIVATE dolphin-ppc)
+set_target_properties(dolphin-ppc-analyst-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+add_test(NAME analyst COMMAND dolphin-ppc-analyst-test)

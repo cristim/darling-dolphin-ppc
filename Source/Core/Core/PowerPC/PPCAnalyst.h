@@ -12,6 +12,11 @@
 #include "Common/RangeSet.h"
 #include "Core/PowerPC/PPCTables.h"
 
+namespace PowerPC
+{
+class MMU;
+}
+
 namespace PPCAnalyst
 {
 enum class BranchAction : u8
@@ -117,12 +122,6 @@ struct CodeBlock
   // Did we have a memory_exception?
   bool m_memory_exception = false;
 
-  // Which GQRs this block uses, if any.
-  BitSet8 m_gqr_used;
-
-  // Which GQRs this block modifies, if any.
-  BitSet8 m_gqr_modified;
-
   // Which GPRs this block reads from before defining, if any.
   BitSet32 m_gpr_inputs;
 
@@ -133,6 +132,9 @@ struct CodeBlock
 class PPCAnalyzer
 {
 public:
+  // `mmu` is where the analyzer reads the guest's code from.
+  explicit PPCAnalyzer(const PowerPC::MMU& mmu) : m_mmu(mmu) {}
+
   enum AnalystOption
   {
     // Conditional branch continuing
@@ -193,6 +195,8 @@ private:
                                ReorderType type) const;
   void ReorderInstructions(u32 instructions, CodeOp* code) const;
   void SetInstructionStats(CodeBlock* block, CodeOp* code, const GekkoOPInfo* opinfo) const;
+
+  const PowerPC::MMU& m_mmu;
 
   // Options
   u32 m_options = 0;

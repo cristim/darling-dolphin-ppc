@@ -9,18 +9,25 @@
 #include <bit>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
+#include "Common/MsgHandler.h"
+#include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Host.h"
+#include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
@@ -138,6 +145,10 @@ public:
     syscalls++;
     last_sc = inst;
     last_r0 = ppc_state.gpr[0];
+    sc_pc = ppc_state.pc;
+    sc_npc = ppc_state.npc;
+    sc_syscall_inst = ppc_state.syscall_inst;
+    sc_exceptions = ppc_state.Exceptions;
     // A system call returns its result in r3.
     ppc_state.gpr[3] = ppc_state.gpr[3] + 1;
   }
@@ -157,6 +168,11 @@ public:
   int syscalls = 0;
   u32 last_sc = 0;
   u32 last_r0 = 0;
+  // The state as the host saw it in its last SystemCall
+  u32 sc_pc = 0;
+  u32 sc_npc = 0;
+  u32 sc_syscall_inst = 0;
+  u32 sc_exceptions = 0;
   int exceptions = 0;
   u32 last_exception = 0;
   u32 last_srr1 = 0;
@@ -255,6 +271,19 @@ void TestSystemCallLevel()
   m.Run({SC1});
   // The LEV field reaches the host
   CHECK_EQ((m.host.last_sc >> 5) & 0x7f, 1u);
+}
+
+void TestSystemCallState()
+{
+  Machine m;
+  m.Run({li(3, 1), SC1, li(4, 2)});
+  CHECK_EQ(m.host.sc_pc, CODE + 4);
+  CHECK_EQ(m.host.sc_npc, CODE + 8);
+  CHECK_EQ(m.host.sc_syscall_inst, SC1);
+  CHECK_EQ(m.host.sc_exceptions & EXCEPTION_SYSCALL, 0u);
+  CHECK_EQ(m.state.Exceptions, 0u);
+  CHECK_EQ(m.host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[4], 2u);
 }
 
 void TestUnknownInstruction()
@@ -513,9 +542,9 @@ public:
   std::vector<u32> dars;
 };
 
-void HostFaultHandler(int sig, siginfo_t* info, void*)
+void HostFaultHandler(int sig, siginfo_t* info, void* context)
 {
-  if (!Interpreter::HandleHostFault(info->si_addr))
+  if (!PowerPC::HandleHostFault(info->si_addr, context))
     std::signal(sig, SIG_DFL);  // not the guest's: the fault happens again and ends the test
 }
 
@@ -750,6 +779,159 @@ void TestCPUContext()
   CHECK_EQ(second.syscalls, 1);
 }
 
+void TestInstructionBudget()
+{
+  // The loop is addi, b: after 101 instructions the addi has run 51 times and the b 50
+  Machine m;
+  m.Load({addi(3, 3, 1), b(-4)});
+  m.state.pc = CODE;
+  m.state.downcount = 77;
+  CHECK_EQ(m.interpreter.Run(101) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(m.state.gpr[3], 51u);
+  CHECK_EQ(m.state.pc, CODE + 4);
+  CHECK_EQ(m.state.downcount, 77);  // put back
+  CHECK_EQ(m.host.syscalls, 0);
+
+  // `b .` is the runaway the harness guards against
+  Machine spin;
+  spin.Load({b(0)});
+  spin.state.pc = CODE;
+  CHECK_EQ(spin.interpreter.Run(10000) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(spin.state.pc, CODE);
+
+  // A run that stops before its budget runs out ends with Stop, and one without a budget has none
+  StopHost stop;
+  Machine stopping;
+  stop.interpreter = &stopping.interpreter;
+  stopping.Load({li(3, 5), SC, li(3, 6)});
+  stopping.state.pc = CODE;
+  CHECK_EQ(stopping.interpreter.Run(stop, 100) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(stopping.state.gpr[3], 5u);
+  stopping.state.pc = CODE;
+  CHECK_EQ(stopping.interpreter.Run(stop) == PowerPC::RunEnd::Stop, true);
+
+  // The sc counts as an instruction: with a host that does not stop on it, a budget of 2 ends
+  // after the sc, before the instruction that follows it
+  Machine counting;
+  counting.Load({li(3, 1), SC, li(4, 2), li(5, 3)});
+  counting.state.pc = CODE;
+  CHECK_EQ(counting.interpreter.Run(2) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(counting.host.syscalls, 1);
+  CHECK_EQ(counting.state.pc, CODE + 8);
+  CHECK_EQ(counting.state.gpr[4], 0u);
+}
+
+// A nested run with a budget of its own, started from the host's system call on the same state
+class NestingHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    const u32 pc = ppc_state.pc, npc = ppc_state.npc;
+    before = ppc_state.downcount;
+    ppc_state.pc = CODE + 0x100;  // b .
+    nested_end = interpreter->Run(*this, 5);
+    after = ppc_state.downcount;
+    ppc_state.pc = pc;
+    ppc_state.npc = npc;
+  }
+  void Exception(PowerPC::PowerPCState& ppc_state) override { interpreter->Stop(); }
+  u64 TimeBase() override { return 0; }
+
+  Interpreter* interpreter = nullptr;
+  PowerPC::RunEnd nested_end = PowerPC::RunEnd::Stop;
+  int before = 0;
+  int after = 0;
+};
+
+void TestNestedBudget()
+{
+  Machine m;
+  NestingHost host;
+  host.interpreter = &m.interpreter;
+  m.Load({li(3, 1), SC, li(4, 2)});  // the zero after them is an illegal instruction
+  m.mmu.Write<u32>(b(0), CODE + 0x100);
+  m.state.pc = CODE;
+  CHECK_EQ(m.interpreter.Run(host, 10) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.nested_end == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(host.after, host.before);
+  CHECK_EQ(host.before, 8);  // the outer run has taken li and sc
+  CHECK_EQ(m.state.gpr[4], 2u);
+}
+
+// What a forked child that ran a function did: the signal that ended it (0 if it exited) and what
+// it wrote to stderr
+struct ChildResult
+{
+  int signal = 0;
+  std::string output;
+};
+
+ChildResult RunInChild(void (*function)())
+{
+  int pipe_fds[2];
+  CHECK_EQ(pipe(pipe_fds), 0);
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    const rlimit no_core = {0, 0};
+    setrlimit(RLIMIT_CORE, &no_core);
+    dup2(pipe_fds[1], STDERR_FILENO);
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    function();
+    _exit(0);
+  }
+  close(pipe_fds[1]);
+  ChildResult result;
+  char buffer[256];
+  ssize_t count;
+  while ((count = read(pipe_fds[0], buffer, sizeof(buffer))) > 0)
+    result.output.append(buffer, size_t(count));
+  close(pipe_fds[0]);
+  int status = 0;
+  CHECK_EQ(waitpid(pid, &status, 0), pid);
+  result.signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+  return result;
+}
+
+void TestCoreSelection()
+{
+  using PowerPC::CoreType;
+  unsetenv("DARLING_PPC_CORE");
+  CHECK_EQ(PowerPC::SelectCore() == PowerPC::DEFAULT_CORE, true);
+  setenv("DARLING_PPC_CORE", "interpreter", 1);
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::Interpreter, true);
+  setenv("DARLING_PPC_CORE", "cached", 1);
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::CachedInterpreter, true);
+  setenv("DARLING_PPC_CORE", "jit", 1);
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::JIT, true);
+
+  // An unknown name, even an empty one or another case, aborts and names the variable and value
+  for (const char* name : {"bogus", "", "JIT"})
+  {
+    setenv("DARLING_PPC_CORE", name, 1);
+    const ChildResult result = RunInChild([] { PowerPC::SelectCore(); });
+    CHECK_EQ(result.signal, SIGABRT);
+    CHECK_EQ(result.output.find("DARLING_PPC_CORE=\"" + std::string(name) + "\"") != std::string::npos,
+             true);
+  }
+  unsetenv("DARLING_PPC_CORE");
+}
+
+// A CPUContext makes a panic alert fatal. This runs before TestCPUContext, which makes one in this
+// process, so the first child still has the alerts off.
+void TestPanicAbortsWithContext()
+{
+  const ChildResult without = RunInChild([] { PanicAlertFmt("a panic without a context"); });
+  CHECK_EQ(without.signal, 0);
+  const ChildResult with = RunInChild([] {
+    PowerPC::CPUContext context(0);
+    PanicAlertFmt("a panic with a context");
+  });
+  CHECK_EQ(with.signal, SIGABRT);
+}
+
 }  // namespace
 
 int main()
@@ -760,6 +942,7 @@ int main()
       {"Branches", TestBranches},
       {"SystemCall", TestSystemCall},
       {"SystemCallLevel", TestSystemCallLevel},
+      {"SystemCallState", TestSystemCallState},
       {"UnknownInstruction", TestUnknownInstruction},
       {"PrivilegedInstructions", TestPrivilegedInstructions},
       {"Trap", TestTrap},
@@ -774,6 +957,10 @@ int main()
       {"HostFault", TestHostFault},
       {"NestedRun", TestNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
+      {"InstructionBudget", TestInstructionBudget},
+      {"NestedBudget", TestNestedBudget},
+      {"CoreSelection", TestCoreSelection},
+      {"PanicAbortsWithContext", TestPanicAbortsWithContext},
       {"CPUContext", TestCPUContext},
   };
   for (const auto& [name, test] : tests)

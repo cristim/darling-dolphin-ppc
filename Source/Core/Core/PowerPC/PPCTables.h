@@ -68,6 +68,9 @@ enum InstructionFlags : u64
   FL_SET_CRx = FL_SET_CR0 | FL_SET_CR1 | FL_SET_CRn | FL_SET_ALL_CR,
   FL_READ_CRx = FL_READ_CRn | FL_READ_CR_BI | FL_READ_ALL_CR,
   FL_SET_MSR = (1ull << 39),
+  // Raises the privileged-instruction exception in user mode, so the JITs run it through the
+  // interpreter.
+  FL_PRIVILEGED = (1ull << 40),
 };
 
 enum class OpType
@@ -85,9 +88,6 @@ enum class OpType
   StoreFP,
   DoubleFP,
   SingleFP,
-  LoadPS,
-  StorePS,
-  PS,
   DataCache,
   InstructionCache,
   Branch,
