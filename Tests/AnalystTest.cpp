@@ -22,6 +22,7 @@
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "PPCEncoding.h"
 
 namespace
 {
@@ -146,23 +147,6 @@ void TestTryReadInstruction()
   CHECK_EQ(result.valid, true);
 }
 
-constexpr u32 addi(u32 d, u32 a, u32 imm)
-{
-  return 14u << 26 | d << 21 | a << 16 | (imm & 0xffff);
-}
-constexpr u32 cmpwi(u32 a, u32 imm)
-{
-  return 11u << 26 | a << 16 | (imm & 0xffff);
-}
-// bc BO, BI, target: `displacement` is in bytes from the branch
-constexpr u32 bc(u32 bo, u32 bi, s32 displacement)
-{
-  return 16u << 26 | bo << 21 | bi << 16 | (u32(displacement) & 0xfffc);
-}
-constexpr u32 b(s32 displacement)
-{
-  return 18u << 26 | (u32(displacement) & 0x3fffffc);
-}
 constexpr u32 BEQ_BO = 12;
 constexpr u32 CR0_EQ = 2;
 
@@ -219,7 +203,7 @@ void TestBranchesIntoUnmappedPage()
   constexpr u32 START = 0x100;
   constexpr u32 CONDITIONAL_TARGET = BLOCK + 0x40;
   constexpr u32 FOLLOWED_TARGET = BLOCK + 0x80;
-  mmu.Write<u32>(cmpwi(3, 0), START);
+  mmu.Write<u32>(cmpwi(0, 3, 0), START);
   mmu.Write<u32>(bc(BEQ_BO, CR0_EQ, CONDITIONAL_TARGET - (START + 4)), START + 4);
   mmu.Write<u32>(b(FOLLOWED_TARGET - (START + 8)), START + 8);
 
