@@ -13,6 +13,9 @@
 
 #include "Common/CommonTypes.h"
 
+// Where DiffTest puts the first instruction of a stream
+constexpr u32 CODE_ADDRESS = 0x10001000;
+
 struct GenOptions
 {
   u32 reuse_percent = 50;  // chance that a register operand is one written a moment ago
@@ -41,3 +44,4 @@ struct Group
 };
 
 extern const Group INT_GROUP;  // G1: integer ALU, compare, XER, rotate and shift
+extern const Group BRANCH_GROUP;  // G2: branches, CR logical operations, mfcr, mtcrf, mcrf, mcrxr
