@@ -3,14 +3,11 @@
 
 #include "Core/PowerPC/Jit64Common/EmuCodeBlock.h"
 
-#include <functional>
-
 #include "Common/Assert.h"
 #include "Common/CPUDetect.h"
 #include "Common/FloatUtils.h"
 #include "Common/Intrinsics.h"
 #include "Common/Swap.h"
-#include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Jit64/Jit.h"
@@ -210,118 +207,6 @@ bool EmuCodeBlock::UnsafeLoadToReg(X64Reg reg_value, OpArg opAddress, int access
   return offsetAddedToAddress;
 }
 
-// Visitor that generates code to read a MMIO value.
-template <typename T>
-class MMIOReadCodeGenerator : public MMIO::ReadHandlingMethodVisitor<T>
-{
-public:
-  MMIOReadCodeGenerator(Core::System* system, Gen::X64CodeBlock* code, BitSet32 registers_in_use,
-                        Gen::X64Reg dst_reg, u32 address, bool sign_extend)
-      : m_system(system), m_code(code), m_registers_in_use(registers_in_use), m_dst_reg(dst_reg),
-        m_address(address), m_sign_extend(sign_extend)
-  {
-  }
-
-  void VisitConstant(T value) override { LoadConstantToReg(8 * sizeof(T), value); }
-  void VisitDirect(const T* addr, u32 mask) override
-  {
-    LoadAddrMaskToReg(8 * sizeof(T), addr, mask);
-  }
-  void VisitComplex(const std::function<T(Core::System&, u32)>* lambda) override
-  {
-    CallLambda(8 * sizeof(T), lambda);
-  }
-
-private:
-  // Generates code to load a constant to the destination register. In
-  // practice it would be better to avoid using a register for this, but it
-  // would require refactoring a lot of JIT code.
-  void LoadConstantToReg(int sbits, u32 value)
-  {
-    if (m_sign_extend)
-    {
-      u32 sign = !!(value & (1 << (sbits - 1)));
-      value |= sign * ((0xFFFFFFFF >> sbits) << sbits);
-    }
-    m_code->MOV(32, R(m_dst_reg), Gen::Imm32(value));
-  }
-
-  // Generate the proper MOV instruction depending on whether the read should
-  // be sign extended or zero extended.
-  void MoveOpArgToReg(int sbits, const Gen::OpArg& arg)
-  {
-    if (m_sign_extend)
-      m_code->MOVSX(32, sbits, m_dst_reg, arg);
-    else
-      m_code->MOVZX(32, sbits, m_dst_reg, arg);
-  }
-
-  void LoadAddrMaskToReg(int sbits, const void* ptr, u32 mask)
-  {
-    m_code->MOV(64, R(RSCRATCH), ImmPtr(ptr));
-    // If we do not need to mask, we can do the sign extend while loading
-    // from memory. If masking is required, we have to first zero extend,
-    // then mask, then sign extend if needed (1 instr vs. 2/3).
-    u32 all_ones = (1ULL << sbits) - 1;
-    if ((all_ones & mask) == all_ones)
-    {
-      MoveOpArgToReg(sbits, MatR(RSCRATCH));
-    }
-    else
-    {
-      m_code->MOVZX(32, sbits, m_dst_reg, MatR(RSCRATCH));
-      m_code->AND(32, R(m_dst_reg), Imm32(mask));
-      if (m_sign_extend)
-        m_code->MOVSX(32, sbits, m_dst_reg, R(m_dst_reg));
-    }
-  }
-
-  void CallLambda(int sbits, const std::function<T(Core::System&, u32)>* lambda)
-  {
-    m_code->ABI_PushRegistersAndAdjustStack(m_registers_in_use, 0);
-    m_code->ABI_CallLambdaPC(lambda, m_system, m_address);
-    m_code->ABI_PopRegistersAndAdjustStack(m_registers_in_use, 0);
-    MoveOpArgToReg(sbits, R(ABI_RETURN));
-  }
-
-  Core::System* m_system;
-  Gen::X64CodeBlock* m_code;
-  BitSet32 m_registers_in_use;
-  Gen::X64Reg m_dst_reg;
-  u32 m_address;
-  bool m_sign_extend;
-};
-
-void EmuCodeBlock::MMIOLoadToReg(MMIO::Mapping* mmio, Gen::X64Reg reg_value,
-                                 BitSet32 registers_in_use, u32 address, int access_size,
-                                 bool sign_extend)
-{
-  switch (access_size)
-  {
-  case 8:
-  {
-    MMIOReadCodeGenerator<u8> gen(&m_jit.m_system, this, registers_in_use, reg_value, address,
-                                  sign_extend);
-    mmio->GetHandlerForRead<u8>(address).Visit(gen);
-    break;
-  }
-  case 16:
-  {
-    MMIOReadCodeGenerator<u16> gen(&m_jit.m_system, this, registers_in_use, reg_value, address,
-                                   sign_extend);
-    mmio->GetHandlerForRead<u16>(address).Visit(gen);
-    break;
-  }
-  case 32:
-  {
-    MMIOReadCodeGenerator<u32> gen(&m_jit.m_system, this, registers_in_use, reg_value, address,
-                                   sign_extend);
-    mmio->GetHandlerForRead<u32>(address).Visit(gen);
-    break;
-  }
-  }
-}
-
 void EmuCodeBlock::SafeLoadToReg(X64Reg reg_value, const Gen::OpArg& opAddress, int accessSize,
                                  s32 offset, BitSet32 registersInUse, bool signExtend, int flags)
 {
@@ -451,16 +336,6 @@ void EmuCodeBlock::SafeLoadToRegImmediate(X64Reg reg_value, u32 address, int acc
   if (m_jit.jo.fastmem_arena && m_jit.m_mmu.IsOptimizableRAMAddress(address, accessSize))
   {
     UnsafeLoadToReg(reg_value, Imm32(address), accessSize, 0, signExtend);
-    return;
-  }
-
-  // If the address maps to an MMIO register, inline MMIO read code.
-  u32 mmioAddress = m_jit.m_mmu.IsOptimizableMMIOAccess(address, accessSize);
-  if (accessSize != 64 && mmioAddress)
-  {
-    auto& memory = m_jit.m_system.GetMemory();
-    MMIOLoadToReg(memory.GetMMIOMapping(), reg_value, registersInUse, mmioAddress, accessSize,
-                  signExtend);
     return;
   }
 
