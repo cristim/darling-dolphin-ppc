@@ -95,6 +95,8 @@ constexpr u32 addi(u32 rd, u32 ra, s32 simm) { return D(14, rd, ra, simm); }
 constexpr u32 addis(u32 rd, u32 ra, s32 simm) { return D(15, rd, ra, simm); }
 constexpr u32 li(u32 rd, s32 simm) { return addi(rd, 0, simm); }
 constexpr u32 add(u32 rd, u32 ra, u32 rb) { return X(266, rd, ra, rb); }
+constexpr u32 divw(u32 rd, u32 ra, u32 rb) { return X(491, rd, ra, rb); }
+constexpr u32 ori(u32 ra, u32 rs, u32 uimm) { return D(24, rs, ra, s32(uimm)); }
 constexpr u32 mfcr(u32 rd) { return X(19, rd, 0, 0); }
 constexpr u32 cmpwi(u32 crf, u32 ra, s32 simm) { return D(11, crf << 2, ra, simm); }
 constexpr u32 cmplwi(u32 crf, u32 ra, u32 uimm) { return D(10, crf << 2, ra, s32(uimm)); }
@@ -325,6 +327,75 @@ void TestUnsignedDivideOverflow()
     m.Run({addis(3, 0, -0x8000), li(4, divisor), X(971, 5, 3, 4)});
     CHECK_EQ(m.state.gpr[5], divisor ? 0x80000000u : 0u);
     CHECK_EQ(m.state.xer_so_ov, divisor ? 0u : 3u);
+  }
+}
+
+// What the architecture leaves undefined for a zero divisor and INT_MIN / -1 is the interpreter's
+// result
+s32 DivideWord(s32 a, s32 b)
+{
+  return b == 0 || (a == INT32_MIN && b == -1) ? (a < 0 ? -1 : 0) : a / b;
+}
+
+// The quotient of divw by a constant, for the multipliers that JitArm64 picks the sequence from
+void TestDivideByConstant()
+{
+  const s32 divisors[] = {1,    -1,   2,    -2,        3,           -3,         5,   -5,
+                          -6,   7,    -7,   -100,      1000,        INT32_MAX,  -INT32_MAX,
+                          INT32_MIN, s32(0x80010000), -1073741823};
+  for (const s32 divisor : divisors)
+  {
+    Machine m;
+    const std::vector<u32> code = {addis(5, 0, s32(s16(u32(divisor) >> 16))), ori(5, 5, u32(divisor) & 0xffff),
+                                   divw(6, 8, 5)};
+    for (const s32 dividend : {0, 1, -1, 100, -100, INT32_MAX, INT32_MIN, INT32_MIN + 1, divisor,
+                               divisor + 1, divisor - 1})
+    {
+      m.state.gpr[8] = u32(dividend);
+      m.Run(code);
+      CHECK_EQ(m.state.gpr[6], u32(DivideWord(dividend, divisor)));
+    }
+  }
+}
+
+// A carry that an instruction leaves in the host flags survives the divide that follows it
+void TestCarryAcrossDivide()
+{
+  for (const s32 divisor : {-1, 4, 7, -7})
+  {
+    Machine m;
+    m.state.gpr[9] = 5;
+    m.state.gpr[30] = 0x80000000;
+    m.Run({D(8, 31, 9, -21785), li(18, divisor), divw(18, 30, 18)});
+    CHECK_EQ(m.state.gpr[18], u32(DivideWord(INT32_MIN, divisor)));
+    CHECK_EQ(m.state.xer_ca, 1u);
+  }
+}
+
+// A constant dividend that is only loaded on the path that divides is still there after a zero
+// divisor
+void TestConstantDividend()
+{
+  Machine m;
+  m.Run({addis(11, 0, -0x8000), li(30, 0), X(491, 7, 11, 30, true), divw(9, 7, 18),
+         X(24, 7, 16, 8, true)});
+  CHECK_EQ(m.state.gpr[7], 0xffffffffu);
+  CHECK_EQ(m.state.gpr[9], 0xffffffffu);
+  CHECK_EQ(m.state.gpr[16], 0xffffffffu);
+}
+
+// addme and subfme have no rB: its field, 0, is not a read of r0
+void TestMinusOneForms()
+{
+  for (const u32 xo : {234u, 232u})
+  {
+    Machine m;
+    m.state.gpr[3] = 1;
+    m.state.gpr[4] = 2;
+    m.state.gpr[5] = 7;
+    m.Run({add(0, 3, 4), X(xo, 0, 5, 0)});
+    CHECK_EQ(m.state.gpr[0], xo == 234 ? 6u : 0xfffffff7u);
+    CHECK_EQ(m.state.xer_ca, 1u);
   }
 }
 
@@ -1624,6 +1695,10 @@ int main()
       {"IntegerArithmetic", TestIntegerArithmetic},
       {"SummaryOverflowInCR", TestSummaryOverflowInCR},
       {"UnsignedDivideOverflow", TestUnsignedDivideOverflow},
+      {"DivideByConstant", TestDivideByConstant},
+      {"CarryAcrossDivide", TestCarryAcrossDivide},
+      {"ConstantDividend", TestConstantDividend},
+      {"MinusOneForms", TestMinusOneForms},
       {"BigEndianMemory", TestBigEndianMemory},
       {"Branches", TestBranches},
       {"SystemCall", TestSystemCall},

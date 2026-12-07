@@ -1243,7 +1243,8 @@ void JitArm64::subfex(UGeckoInstruction inst)
   }
   else
   {
-    gpr.BindToRegister(d, d == a || d == b);
+    // The me forms have no rB, and its field is 0: it must not read r0
+    gpr.BindToRegister(d, d == a || (!mex && d == b));
     {
       Arm64GPRCache::ScopedARM64Reg RB;
       if (mex)
@@ -1536,7 +1537,8 @@ void JitArm64::addex(UGeckoInstruction inst)
   }
   else
   {
-    gpr.BindToRegister(d, d == a || d == b);
+    // The me forms have no rB, and its field is 0: it must not read r0
+    gpr.BindToRegister(d, d == a || (!mex && d == b));
     {
       Arm64GPRCache::ScopedARM64Reg RB;
       if (mex)
@@ -1662,6 +1664,9 @@ void JitArm64::divwx(UGeckoInstruction inst)
 
   int a = inst.RA, b = inst.RB, d = inst.RD;
 
+  // The comparisons below clobber a carry kept in the host flags
+  FlushCarry();
+
   if (gpr.IsImm(a, 0))
   {
     // Zero divided by anything is always zero
@@ -1675,6 +1680,8 @@ void JitArm64::divwx(UGeckoInstruction inst)
 
     gpr.BindToRegister(d, d == a || d == b);
 
+    // R(a) loads the constant, which must not happen only on a branch
+    ARM64Reg RA = gpr.R(a);
     ARM64Reg RB = gpr.R(b);
     ARM64Reg RD = gpr.R(d);
 
@@ -1685,7 +1692,7 @@ void JitArm64::divwx(UGeckoInstruction inst)
       CMN(RB, 1);
       overflow2 = B(CC_EQ);
     }
-    SDIV(RD, gpr.R(a), RB);
+    SDIV(RD, RA, RB);
     FixupBranch done = B();
 
     SetJumpTarget(overflow1);
@@ -1777,10 +1784,12 @@ void JitArm64::divwx(UGeckoInstruction inst)
       }
       else if (divisor < 0 && m.multiplier > 0)
       {
+        // n / |divisor| with the multiplier of |divisor|, which MNEG makes of this one, then negated
         MNEG(XD, XA, XB);
-        ADD(XA, XD, XA, ArithOption(XA, ShiftType::LSR, 32));
+        ADD(XA, XA, XD, ArithOption(XD, ShiftType::LSR, 32));
         LSR(RD, WA, 31);
         ADD(RD, RD, WA, ArithOption(WA, ShiftType::ASR, m.shift));
+        NEG(RD, RD);
       }
       else if (m.multiplier > 0)
       {
@@ -1802,8 +1811,6 @@ void JitArm64::divwx(UGeckoInstruction inst)
   }
   else
   {
-    FlushCarry();
-
     gpr.BindToRegister(d, d == a || d == b);
 
     ARM64Reg RA = gpr.R(a);

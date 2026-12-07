@@ -17,12 +17,20 @@ struct JitArm64OpTemplate
   JitArm64::Instruction fn;
 };
 
-constexpr std::array<JitArm64OpTemplate, 8> s_primary_table{{
+constexpr std::array<JitArm64OpTemplate, 14> s_primary_table{{
     {19, &JitArm64::DynaRunTable19},  // RunTable19
     {31, &JitArm64::DynaRunTable31},  // RunTable31
     {59, &JitArm64::DynaRunTable59},  // RunTable59
     {63, &JitArm64::DynaRunTable63},  // RunTable63
     {17, &JitArm64::sc},  // sc
+
+    {7, &JitArm64::mulli},   // mulli
+    {8, &JitArm64::subfic},  // subfic
+    {12, &JitArm64::addic},  // addic
+    {13, &JitArm64::addic},  // addic_rc
+    {14, &JitArm64::addix},  // addi
+    {15, &JitArm64::addix},  // addis
+
     {32, &JitArm64::lXX},  // lwz
     {33, &JitArm64::lXX},  // lwzu
     {36, &JitArm64::stX},  // stw
@@ -30,7 +38,38 @@ constexpr std::array<JitArm64OpTemplate, 8> s_primary_table{{
 
 constexpr std::array<JitArm64OpTemplate, 0> s_table19{};
 
-constexpr std::array<JitArm64OpTemplate, 1> s_table31{{
+constexpr std::array<JitArm64OpTemplate, 31> s_table31{{
+    {266, &JitArm64::addx},     // addx
+    {778, &JitArm64::addx},     // addox
+    {10, &JitArm64::addcx},     // addcx
+    {522, &JitArm64::addcx},    // addcox
+    {138, &JitArm64::addex},    // addex
+    {650, &JitArm64::addex},    // addeox
+    {234, &JitArm64::addex},    // addmex
+    {746, &JitArm64::addex},    // addmeox
+    {202, &JitArm64::addzex},   // addzex
+    {714, &JitArm64::addzex},   // addzeox
+    {491, &JitArm64::divwx},    // divwx
+    {1003, &JitArm64::divwx},   // divwox
+    {459, &JitArm64::divwux},   // divwux
+    {971, &JitArm64::divwux},   // divwuox
+    {75, &JitArm64::mulhwx},    // mulhwx
+    {11, &JitArm64::mulhwux},   // mulhwux
+    {235, &JitArm64::mullwx},   // mullwx
+    {747, &JitArm64::mullwx},   // mullwox
+    {104, &JitArm64::negx},     // negx
+    {616, &JitArm64::negx},     // negox
+    {40, &JitArm64::subfx},     // subfx
+    {552, &JitArm64::subfx},    // subfox
+    {8, &JitArm64::subfx},      // subfcx
+    {520, &JitArm64::subfx},    // subfcox
+    {136, &JitArm64::subfex},   // subfex
+    {648, &JitArm64::subfex},   // subfeox
+    {232, &JitArm64::subfex},   // subfmex
+    {744, &JitArm64::subfex},   // subfmeox
+    {200, &JitArm64::subfzex},  // subfzex
+    {712, &JitArm64::subfzex},  // subfzeox
+
     {982, &JitArm64::icbi},  // icbi
 }};
 
