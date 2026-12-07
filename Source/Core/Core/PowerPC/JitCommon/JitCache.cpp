@@ -15,14 +15,11 @@
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
-#include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
-
-using namespace Gen;
 
 bool JitBlock::OverlapsPhysicalRange(u32 address, u32 length) const
 {
@@ -43,8 +40,6 @@ bool JitBaseBlockCache::Init()
     return false;
   }
 
-  m_entry_points_ptr = nullptr;
-
   Clear();
 
   return true;
@@ -52,7 +47,6 @@ bool JitBaseBlockCache::Init()
 
 void JitBaseBlockCache::Shutdown()
 {
-  m_entry_points_arena.Release();
 }
 
 // This clears the JIT cache. It's called from JitCache.cpp when the JIT cache
@@ -71,20 +65,12 @@ void JitBaseBlockCache::Clear()
   block_range_map.clear();
 
   valid_block.Clear();
-
-  if (m_entry_points_ptr)
-    m_entry_points_arena.Clear();
 }
 
 bool JitBaseBlockCache::Reset()
 {
   Shutdown();
   return Init();
-}
-
-u8** JitBaseBlockCache::GetEntryPoints()
-{
-  return m_entry_points_ptr;
 }
 
 JitBlock** JitBaseBlockCache::GetFastBlockMapFallback()
@@ -94,8 +80,9 @@ JitBlock** JitBaseBlockCache::GetFastBlockMapFallback()
 
 JitBlock* JitBaseBlockCache::AllocateBlock(u32 em_address)
 {
-  const u32 physical_address = m_jit.m_mmu.JitCache_TranslateAddress(em_address).address;
-  JitBlock& b = block_map.emplace(physical_address, m_jit.IsProfilingEnabled())->second;
+  // Guest addresses are never translated: the physical address is the effective one.
+  const u32 physical_address = em_address;
+  JitBlock& b = block_map.emplace(physical_address, JitBlock{})->second;
   b.effectiveAddress = em_address;
   b.physicalAddress = physical_address;
   b.feature_flags = m_jit.m_ppc_state.feature_flags;
@@ -105,19 +92,10 @@ JitBlock* JitBaseBlockCache::AllocateBlock(u32 em_address)
 }
 
 void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
-                                      const PPCAnalyst::CodeBlock& code_block,
-                                      const PPCAnalyst::CodeBuffer& code_buffer)
+                                      const PPCAnalyst::CodeBlock& code_block)
 {
-  size_t index = FastLookupIndexForAddress(block.effectiveAddress, block.feature_flags);
-  if (m_entry_points_ptr)
-  {
-    m_entry_points_arena.EnsureMemoryPageWritable(index * sizeof(u8*));
-    m_entry_points_ptr[index] = block.normalEntry;
-  }
-  else
-  {
-    m_fast_block_map_fallback[index] = &block;
-  }
+  size_t index = FastLookupIndexForAddress(block.effectiveAddress);
+  m_fast_block_map_fallback[index] = &block;
   block.fast_block_map_index = index;
 
   block.physical_addresses = code_block.m_physical_addresses;
@@ -146,18 +124,7 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
 
 JitBlock* JitBaseBlockCache::GetBlockFromStartAddress(u32 addr, CPUEmuFeatureFlags feature_flags)
 {
-  u32 translated_addr = addr;
-  if (feature_flags & FEATURE_FLAG_MSR_IR)
-  {
-    auto translated = m_jit.m_mmu.JitCache_TranslateAddress(addr);
-    if (!translated.valid)
-    {
-      return nullptr;
-    }
-    translated_addr = translated.address;
-  }
-
-  auto iter = block_map.equal_range(translated_addr);
+  auto iter = block_map.equal_range(addr);
   for (; iter.first != iter.second; iter.first++)
   {
     JitBlock& b = iter.first->second;
@@ -171,27 +138,8 @@ JitBlock* JitBaseBlockCache::GetBlockFromStartAddress(u32 addr, CPUEmuFeatureFla
 const u8* JitBaseBlockCache::Dispatch()
 {
   const auto& ppc_state = m_jit.m_ppc_state;
-  if (m_entry_points_ptr)
-  {
-    u8* entry_point =
-        m_entry_points_ptr[FastLookupIndexForAddress(ppc_state.pc, ppc_state.feature_flags)];
-    if (entry_point)
-    {
-      return entry_point;
-    }
-    else
-    {
-      JitBlock* block = MoveBlockIntoFastCache(ppc_state.pc, ppc_state.feature_flags);
 
-      if (!block)
-        return nullptr;
-
-      return block->normalEntry;
-    }
-  }
-
-  JitBlock* block =
-      m_fast_block_map_fallback[FastLookupIndexForAddress(ppc_state.pc, ppc_state.feature_flags)];
+  JitBlock* block = m_fast_block_map_fallback[FastLookupIndexForAddress(ppc_state.pc)];
 
   if (!block || block->effectiveAddress != ppc_state.pc ||
       block->feature_flags != ppc_state.feature_flags)
@@ -208,38 +156,13 @@ const u8* JitBaseBlockCache::Dispatch()
 void JitBaseBlockCache::InvalidateICacheLine(u32 address)
 {
   const u32 cache_line_address = address & ~0x1f;
-  const auto translated = m_jit.m_mmu.JitCache_TranslateAddress(cache_line_address);
-  if (translated.valid)
-    InvalidateICacheInternal(translated.address, cache_line_address, 32, false);
+  InvalidateICacheInternal(cache_line_address, cache_line_address, 32, false);
 }
 
-void JitBaseBlockCache::InvalidateICache(u32 initial_address, u32 initial_length, bool forced)
+void JitBaseBlockCache::InvalidateICache(u32 address, u32 length, bool forced)
 {
-  u32 address = initial_address;
-  u32 length = initial_length;
-  while (length > 0)
-  {
-    const auto translated = m_jit.m_mmu.JitCache_TranslateAddress(address);
-
-    const bool address_from_bat = translated.valid && translated.translated && translated.from_bat;
-    const int shift = address_from_bat ? PowerPC::BAT_INDEX_SHIFT : PowerPC::HW_PAGE_INDEX_SHIFT;
-    const u32 mask = ~((1u << shift) - 1u);
-    const u32 first_address = address;
-    const u32 last_address = address + (length - 1u);
-    if ((first_address & mask) == (last_address & mask))
-    {
-      if (translated.valid)
-        InvalidateICacheInternal(translated.address, address, length, forced);
-      return;
-    }
-
-    const u32 end_of_page = (first_address + (1u << shift)) & mask;
-    const u32 length_this_page = end_of_page - first_address;
-    if (translated.valid)
-      InvalidateICacheInternal(translated.address, address, length_this_page, forced);
-    address = address + length_this_page;
-    length = length - length_this_page;
-  }
+  if (length > 0)
+    InvalidateICacheInternal(address, address, length, forced);
 }
 
 void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 address, u32 length,
@@ -435,20 +358,8 @@ void JitBaseBlockCache::UnlinkBlock(const JitBlock& block)
 
 void JitBaseBlockCache::DestroyBlock(JitBlock& block)
 {
-  if (m_entry_points_ptr)
-  {
-    if (m_entry_points_ptr[block.fast_block_map_index] == block.normalEntry)
-    {
-      m_entry_points_ptr[block.fast_block_map_index] = nullptr;
-    }
-  }
-  else
-  {
-    if (m_fast_block_map_fallback[block.fast_block_map_index] == &block)
-    {
-      m_fast_block_map_fallback[block.fast_block_map_index] = nullptr;
-    }
-  }
+  if (m_fast_block_map_fallback[block.fast_block_map_index] == &block)
+    m_fast_block_map_fallback[block.fast_block_map_index] = nullptr;
 
   UnlinkBlock(block);
 
@@ -475,45 +386,18 @@ JitBlock* JitBaseBlockCache::MoveBlockIntoFastCache(u32 addr, CPUEmuFeatureFlags
     return nullptr;
 
   // Drop old fast block map entry
-  if (m_entry_points_ptr)
-  {
-    if (m_entry_points_ptr[block->fast_block_map_index] == block->normalEntry)
-    {
-      m_entry_points_ptr[block->fast_block_map_index] = nullptr;
-    }
-  }
-  else
-  {
-    if (m_fast_block_map_fallback[block->fast_block_map_index] == block)
-    {
-      m_fast_block_map_fallback[block->fast_block_map_index] = nullptr;
-    }
-  }
+  if (m_fast_block_map_fallback[block->fast_block_map_index] == block)
+    m_fast_block_map_fallback[block->fast_block_map_index] = nullptr;
 
   // And create a new one
-  size_t index = FastLookupIndexForAddress(addr, feature_flags);
-  if (m_entry_points_ptr)
-  {
-    m_entry_points_arena.EnsureMemoryPageWritable(index * sizeof(u8*));
-    m_entry_points_ptr[index] = block->normalEntry;
-  }
-  else
-  {
-    m_fast_block_map_fallback[index] = block;
-  }
+  size_t index = FastLookupIndexForAddress(addr);
+  m_fast_block_map_fallback[index] = block;
   block->fast_block_map_index = index;
 
   return block;
 }
 
-size_t JitBaseBlockCache::FastLookupIndexForAddress(u32 address, u32 feature_flags)
+size_t JitBaseBlockCache::FastLookupIndexForAddress(u32 address)
 {
-  if (m_entry_points_ptr)
-  {
-    return (static_cast<size_t>(feature_flags) << 30) | (address >> 2);
-  }
-  else
-  {
-    return (address >> 2) & FAST_BLOCK_MAP_FALLBACK_MASK;
-  }
+  return (address >> 2) & FAST_BLOCK_MAP_FALLBACK_MASK;
 }

@@ -4,9 +4,20 @@
 cmake_minimum_required(VERSION 3.20)
 project(darling-dolphin-ppc CXX)
 
+find_package(fmt REQUIRED)
+
 set(DOLPHIN_PPC_SOURCES
+	Source/Core/Common/CommonFuncs.cpp
 	Source/Core/Common/FloatUtils.cpp
+	Source/Core/Common/LazyMemoryRegionBitSet.cpp
+	Source/Core/Common/Logging/LogStub.cpp
+	Source/Core/Common/MemArenaUnix.cpp
+	Source/Core/Common/MemoryUtil.cpp
+	Source/Core/Common/MsgHandler.cpp
+	Source/Core/Common/StringUtil.cpp
+	Source/Core/Common/Thread.cpp
 	Source/Core/Core/PowerPC/ConditionRegister.cpp
+	Source/Core/Core/PowerPC/CPUContext.cpp
 	Source/Core/Core/PowerPC/PowerPC.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_Branch.cpp
@@ -15,6 +26,8 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStore.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp
 	Source/Core/Core/PowerPC/Interpreter/Interpreter_Tables.cpp
+	Source/Core/Core/PowerPC/JitCommon/JitBase.cpp
+	Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
 )
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
@@ -35,10 +48,13 @@ set_target_properties(dolphin-ppc PROPERTIES
 )
 # A guest fmul and fadd each round; the compiler must not fuse them into one rounding.
 target_compile_options(dolphin-ppc PRIVATE -ffp-contract=off)
+target_link_libraries(dolphin-ppc PUBLIC fmt::fmt)
 target_include_directories(dolphin-ppc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Source/Core)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
 	# Dolphin's name for the host architecture
 	target_compile_definitions(dolphin-ppc PUBLIC _M_X86_64=1)
+elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+	target_compile_definitions(dolphin-ppc PUBLIC _M_ARM_64=1)
 endif()
 
 if (PROJECT_IS_TOP_LEVEL)

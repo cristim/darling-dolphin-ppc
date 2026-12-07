@@ -5,9 +5,11 @@
 // the reference core (the interpreter) and a core under test, and compares what a guest can see
 // when the stream ends. A new core plugs in with a Core subclass and one RunDiff call in main().
 //
-//   difftest [--seed S] [--streams N] [--max-len L] [--budget-ms MS] [--self-test]
+//   difftest [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L]
+//            [--budget-ms MS] [--self-test]
 //
-// A failure prints its seed; `difftest --seed <it> --streams 1 --max-len L` replays it. Guest
+// --group picks the instruction generator, and --edge runs the group's list of targeted cases
+// instead of random streams. A failure prints a replay line with its group and seed. Guest
 // memory is a 64 KiB window at a fixed low address with the guest's base at 0, as in Darling: a
 // stray guest address faults (DSI or ISI) instead of touching host memory.
 
@@ -29,6 +31,7 @@
 #include <sys/time.h>
 
 #include "Common/CommonTypes.h"
+#include "DiffGroups.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
@@ -290,7 +293,9 @@ u8* MapWindow()
 
 u32 PickU32(std::mt19937_64& rng)
 {
-  static constexpr u32 edges[] = {0, ~0u, 0x80000000u, 0x7fffffffu, 1, 0xffff, 0x8000};
+  static constexpr u32 edges[] = {0,      ~0u,        0x80000000u, 0x7fffffffu, 1,
+                                  0xffff, 0x8000,     0xffff8000u, 0xfffffffeu, 0x80000001u,
+                                  31,     32,         63,          0x10000};
   return rng() % 3 == 0 ? edges[rng() % std::size(edges)] : u32(rng());
 }
 
@@ -309,7 +314,7 @@ u64 PickDouble(std::mt19937_64& rng)
   }
 }
 
-void InitState(u64 seed, PowerPC::PowerPCState& state, PowerPC::MMU& mmu)
+void InitState(u64 seed, const Case& test_case, PowerPC::PowerPCState& state, PowerPC::MMU& mmu)
 {
   std::mt19937_64 rng(seed ^ 0x5851f42d4c957f2dull);
   for (u32& r : state.gpr)
@@ -334,12 +339,17 @@ void InitState(u64 seed, PowerPC::PowerPCState& state, PowerPC::MMU& mmu)
   state.pc = CODE;
   for (u32 i = 0; i < WINDOW_SIZE; i += 8)
     mmu.Write<u64>(rng(), WINDOW + i);
+  for (const auto& [reg, value] : test_case.gprs)
+    state.gpr[reg] = value;
+  if (test_case.preset_xer)
+  {
+    state.xer_ca = test_case.xer_ca;
+    state.xer_so_ov = test_case.xer_so_ov;
+  }
 }
 
-using Generator = u32 (*)(std::mt19937_64&);
-
 // Placeholder: only enough instruction kinds to exercise the harness
-u32 GeneratePlaceholder(std::mt19937_64& rng)
+u32 PlaceholderWord(std::mt19937_64& rng)
 {
   const u32 rd = rng() % 32, ra = rng() % 32, rb = rng() % 32, imm = rng() & 0xffff, rc = rng() & 1;
   switch (rng() % 5)
@@ -355,21 +365,68 @@ u32 GeneratePlaceholder(std::mt19937_64& rng)
   }
 }
 
-std::vector<u32> MakeStream(u64 seed, u32 max_len, Generator generator)
+std::vector<u32> GeneratePlaceholder(std::mt19937_64& rng, u32 length, const GenOptions&)
 {
-  std::mt19937_64 rng(seed);
-  std::vector<u32> stream(1 + rng() % max_len);
+  std::vector<u32> stream(length);
   for (u32& word : stream)
-    word = generator(rng);
+    word = PlaceholderWord(rng);
   return stream;
 }
 
-std::unique_ptr<Snapshot> RunStream(Core& core, u64 seed, const std::vector<u32>& stream)
+const Group PLACEHOLDER_GROUP = {"placeholder", GeneratePlaceholder, nullptr, true};
+const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP};
+constexpr const char* DEFAULT_GROUP = "int";
+
+const Group* FindGroup(const std::string& name)
+{
+  for (const Group* group : GROUPS)
+  {
+    if (name == group->name)
+      return group;
+  }
+  return nullptr;
+}
+
+// Where the cases of a run come from: random streams of a group, or its list of targeted cases
+struct CaseSource
+{
+  const Group& group;
+  GenOptions options;
+  u32 max_len;
+  const std::vector<Case>* edge_cases;  // null for random streams
+  u64 first_seed;
+
+  Case Get(u64 index, u64 seed) const
+  {
+    if (edge_cases)
+      return (*edge_cases)[index];
+    std::mt19937_64 rng(seed);
+    Case test_case;
+    test_case.stream = group.generate(rng, 1 + rng() % max_len, options);
+    return test_case;
+  }
+
+  std::string Replay(const Core& test, u64 seed) const
+  {
+    char line[256];
+    if (edge_cases)
+      std::snprintf(line, sizeof(line), "difftest %s--group %s --edge --seed 0x%llx",
+                    test.ReplayFlags(), group.name, ull(first_seed));
+    else
+      std::snprintf(line, sizeof(line),
+                    "difftest %s--group %s --reuse %u --seed 0x%llx --streams 1 --max-len %u",
+                    test.ReplayFlags(), group.name, options.reuse_percent, ull(seed), max_len);
+    return line;
+  }
+};
+
+std::unique_ptr<Snapshot> RunStream(Core& core, u64 seed, const Case& test_case)
 {
   PowerPC::PowerPCState state;
   PowerPC::MMU mmu(uintptr_t{0});
   StreamHost host(reinterpret_cast<const u8*>(WINDOW));
-  InitState(seed, state, mmu);
+  InitState(seed, test_case, state, mmu);
+  const auto& stream = test_case.stream;
   for (size_t i = 0; i < stream.size(); i++)
     mmu.Write<u32>(stream[i], CODE + u32(i) * 4);
   mmu.Write<u32>(SC, CODE + u32(stream.size()) * 4);
@@ -389,15 +446,19 @@ u64 Hash(const u8* bytes, size_t size)  // FNV-1a
   return hash;
 }
 
-void Report(const Core& test, u64 seed, u32 max_len, const std::vector<u32>& stream,
+void Report(const Core& test, const CaseSource& source, u64 seed, const Case& test_case,
             const Snapshot& expected, const Snapshot& actual)
 {
-  std::printf("MISMATCH: %s differs from the interpreter\n  seed: 0x%llx\n  replay: difftest %s--seed "
-              "0x%llx --streams 1 --max-len %u\n  stream:",
-              test.Name(), ull(seed), test.ReplayFlags(), ull(seed), max_len);
-  for (const u32 word : stream)
+  std::printf("MISMATCH: %s differs from the interpreter%s%s\n  replay: %s\n  stream:",
+              test.Name(), test_case.name.empty() ? "" : "\n  case: ", test_case.name.c_str(),
+              source.Replay(test, seed).c_str());
+  for (const u32 word : test_case.stream)
     std::printf(" %08x", word);
   std::printf("\n");
+  for (const auto& [reg, value] : test_case.gprs)
+    std::printf("  preset: r%u = 0x%08x\n", reg, value);
+  if (test_case.preset_xer)
+    std::printf("  preset: xer ca %u so/ov %u\n", test_case.xer_ca, test_case.xer_so_ov);
   const auto e = Values(expected), a = Values(actual);
   for (size_t i = 0; i < e.size(); i++)
   {
@@ -419,31 +480,42 @@ void Report(const Core& test, u64 seed, u32 max_len, const std::vector<u32>& str
 }
 
 // Returns how many streams differed, and prints the first `max_reports` of them
-u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, u32 max_len,
-            Generator generator, u64 max_reports)
+u64 RunDiff(Core& reference, Core& test, u64 first_seed, u64 streams, const CaseSource& source,
+            u64 max_reports)
 {
   u64 mismatches = 0;
   for (u64 i = 0; i < streams; i++)
   {
-    // Stream 0 uses first_seed itself, so `--seed <printed seed> --streams 1` replays a failure
+    // Random streams: stream 0 uses first_seed itself, so the replay line's `--seed S --streams 1`
+    // reruns a failure
     const u64 seed = first_seed + i * 0x9e3779b97f4a7c15ull;
-    const auto stream = MakeStream(seed, max_len, generator);
-    const auto expected = RunStream(reference, seed, stream);
-    const auto actual = RunStream(test, seed, stream);
+    const Case test_case = source.Get(i, seed);
+    const auto expected = RunStream(reference, seed, test_case);
+    const auto actual = RunStream(test, seed, test_case);
     const bool reference_timed_out = expected->outcome == u32(Outcome::Budget);
     const bool test_timed_out = actual->outcome == u32(Outcome::Budget);
+    // A group that claims its streams reach the sc has emitted what the interpreter rejects
+    const bool missed_sc = source.group.reaches_sc && expected->outcome != u32(Outcome::SystemCall);
     // A stream that hits the budget is not compared: where it stops is not deterministic
-    if (!reference_timed_out && !test_timed_out && Equal(*expected, *actual))
+    if (!missed_sc && !reference_timed_out && !test_timed_out && Equal(*expected, *actual))
       continue;
     if (mismatches++ >= max_reports)
       continue;
-    if (reference_timed_out || test_timed_out)
-      std::printf("FAIL: stream did not finish within the budget (%s)\n  seed: 0x%llx\n  replay: "
-                  "difftest --seed 0x%llx --streams 1 --max-len %u --budget-ms %u\n",
-                  reference_timed_out ? reference.Name() : test.Name(), ull(seed), ull(seed), max_len,
-                  g_budget_ms);
+    if (missed_sc)
+    {
+      std::printf("FAIL: the reference did not reach the stream's sc (outcome %u)\n"
+                  "  replay: %s\n  stream:",
+                  expected->outcome, source.Replay(reference, seed).c_str());
+      for (const u32 word : test_case.stream)
+        std::printf(" %08x", word);
+      std::printf("\n");
+    }
+    else if (reference_timed_out || test_timed_out)
+      std::printf("FAIL: stream did not finish within the budget (%s)\n  replay: %s --budget-ms %u\n",
+                  reference_timed_out ? reference.Name() : test.Name(),
+                  source.Replay(test, seed).c_str(), g_budget_ms);
     else
-      Report(test, seed, max_len, stream, *expected, *actual);
+      Report(test, source, seed, test_case, *expected, *actual);
   }
   return mismatches;
 }
@@ -458,10 +530,10 @@ bool CheckEndings()
   const u32 stw_r4 = (36u << 26) | (4 << 21) | (3 << 16) | 4;
   const u32 b_far = (18u << 26) | 0x1000000;
   const u32 b_self = (18u << 26);
-  const auto load = RunStream(core, 1, {lis_r3_8000, lwz_r4});
-  const auto store = RunStream(core, 1, {lis_r3_8000, stw_r4});
-  const auto fetch = RunStream(core, 1, {b_far});
-  const auto loop = RunStream(core, 1, {b_self});
+  const auto load = RunStream(core, 1, {"", {lis_r3_8000, lwz_r4}});
+  const auto store = RunStream(core, 1, {"", {lis_r3_8000, stw_r4}});
+  const auto fetch = RunStream(core, 1, {"", {b_far}});
+  const auto loop = RunStream(core, 1, {"", {b_self}});
   auto is = [](const Snapshot& s, u32 exceptions, u32 dar, u32 pc) {
     return s.outcome == u32(Outcome::Exception) && s.state.Exceptions == exceptions &&
            (exceptions != EXCEPTION_DSI || s.state.spr[SPR_DAR] == dar) && s.state.pc == pc;
@@ -493,17 +565,32 @@ u64 ParseNumber(const char* option, const char* text, u64 min, u64 max)
 int main(int argc, char** argv)
 {
   u64 seed = std::random_device{}() | u64(std::random_device{}()) << 32;
+  bool seed_given = false;
   u64 streams = 20000;
   u32 max_len = 64;
   bool self_test = false;
+  bool edge = false;
+  GenOptions options;
+  const Group* group = FindGroup(DEFAULT_GROUP);
   for (int i = 1; i < argc; i++)
   {
     const std::string arg = argv[i];
     const char* const value = i + 1 < argc ? argv[i + 1] : "";
     if (arg == "--self-test")
       self_test = true;
+    else if (arg == "--edge")
+      edge = true;
+    else if (arg == "--group")
+    {
+      group = FindGroup(value);
+      if (!group)
+        Die("unknown group", value);
+      i++;
+    }
+    else if (arg == "--reuse")
+      options.reuse_percent = u32(ParseNumber("--reuse", value, 0, 100)), i++;
     else if (arg == "--seed")
-      seed = ParseNumber("--seed", value, 0, UINT64_MAX), i++;
+      seed = ParseNumber("--seed", value, 0, UINT64_MAX), seed_given = true, i++;
     else if (arg == "--streams")
       streams = ParseNumber("--streams", value, 1, UINT64_MAX), i++;
     else if (arg == "--max-len")
@@ -511,16 +598,25 @@ int main(int argc, char** argv)
     else if (arg == "--budget-ms")
       g_budget_ms = u32(ParseNumber("--budget-ms", value, 1, 60000)), i++;
     else
-      Die("usage: difftest [--seed S] [--streams N] [--max-len L] [--budget-ms MS] [--self-test]");
+      Die("usage: difftest [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
+          "[--budget-ms MS] [--self-test]");
   }
+  if (edge && !group->edge_cases)
+    Die("the group has no edge cases", group->name);
+  if (edge && !seed_given)
+    seed = 0;  // the edge cases are a fixed list, and their state should be too
 
   Install(SIGSEGV, OnHostFault, SA_NODEFER);
   Install(SIGBUS, OnHostFault, SA_NODEFER);
   Install(SIGALRM, OnBudget, 0);
   MapWindow();
   InterpreterCore reference;
-  std::printf("difftest: seed 0x%llx, %llu streams of 1 to %u instructions%s\n", ull(seed),
-              ull(streams), max_len, self_test ? " (self-test)" : "");
+  const std::vector<Case> edge_cases = edge ? group->edge_cases() : std::vector<Case>();
+  if (edge)
+    streams = edge_cases.size();
+  const CaseSource source{*group, options, max_len, edge ? &edge_cases : nullptr, seed};
+  std::printf("difftest: group %s, seed 0x%llx, %llu %s%s\n", group->name, ull(seed), ull(streams),
+              edge ? "edge cases" : "streams", self_test ? " (self-test)" : "");
   if (!CheckEndings())
     return 1;
   if (self_test)
@@ -528,13 +624,15 @@ int main(int argc, char** argv)
     // The harness must catch a core corrupted in every stream, in every compared field in turn
     CorruptingCore corrupting;
     const u64 runs = std::max<u64>(streams, corrupting.targets.size());
-    const u64 detected = RunDiff(reference, corrupting, seed, runs, max_len, GeneratePlaceholder, 1);
+    if (edge && runs > streams)
+      Die("the self-test needs more cases than the edge list has");
+    const u64 detected = RunDiff(reference, corrupting, seed, runs, source, 1);
     std::printf("self-test: %llu of %llu corrupted streams detected, %zu fields corrupted in turn\n",
                 ull(detected), ull(runs), corrupting.targets.size());
     return detected == runs ? 0 : 1;
   }
   InterpreterCore interpreter;  // until another core exists, the interpreter is its own test
-  const u64 mismatches = RunDiff(reference, interpreter, seed, streams, max_len, GeneratePlaceholder, 5);
+  const u64 mismatches = RunDiff(reference, interpreter, seed, streams, source, 5);
   std::printf("%s: %llu of %llu streams differ\n", interpreter.Name(), ull(mismatches), ull(streams));
   return mismatches == 0 ? 0 : 1;
 }

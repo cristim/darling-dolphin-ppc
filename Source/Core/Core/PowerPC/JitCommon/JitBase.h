@@ -6,16 +6,13 @@
 #include <array>
 #include <cstddef>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
-#include "Common/Config/ConfigInfo.h"
 #include "Common/LazyMemoryRegionBitSet.h"
-#include "Common/x64Emitter.h"
-#include "Core/CPUThreadConfigCallback.h"
-#include "Core/ConfigManager.h"
 #include "Core/MachineContext.h"
 #include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/Gekko.h"
@@ -24,12 +21,9 @@
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
 
-namespace Core
-{
-class System;
-}  // namespace Core
 namespace PowerPC
 {
+class CPUContext;
 class MMU;
 struct PowerPCState;
 }  // namespace PowerPC
@@ -103,7 +97,6 @@ protected:
     // If this is set, a load or store already prepared a jump to the exception handler for us,
     // so just fixup that branch instead of testing for a DSI again.
     bool fixupExceptionHandler;
-    Gen::FixupBranch exceptionHandler;
 
     bool assumeNoPairedQuantize;
     BitSet8 constantGqrValid;
@@ -136,42 +129,38 @@ protected:
   PPCAnalyst::CodeBuffer m_code_buffer;
   PPCAnalyst::PPCAnalyzer analyzer;
 
-  CPUThreadConfigCallback::ConfigChangedCallbackID m_registered_config_callback_id;
-  bool bJITOff = false;
-  bool bJITLoadStoreOff = false;
-  bool bJITLoadStorelXzOff = false;
-  bool bJITLoadStorelwzOff = false;
-  bool bJITLoadStorelbzxOff = false;
-  bool bJITLoadStoreFloatingOff = false;
-  bool bJITLoadStorePairedOff = false;
-  bool bJITFloatingPointOff = false;
-  bool bJITIntegerOff = false;
-  bool bJITPairedOff = false;
-  bool bJITSystemRegistersOff = false;
-  bool bJITBranchOff = false;
-  bool bJITRegisterCacheOff = false;
-  bool m_enable_profiling = false;
-  bool m_enable_debugging = false;
-  bool m_enable_branch_following = false;
-  bool m_enable_float_exceptions = false;
-  bool m_enable_div_by_zero_exceptions = false;
-  bool m_low_dcbz_hack = false;
-  bool m_fprf = false;
-  bool m_accurate_nans = false;
-  bool m_accurate_fmadds = false;
-  bool m_fastmem_enabled = false;
-  bool m_page_table_fastmem_enabled = false;
-  bool m_accurate_cpu_cache_enabled = false;
+  // Upstream reads these from its configuration. Here they are fixed: nothing is configurable, and
+  // each accuracy setting is on, so the JITs match the interpreter.
+  static constexpr bool bJITOff = false;
+  static constexpr bool bJITLoadStoreOff = false;
+  static constexpr bool bJITLoadStorelXzOff = false;
+  static constexpr bool bJITLoadStorelwzOff = false;
+  static constexpr bool bJITLoadStorelbzxOff = false;
+  static constexpr bool bJITLoadStoreFloatingOff = false;
+  static constexpr bool bJITLoadStorePairedOff = false;
+  static constexpr bool bJITFloatingPointOff = false;
+  static constexpr bool bJITIntegerOff = false;
+  static constexpr bool bJITPairedOff = false;
+  static constexpr bool bJITSystemRegistersOff = false;
+  static constexpr bool bJITBranchOff = false;
+  static constexpr bool bJITRegisterCacheOff = false;
+  static constexpr bool bJITNoBlockCache = false;
+  static constexpr bool m_enable_branch_following = true;
+  static constexpr bool m_enable_float_exceptions = false;
+  static constexpr bool m_enable_div_by_zero_exceptions = false;
+  static constexpr bool m_low_dcbz_hack = false;
+  static constexpr bool m_fprf = true;
+  static constexpr bool m_accurate_nans = true;
+  static constexpr bool m_accurate_fmadds = true;
+  static constexpr bool m_fastmem_enabled = true;
+  static constexpr bool m_accurate_cpu_cache_enabled = false;
 
   bool m_enable_blr_optimization = false;
   bool m_cleanup_after_stackfault = false;
   u8* m_stack_guard = nullptr;
 
-  static const std::array<std::pair<bool JitBase::*, const Config::Info<bool>*>, 25> JIT_SETTINGS;
-
   [[nodiscard]] bool CheckValidity() const;
 
-  bool DoesConfigNeedRefresh() const;
   void RefreshConfig();
 
   void InitFastmemArena();
@@ -194,7 +183,7 @@ protected:
   bool ShouldHandleFPExceptionForInstruction(const PPCAnalyst::CodeOp* op) const;
 
 public:
-  explicit JitBase(Core::System& system);
+  explicit JitBase(PowerPC::CPUContext& context);
   JitBase(const JitBase&) = delete;
   JitBase(JitBase&&) = delete;
   JitBase& operator=(const JitBase&) = delete;
@@ -214,8 +203,6 @@ public:
 
   virtual const CommonAsmRoutinesBase* GetAsmRoutines() = 0;
 
-  virtual bool WantsPageTableMappings() const;
-
   virtual bool HandleFault(uintptr_t access_address, SContext* ctx) = 0;
   bool HandleStackFault();
 
@@ -225,9 +212,13 @@ public:
   JitOptions jo{};
   JitState js{};
 
-  Core::System& m_system;
+  PowerPC::CPUContext& m_context;
   PowerPC::PowerPCState& m_ppc_state;
   PowerPC::MMU& m_mmu;
+
+private:
+  // The thread this context runs on (plan section 3: one context per host thread).
+  const std::thread::id m_thread = std::this_thread::get_id();
 };
 
 void JitTrampoline(JitBase& jit, u32 em_address);

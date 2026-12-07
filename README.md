@@ -14,6 +14,8 @@ GPL-2.0-or-later (`LICENSES/GPL-2.0-or-later.txt`, see `COPYING`). The files tak
 headers; files added for Darling name their own copyright holder.
 Four of the Dolphin files (`Source/Core/Common/Align.h`, `BitSet.h`, `SmallVector.h` and `TypeUtils.h`) are CC0-1.0
 (`LICENSES/CC0-1.0.txt`).
+The JIT support taken from Dolphin is in `Source/Core/Common`, `Source/Core/Core/PowerPC/JitCommon`, `CachedInterpreter`,
+`PPCAnalyst.*` and `PPCTables.*`; `Tools/upstream-*.txt` list each file with its Dolphin blob.
 
 ## Use
 

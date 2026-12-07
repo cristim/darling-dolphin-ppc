@@ -5,12 +5,18 @@
 
 #include <array>
 #include <cstddef>
+#include <tuple>
 #include <type_traits>
 
 #include "Common/CommonTypes.h"
 
 #include "Core/PowerPC/ConditionRegister.h"
 #include "Core/PowerPC/Gekko.h"
+
+// The state's layout depends on _M_X86_64, which the build defines for x86_64 hosts
+#if defined(__x86_64__) && !defined(_M_X86_64)
+#error "_M_X86_64 must be defined when building for x86_64"
+#endif
 
 namespace PowerPC
 {
@@ -52,20 +58,41 @@ struct PairedSingle
 static_assert(std::is_standard_layout<PairedSingle>(), "PairedSingle must be standard layout");
 
 // This contains the entire user-mode state of the emulated PowerPC CPU.
+//
+// The layout is the one upstream's JITs address. To minimize code size on x86, as much useful stuff
+// as possible is in the first 256 bytes (above_fits_in_first_0x100); ps is larger than that by
+// itself, so it comes later there. On AArch64 pc and npc must be in the first 260 bytes, for LDP and
+// STP, and gpr and ps close to them.
 struct PowerPCState
 {
   u32 pc = 0;  // program counter
   u32 npc = 0;
 
+  // Storage for the stack pointer of the BLR optimization.
+  u8* stored_stack_pointer = nullptr;
+
   u32 gpr[32]{};  // General purpose registers. r1 = stack pointer.
+
+#ifndef _M_X86_64
+  // The floating-point registers. Only ps0 is used: paired singles are the Gekko's.
+  alignas(16) PairedSingle ps[32];
+#endif
 
   ConditionRegister cr{};
 
   UReg_MSR msr;      // machine state register
   UReg_FPSCR fpscr;  // floating point flags/status bits
 
+  CPUEmuFeatureFlags feature_flags{};
+
   // Exception management.
   u32 Exceptions = 0;
+
+  // The sc word that raised EXCEPTION_SYSCALL, whose LEV field the host looks at.
+  u32 syscall_inst = 0;
+
+  // Counts down as instructions run; JIT blocks subtract their cost from it.
+  int downcount = 0;
 
   // XER, reformatted into byte fields for easier access.
   u8 xer_ca = 0;
@@ -78,11 +105,19 @@ struct PowerPCState
   u32 reserve_value = 0;
   bool reserve = false;
 
+#ifdef _M_X86_64
+  // This member exists only for the purpose of an assertion that its offset <= 0x100.
+  std::tuple<> above_fits_in_first_0x100;
+
   // The floating-point registers. Only ps0 is used: paired singles are the Gekko's.
   alignas(16) PairedSingle ps[32];
+#endif
 
-  // special purpose registers
+  // special purpose registers. JitArm64 needs 64-bit alignment for SPR_TL.
   alignas(8) u32 spr[1024]{};
+
+  // The base of the guest's memory in the host's address space (MMU::GetBase()), for the JITs.
+  u8* mem_ptr = nullptr;
 
   void UpdateCR1()
   {
@@ -124,6 +159,15 @@ struct PowerPCState
   void UpdateFPRFDouble(double dvalue);
   void UpdateFPRFSingle(float fvalue);
 };
+
+// offsetof, which the JITs use, needs a standard-layout type
+static_assert(std::is_standard_layout_v<PowerPCState>, "PowerPCState must be standard layout");
+// Nested runs save and restore the whole state with memcpy
+static_assert(std::is_trivially_copyable_v<PowerPCState>, "PowerPCState must be trivially copyable");
+#ifdef _M_X86_64
+static_assert(offsetof(PowerPCState, above_fits_in_first_0x100) <= 0x100,
+              "top of PowerPCState too big");
+#endif
 
 // Easy register access macros.
 #define HID0(ppc_state) ((UReg_HID0&)(ppc_state).spr[SPR_HID0])

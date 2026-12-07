@@ -3,24 +3,19 @@
 
 #include "Core/PowerPC/JitCommon/JitBase.h"
 
-#include <algorithm>
-#include <array>
 #include <utility>
 
 #include "Common/Align.h"
 #include "Common/CommonTypes.h"
+#include "Common/Logging/Log.h"
 #include "Common/MemoryUtil.h"
+#include "Common/MsgHandler.h"
 #include "Common/Thread.h"
 
-#include "Core/CPUThreadConfigCallback.h"
-#include "Core/Config/MainSettings.h"
-#include "Core/ConfigManager.h"
-#include "Core/Core.h"
-#include "Core/HW/CPU.h"
+#include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -56,34 +51,6 @@
 // After resetting the stack to the top, we call _resetstkoflw() to restore
 // the guard page at the 256kb mark.
 
-const std::array<std::pair<bool JitBase::*, const Config::Info<bool>*>, 25> JitBase::JIT_SETTINGS{{
-    {&JitBase::bJITOff, &Config::MAIN_DEBUG_JIT_OFF},
-    {&JitBase::bJITLoadStoreOff, &Config::MAIN_DEBUG_JIT_LOAD_STORE_OFF},
-    {&JitBase::bJITLoadStorelXzOff, &Config::MAIN_DEBUG_JIT_LOAD_STORE_LXZ_OFF},
-    {&JitBase::bJITLoadStorelwzOff, &Config::MAIN_DEBUG_JIT_LOAD_STORE_LWZ_OFF},
-    {&JitBase::bJITLoadStorelbzxOff, &Config::MAIN_DEBUG_JIT_LOAD_STORE_LBZX_OFF},
-    {&JitBase::bJITLoadStoreFloatingOff, &Config::MAIN_DEBUG_JIT_LOAD_STORE_FLOATING_OFF},
-    {&JitBase::bJITLoadStorePairedOff, &Config::MAIN_DEBUG_JIT_LOAD_STORE_PAIRED_OFF},
-    {&JitBase::bJITFloatingPointOff, &Config::MAIN_DEBUG_JIT_FLOATING_POINT_OFF},
-    {&JitBase::bJITIntegerOff, &Config::MAIN_DEBUG_JIT_INTEGER_OFF},
-    {&JitBase::bJITPairedOff, &Config::MAIN_DEBUG_JIT_PAIRED_OFF},
-    {&JitBase::bJITSystemRegistersOff, &Config::MAIN_DEBUG_JIT_SYSTEM_REGISTERS_OFF},
-    {&JitBase::bJITBranchOff, &Config::MAIN_DEBUG_JIT_BRANCH_OFF},
-    {&JitBase::bJITRegisterCacheOff, &Config::MAIN_DEBUG_JIT_REGISTER_CACHE_OFF},
-    {&JitBase::m_enable_profiling, &Config::MAIN_DEBUG_JIT_ENABLE_PROFILING},
-    {&JitBase::m_enable_debugging, &Config::MAIN_ENABLE_DEBUGGING},
-    {&JitBase::m_enable_branch_following, &Config::MAIN_JIT_FOLLOW_BRANCH},
-    {&JitBase::m_enable_float_exceptions, &Config::MAIN_FLOAT_EXCEPTIONS},
-    {&JitBase::m_enable_div_by_zero_exceptions, &Config::MAIN_DIVIDE_BY_ZERO_EXCEPTIONS},
-    {&JitBase::m_low_dcbz_hack, &Config::MAIN_LOW_DCBZ_HACK},
-    {&JitBase::m_fprf, &Config::MAIN_FPRF},
-    {&JitBase::m_accurate_nans, &Config::MAIN_ACCURATE_NANS},
-    {&JitBase::m_accurate_fmadds, &Config::MAIN_ACCURATE_FMADDS},
-    {&JitBase::m_fastmem_enabled, &Config::MAIN_FASTMEM},
-    {&JitBase::m_page_table_fastmem_enabled, &Config::MAIN_PAGE_TABLE_FASTMEM},
-    {&JitBase::m_accurate_cpu_cache_enabled, &Config::MAIN_ACCURATE_CPU_CACHE},
-}};
-
 const u8* JitBase::Dispatch(JitBase& jit)
 {
   return jit.GetBlockCache()->Dispatch();
@@ -94,22 +61,14 @@ void JitTrampoline(JitBase& jit, u32 em_address)
   jit.Jit(em_address);
 }
 
-JitBase::JitBase(Core::System& system)
-    : m_code_buffer(code_buffer_size), m_system(system), m_ppc_state(system.GetPPCState()),
-      m_mmu(system.GetMMU()), m_branch_watch(system.GetPowerPC().GetBranchWatch()),
-      m_ppc_symbol_db(system.GetPPCSymbolDB())
+JitBase::JitBase(PowerPC::CPUContext& context)
+    : m_code_buffer(code_buffer_size), m_context(context), m_ppc_state(context.GetPPCState()),
+      m_mmu(context.GetMMU())
 {
-  m_registered_config_callback_id = CPUThreadConfigCallback::AddConfigChangedCallback([this] {
-    if (DoesConfigNeedRefresh())
-      ClearCache();
-  });
   // The JIT is responsible for calling RefreshConfig on Init and ClearCache
 }
 
-JitBase::~JitBase()
-{
-  CPUThreadConfigCallback::RemoveConfigChangedCallback(m_registered_config_callback_id);
-}
+JitBase::~JitBase() = default;
 
 bool JitBase::CheckValidity() const
 {
@@ -134,61 +93,29 @@ bool JitBase::CheckValidity() const
   return true;
 }
 
-bool JitBase::DoesConfigNeedRefresh() const
-{
-  return std::ranges::any_of(JIT_SETTINGS, [this](const auto& pair) {
-    return this->*pair.first != Config::Get(*pair.second);
-  });
-}
-
 void JitBase::RefreshConfig()
 {
-  const bool wanted_page_table_mappings = WantsPageTableMappings();
-
-  for (const auto& [member, config_info] : JIT_SETTINGS)
-    this->*member = Config::Get(*config_info);
-
-  if (m_accurate_cpu_cache_enabled)
-  {
-    m_fastmem_enabled = false;
-    // This hack is unneeded if the data cache is being emulated.
-    m_low_dcbz_hack = false;
-  }
-
   analyzer.SetBranchFollowingEnabled(m_enable_branch_following);
   analyzer.SetFloatExceptionsEnabled(m_enable_float_exceptions);
   analyzer.SetDivByZeroExceptionsEnabled(m_enable_div_by_zero_exceptions);
 
-  bool any_watchpoints = m_system.GetPowerPC().GetMemChecks().HasAny();
-  jo.fastmem = m_fastmem_enabled && jo.fastmem_arena && (m_ppc_state.msr.DR || !any_watchpoints) &&
-               EMM::IsExceptionHandlerSupported();
-  jo.memcheck = m_system.IsMMUMode() || m_system.IsPauseOnPanicMode() || any_watchpoints;
+  jo.fastmem = m_fastmem_enabled && jo.fastmem_arena;
+  // A guest access that faults must leave the block as a precise DSI (plan section 2).
+  jo.memcheck = true;
   jo.fp_exceptions = m_enable_float_exceptions;
   jo.div_by_zero_exceptions = m_enable_div_by_zero_exceptions;
-
-  if (wanted_page_table_mappings != WantsPageTableMappings())
-  {
-    // Mustn't call this if we're still initializing - it'll cause a crash
-    if (Core::IsRunning(m_system))
-      m_system.GetMMU().PageTableUpdated();
-  }
-}
-
-bool JitBase::WantsPageTableMappings() const
-{
-  return jo.fastmem && m_page_table_fastmem_enabled;
 }
 
 void JitBase::InitFastmemArena()
 {
-  auto& memory = m_system.GetMemory();
-  jo.fastmem_arena = Config::Get(Config::MAIN_FASTMEM_ARENA) && memory.InitFastmemArena();
+  // The guest's memory is the one flat mapping at the MMU's base (PowerPCState::mem_ptr).
+  jo.fastmem_arena = true;
 }
 
 void JitBase::InitBLROptimization()
 {
-  m_enable_blr_optimization =
-      jo.enableBlocklink && !IsDebuggingEnabled() && EMM::IsExceptionHandlerSupported();
+  // Off until B1 measures it: the host stack as a return stack does not survive nested runs.
+  m_enable_blr_optimization = false;
   m_cleanup_after_stackfault = false;
 }
 
@@ -263,7 +190,7 @@ bool JitBase::HandleStackFault()
   // the BLR optimization. If the fault was triggered from another thread, or
   // when BLR optimization isn't enabled then there is nothing we can do about the fault.
   // Return false so the regular stack overflow handler can trigger (which crashes)
-  if (!m_enable_blr_optimization || !Core::IsCPUThread())
+  if (!m_enable_blr_optimization || std::this_thread::get_id() != m_thread)
     return false;
 
   WARN_LOG_FMT(POWERPC, "BLR cache disabled due to excessive BL in the emulated program.");
@@ -298,7 +225,7 @@ void JitBase::CleanUpAfterStackFault()
 
 bool JitBase::CanMergeNextInstructions(int count) const
 {
-  if (m_system.GetCPU().IsStepping() || js.instructionsLeft < count)
+  if (js.instructionsLeft < count)
     return false;
   return true;
 }

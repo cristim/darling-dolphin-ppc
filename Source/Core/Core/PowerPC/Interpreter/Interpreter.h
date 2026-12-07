@@ -4,10 +4,10 @@
 #pragma once
 
 #include <array>
-#include <csetjmp>
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/RunFrame.h"
 
 namespace PowerPC
 {
@@ -20,6 +20,8 @@ struct PowerPCState;
 class Interpreter
 {
 public:
+  // The host is the one Run() uses, unless it is given another; SetHost sets it later.
+  Interpreter(PowerPC::PowerPCState& ppc_state, PowerPC::MMU& mmu);
   Interpreter(PowerPC::PowerPCState& ppc_state, PowerPC::MMU& mmu, PowerPC::Host& host);
   Interpreter(const Interpreter&) = delete;
   Interpreter(Interpreter&&) = delete;
@@ -31,9 +33,12 @@ public:
   void SingleStep();
 
   // Runs instructions until Stop() is called (by the host, from a system call or an exception).
+  // A host callback may call Run() again, on the same state or another: each run has its own
+  // frame, Stop() stops only the innermost run and a host fault goes to its guard.
   void Run();
+  void Run(PowerPC::Host& host);
+  // Stops the innermost run; outside a run it does nothing.
   void Stop();
-  bool IsStopped() const { return m_stop; }
 
   // For the host's SIGSEGV and SIGBUS handler, which has to be installed with SA_NODEFER. If the
   // calling thread is running guest code in Run() and `host_address` is in the guest's memory, the
@@ -42,7 +47,9 @@ public:
   // fault is the host's own.
   static bool HandleHostFault(const void* host_address);
 
-  PowerPC::Host& GetHost() const { return m_host; }
+  // The host of the innermost run, or the one set by the constructor or SetHost outside a run
+  PowerPC::Host& GetHost() const { return *m_frame->host; }
+  void SetHost(PowerPC::Host* host) { m_frame->host = host; }
 
   static void unknown_instruction(Interpreter& interpreter, UGeckoInstruction inst);
 
@@ -264,7 +271,6 @@ private:
   template <typename F>
   void CallHost(F&& f);
 
-
   // flag helper
   static void Helper_UpdateCR0(PowerPC::PowerPCState& ppc_state, u32 value);
 
@@ -288,17 +294,12 @@ private:
 
   void UpdatePC();
   void RaiseHostFault();
+  void RunFrameLoop(PowerPC::Host* host);
 
   PowerPC::PowerPCState& m_ppc_state;
   PowerPC::MMU& m_mmu;
-  PowerPC::Host& m_host;
 
-  UGeckoInstruction m_prev_inst{};
-  u32 m_last_pc = 0;
-  bool m_end_block = false;
-  bool m_stop = false;
-
-  // Where Run() goes on after a guest access faulted on the host, and the guest address
-  std::jmp_buf m_fault_return;
-  u32 m_fault_address = 0;
+  // The frame of the innermost Run(), or m_base_frame outside any run, where SingleStep works
+  PowerPC::RunFrame m_base_frame;
+  PowerPC::RunFrame* m_frame = &m_base_frame;
 };

@@ -19,6 +19,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
+#include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -28,6 +29,28 @@
 namespace
 {
 int s_failures = 0;
+
+// The layout the JITs address (upstream PowerPC.h). A field a JIT loads or stores with a sized
+// instruction has that size and alignment; on x86_64 the hot ones are within the first 0x100 bytes.
+#define OFFSET(member) offsetof(PowerPC::PowerPCState, member)
+static_assert(OFFSET(pc) + 8 <= 260, "LDP and STP of pc and npc reach 260 bytes");
+static_assert(OFFSET(gpr) + sizeof(PowerPC::PowerPCState::gpr) <= 260);
+static_assert(OFFSET(stored_stack_pointer) % alignof(u8*) == 0);
+static_assert(OFFSET(mem_ptr) % alignof(u8*) == 0);
+static_assert(sizeof(PowerPC::PowerPCState::feature_flags) == 4 && OFFSET(feature_flags) % 4 == 0);
+static_assert(sizeof(PowerPC::PowerPCState::downcount) == 4 && OFFSET(downcount) % 4 == 0);
+static_assert(sizeof(PowerPC::PowerPCState::syscall_inst) == 4 && OFFSET(syscall_inst) % 4 == 0);
+static_assert(OFFSET(spr) % 8 == 0, "JitArm64 loads TL and TU as one 64-bit word");
+static_assert(OFFSET(ps) % 16 == 0);
+#ifdef _M_X86_64
+static_assert(OFFSET(stored_stack_pointer) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(feature_flags) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(downcount) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(syscall_inst) < OFFSET(above_fits_in_first_0x100));
+static_assert(OFFSET(above_fits_in_first_0x100) <= 0x100);
+#else
+static_assert(OFFSET(ps) < 520, "AArch64 reaches ps with a scaled immediate");
+#endif
 
 #define CHECK_EQ(a, b)                                                                             \
   do                                                                                               \
@@ -555,6 +578,178 @@ void TestHostFault()
   munmap(memory, 3 * BLOCK);
 }
 
+// Guest memory with a hole, the way Darling's backend runs a nested guest: the first system call
+// runs a second guest on the same interpreter, on the same state that is saved and restored around
+// it, and stops only that run; the next one stops the outer run.
+class NestedHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    syscalls++;
+    if (syscalls == 1)
+    {
+      PowerPC::PowerPCState saved(ppc_state);
+      ppc_state.pc = NESTED_CODE;
+      depth++;
+      interpreter->Run();
+      depth--;
+      nested_r10 = ppc_state.gpr[10];
+      // Not copy-assignable (its bit fields are not); PowerPC.h asserts that memcpy is defined
+      std::memcpy(static_cast<void*>(&ppc_state), &saved, sizeof(saved));
+    }
+    else
+    {
+      interpreter->Stop();
+    }
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override
+  {
+    exceptions.push_back(ppc_state.Exceptions);
+    dars.push_back(ppc_state.spr[SPR_DAR]);
+    depths.push_back(depth);
+    ppc_state.Exceptions = 0;
+    ppc_state.npc = ppc_state.pc + 4;
+  }
+
+  u64 TimeBase() override { return 0; }
+
+  static constexpr u32 NESTED_CODE = 0x100;
+  static constexpr u32 BLOCK = 0x4000;  // li takes at most 0x7fff
+  Interpreter* interpreter = nullptr;
+  int syscalls = 0;
+  int depth = 0;
+  u32 nested_r10 = 0;
+  std::vector<u32> exceptions;
+  std::vector<u32> dars;
+  std::vector<int> depths;
+};
+
+// Runs `outer` from 0 and `nested` from NESTED_CODE, in memory whose second BLOCK is inaccessible
+void RunNested(NestedHost& host, const std::vector<u32>& outer, const std::vector<u32>& nested,
+               PowerPC::PowerPCState& state)
+{
+  constexpr u32 BLOCK = NestedHost::BLOCK;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  state.msr.PR = 1;
+  state.msr.FP = 1;
+  PowerPC::MMU mmu(memory);
+  Interpreter interpreter(state, mmu, host);
+  host.interpreter = &interpreter;
+  for (size_t i = 0; i < outer.size(); i++)
+    mmu.Write<u32>(outer[i], u32(i) * 4);
+  for (size_t i = 0; i < nested.size(); i++)
+    mmu.Write<u32>(nested[i], NestedHost::NESTED_CODE + u32(i) * 4);
+  state.pc = 0;
+  interpreter.Run();
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+  munmap(memory, 3 * BLOCK);
+}
+
+void TestNestedRun()
+{
+  NestedHost host;
+  PowerPC::PowerPCState state;
+  // The nested run's sc stops only that run. The outer run then executes another block (the one
+  // after its sc), and a second sc stops it with its own registers.
+  RunNested(host, {li(3, 5), SC, li(4, 7), addi(3, 3, 1), SC},
+            {li(10, 99), li(3, 1000), SC}, state);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.nested_r10, 99u);
+  CHECK_EQ(state.gpr[10], 0u);
+  CHECK_EQ(state.gpr[3], 6u);
+  CHECK_EQ(state.gpr[4], 7u);
+  CHECK_EQ(state.pc, 5u * 4);
+}
+
+void TestFaultAfterNestedRun()
+{
+  NestedHost host;
+  PowerPC::PowerPCState state;
+  constexpr u32 BLOCK = NestedHost::BLOCK;
+  state.gpr[6] = 0x55;
+  // A fault in the nested run is taken by its guard; after it returns, one in the outer run is
+  // taken by the outer guard, with its own DAR.
+  RunNested(host, {li(3, 5), SC, li(4, BLOCK), lwz(6, 8, 4), li(7, 9), SC},
+            {li(4, BLOCK), lwz(6, 0, 4), li(10, 99), SC}, state);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.exceptions.size(), size_t(2));
+  if (host.exceptions.size() == 2)
+  {
+    CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
+    CHECK_EQ(host.dars[0], BLOCK);
+    CHECK_EQ(host.depths[0], 1);
+    CHECK_EQ(host.exceptions[1], u32(EXCEPTION_DSI));
+    CHECK_EQ(host.dars[1], BLOCK + 8);
+    CHECK_EQ(host.depths[1], 0);
+  }
+  CHECK_EQ(host.nested_r10, 99u);
+  CHECK_EQ(state.gpr[6], 0x55u);
+  CHECK_EQ(state.gpr[7], 9u);
+  CHECK_EQ(state.pc, 6u * 4);
+}
+
+// A system call stops the run it is made in
+class StopHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { interpreter->Stop(); }
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  Interpreter* interpreter = nullptr;
+};
+
+void TestCPUContext()
+{
+  std::vector<u8> memory(MEMORY_SIZE);
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()));
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  CHECK_EQ(state.msr.PR, 1u);
+  CHECK_EQ(state.msr.FP, 1u);
+  CHECK_EQ(state.mem_ptr == memory.data(), true);
+  CHECK_EQ(context.GetMMU().GetBase(), reinterpret_cast<uintptr_t>(memory.data()));
+
+  // The host can be swapped between steps; Run(host) uses its own for that run only
+  TestHost first, second;
+  StopHost stop;
+  stop.interpreter = &context.GetInterpreter();
+  const std::vector<u32> code = {li(3, 1), SC, SC, li(4, 4), SC};
+  for (size_t i = 0; i < code.size(); i++)
+    context.GetMMU().Write<u32>(code[i], CODE + u32(i) * 4);
+  state.pc = CODE;
+  context.SetHost(&first);
+  context.GetInterpreter().SingleStep();
+  context.GetInterpreter().SingleStep();
+  CHECK_EQ(first.syscalls, 1);
+  context.SetHost(&second);
+  context.GetInterpreter().SingleStep();
+  CHECK_EQ(second.syscalls, 1);
+  context.GetInterpreter().Run(stop);
+  CHECK_EQ(&context.GetHost() == &second, true);
+  CHECK_EQ(state.gpr[3], 3u);
+  CHECK_EQ(state.gpr[4], 4u);
+  CHECK_EQ(first.syscalls, 1);
+  CHECK_EQ(second.syscalls, 1);
+}
+
 }  // namespace
 
 int main()
@@ -577,6 +772,9 @@ int main()
       {"SquareRoot", TestSquareRoot},
       {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
+      {"NestedRun", TestNestedRun},
+      {"FaultAfterNestedRun", TestFaultAfterNestedRun},
+      {"CPUContext", TestCPUContext},
   };
   for (const auto& [name, test] : tests)
   {
