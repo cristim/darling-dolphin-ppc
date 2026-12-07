@@ -278,6 +278,173 @@ std::vector<u32> GenerateLoadStore(std::mt19937_64& rng, u32 length, const GenOp
   return stream.words;
 }
 
+// The targeted cases. r3 is rA, r4 rB, and the other registers keep the random values the harness
+// gave them, so a register that a fault must leave alone is told from one that was written.
+constexpr u32 R_A = 3, R_B = 4;
+
+Case Targeted(std::string name, std::vector<u32> stream, u32 a, u32 b)
+{
+  Case c;
+  c.name = std::move(name);
+  c.stream = std::move(stream);
+  c.gprs = {{R_A, a}, {R_B, b}};
+  return c;
+}
+
+// An address inside the window and outside it, aligned and not, either side of the boundaries of
+// 4 KiB and 16 KiB pages and the edges of the window
+std::vector<u32> EdgeAddresses()
+{
+  std::vector<u32> eas;
+  for (u32 k = 0; k < 4; k++)
+    eas.push_back(DATA_ADDRESS + 0x100 + k);
+  for (const u32 boundary : {DATA_ADDRESS + 0x1000, DATA_ADDRESS + 0x4000})
+  {
+    for (u32 k = 0; k < 8; k++)
+      eas.push_back(boundary - k);
+  }
+  for (u32 k = 0; k < 9; k++)
+    eas.push_back(TOP_OF_DATA - k);
+  eas.push_back(TOP_OF_DATA + 4);
+  for (u32 k = 0; k < 5; k++)
+    eas.push_back(WINDOW_ADDRESS - k);
+  for (const u32 ea : {0u, 0x80000000u, 0xffff0000u, 0xfffffffcu})
+    eas.push_back(ea);
+  return eas;
+}
+
+bool FitsSigned16(u32 ea) { return s32(ea) >= -0x8000 && s32(ea) < 0x8000; }
+
+// One load, store or dcbz at each address, through rA plus a displacement or rB, and through rB
+// alone. The registers it names are r5 (rT), r3 and r4.
+void AccessCases(std::vector<Case>& cases)
+{
+  for (u32 i = 0; i <= DCBZ; i++)
+  {
+    const Op& op = OPS[i];
+    if (op.form == Form::Multi)
+      continue;
+    for (const u32 ea : EdgeAddresses())
+    {
+      const std::string where = std::string(op.name) + " at " + std::to_string(ea);
+      if (op.form == Form::D)
+      {
+        cases.push_back(Targeted(where + " +16", {Encode(op, 5, R_A, 0, 16)}, ea - 16, 0));
+        cases.push_back(Targeted(where + " -32", {Encode(op, 5, R_A, 0, -32)}, ea + 32, 0));
+        if (FitsSigned16(ea) && !op.update)
+          cases.push_back(Targeted(where + " ra0", {Encode(op, 5, 0, 0, s32(ea))}, 0, 0));
+        continue;
+      }
+      cases.push_back(Targeted(where + " ra+rb", {Encode(op, 5, R_A, R_B, 0)}, ea - 16, 16));
+      cases.push_back(Targeted(where + " rb", {Encode(op, 5, 0, R_B, 0)}, 0, ea));
+      if (!(ea & 1))
+        cases.push_back(Targeted(where + " ra=rb", {Encode(op, 5, R_A, R_A, 0)}, ea / 2, 0));
+    }
+  }
+}
+
+// The registers that alias: rT is rA or rB, in a load that works and in one that faults
+void AliasCases(std::vector<Case>& cases)
+{
+  for (u32 i = 0; i < NUM_LOAD_STORE; i++)
+  {
+    const Op& op = OPS[i];
+    for (const u32 ea : {DATA_ADDRESS + 0x102, 0x0ffffff0u, TOP_OF_DATA - 2})
+    {
+      const std::string where = std::string(op.name) + " rt=ra at " + std::to_string(ea);
+      if (op.form == Form::D)
+      {
+        cases.push_back(Targeted(where, {Encode(op, R_A, R_A, 0, 8)}, ea - 8, 0));
+        continue;
+      }
+      cases.push_back(Targeted(where, {Encode(op, R_A, R_A, R_B, 0)}, ea - 8, 8));
+      cases.push_back(Targeted(where + " rt=rb", {Encode(op, R_B, R_A, R_B, 0)}, ea - 8, 8));
+    }
+  }
+}
+
+// lmw and stmw from each first register, at addresses that fault at the first word, in the middle
+// and at the last, and that are misaligned; with rA being r3, r0, the first register, one above
+// and one below it, and r31
+void MultipleCases(std::vector<Case>& cases)
+{
+  for (const u32 opi : {LMW, LMW + 1})
+  {
+    const Op& op = OPS[opi];
+    for (u32 first = 0; first < 32; first++)
+    {
+      std::vector<u32> eas = {DATA_ADDRESS + 0x100, DATA_ADDRESS + 0x1000 - 8, DATA_ADDRESS + 0x101,
+                              DATA_ADDRESS + 0x102, DATA_ADDRESS + 0x103, WINDOW_ADDRESS - 4,
+                              WINDOW_ADDRESS - 8, 0xfffffffc, 0};
+      for (const u32 words : {1u, 2u, 3u, 32 - first - 1, 32 - first, 32 - first + 1})
+      {
+        if (words > 0 && words <= 33 - first)
+          eas.push_back(TOP_OF_DATA - 4 * words);
+      }
+      for (const u32 ea : eas)
+      {
+        const std::string where = std::string(op.name) + " r" + std::to_string(first) + " at " +
+                                  std::to_string(ea);
+        for (u32 ra : {R_A, 0u, first, first + 1, first - 1, 31u})
+        {
+          if (ra > 31 || (ra == 0 && !FitsSigned16(ea)))
+            continue;
+          Case c = Targeted(where + " ra=r" + std::to_string(ra),
+                            {Encode(op, first, ra, 0, ra == 0 ? s32(ea) : 0)}, ea, 0);
+          if (ra != R_A)
+            c.gprs = {{ra, ea}};
+          cases.push_back(std::move(c));
+        }
+      }
+    }
+  }
+}
+
+// A misaligned lmw or stmw while the register cache holds a dirty register: the exit to the
+// alignment exception must write it back. A register stays dirty across the instruction only if a
+// later instruction writes it again, so each case writes it before the access and after.
+void MisalignedAfterWriteCases(std::vector<Case>& cases)
+{
+  const auto fmr = [](u32 frd, u32 frb) { return 63u << 26 | frd << 21 | frb << 11 | 72u << 1; };
+  for (const u32 opi : {LMW, LMW + 1})
+  {
+    const Op& op = OPS[opi];
+    const u32 multiple = Encode(op, 28, R_A, 0, 0);
+    const std::string name = std::string(op.name) + " misaligned with a dirty ";
+    const u32 ea = DATA_ADDRESS + 0x102;
+    cases.push_back(Targeted(name + "immediate", {Addi(5, 0, 0x1234), multiple, Addi(5, 0, 0x5678)}, ea, 0));
+    cases.push_back(Targeted(name + "gpr", {Addi(5, R_B, 1), multiple, Addi(5, R_B, 2)}, ea, 0x4321));
+    cases.push_back(Targeted(name + "fpr", {fmr(5, 6), multiple, fmr(5, 7)}, ea, 0));
+    cases.push_back(Targeted(name + "rA", {Addi(R_A, R_A, 2), multiple, Addi(R_A, R_A, 1)},
+                             DATA_ADDRESS + 0x100, 0));
+  }
+}
+
+// An access with a fence or a cache hint in between, and the fences alone
+void FenceCases(std::vector<Case>& cases)
+{
+  const u32 load = Encode(OPS[6], 5, R_A, 0, 0), store = Encode(OPS[12], 6, R_A, 0, 4);
+  for (u32 i = FIRST_PLAIN; i < FIRST_PLAIN + NUM_PLAIN; i++)
+  {
+    const Op& op = OPS[i];
+    const u32 fence = NoOperands(op) ? Encode(op, 0, 0, 0, 0) : Encode(op, 0, R_A, R_B, 0);
+    cases.push_back(Targeted(std::string(op.name) + " between", {load, fence, store, fence},
+                             DATA_ADDRESS + 0x100, 0));
+    cases.push_back(Targeted(std::string(op.name) + " then a fault", {fence, load},
+                             WINDOW_ADDRESS - 4, 0));
+  }
+}
+
+std::vector<Case> LoadStoreEdgeCases()
+{
+  std::vector<Case> cases;
+  AccessCases(cases);
+  AliasCases(cases);
+  MultipleCases(cases);
+  MisalignedAfterWriteCases(cases);
+  FenceCases(cases);
+  return cases;
+}
 }  // namespace
 
-const Group LOAD_STORE_GROUP = {"loadstore", GenerateLoadStore, nullptr, false};
+const Group LOAD_STORE_GROUP = {"loadstore", GenerateLoadStore, LoadStoreEdgeCases, false};
