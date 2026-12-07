@@ -14,7 +14,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/PowerPC/RunFrame.h"
 
-class CachedInterpreter;
+class JitBase;
 
 namespace PowerPC
 {
@@ -80,6 +80,7 @@ private:
   MMU m_mmu;
   Interpreter m_interpreter;
   CoreType m_core;
-  std::unique_ptr<CachedInterpreter> m_cached;
+  // The block-based core, if the context has one
+  std::unique_ptr<JitBase> m_jit_core;
 };
 }  // namespace PowerPC

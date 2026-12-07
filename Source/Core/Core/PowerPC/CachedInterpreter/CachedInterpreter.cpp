@@ -18,10 +18,6 @@
 
 namespace
 {
-// The cycles between two polls of the dispatcher, which is where the invalidations of other
-// threads will be drained (plan section 3): the most a linked loop can delay them
-constexpr int DOWNCOUNT_SLICE = 1000;
-
 [[noreturn]] void AbortInBlock(const char* what)
 {
   std::fprintf(stderr, "CachedInterpreter: %s from inside a block\n", what);
@@ -113,28 +109,6 @@ void CachedInterpreter::SingleStep()
     m_context.GetInterpreter().CheckExceptions();
     m_ppc_state.pc = m_ppc_state.npc;
   }
-}
-
-// Takes the cycles the blocks since the last refill used off the budget, and hands out the next
-// slice of it. Returns false if the budget is spent.
-bool CachedInterpreter::RefillDowncount(PowerPC::RunFrame& frame)
-{
-  if (frame.has_budget)
-  {
-    // downcount is at or below 0 by the last block's overshoot
-    frame.budget_left -= frame.downcount_granted - m_ppc_state.downcount;
-    if (frame.budget_left <= 0)
-    {
-      frame.budget_exhausted = true;
-      frame.stop = true;
-      return false;
-    }
-  }
-  frame.downcount_granted =
-      frame.has_budget ? static_cast<int>(std::min<s64>(DOWNCOUNT_SLICE, frame.budget_left)) :
-                         DOWNCOUNT_SLICE;
-  m_ppc_state.downcount = frame.downcount_granted;
-  return true;
 }
 
 void CachedInterpreter::RunBlocks(PowerPC::RunFrame& frame, bool after_fault)

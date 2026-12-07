@@ -56,6 +56,7 @@ public:
   void Shutdown() override { m_cache.Shutdown(); }
   void ClearCache() override { m_cache.Clear(); }
   void Run() override {}
+  PowerPC::RunEnd Run(PowerPC::Host&, int) override { return PowerPC::RunEnd::Stop; }
   void SingleStep() override {}
   const char* GetName() const override { return "stub"; }
   StubBlockCache& Cache() { return m_cache; }

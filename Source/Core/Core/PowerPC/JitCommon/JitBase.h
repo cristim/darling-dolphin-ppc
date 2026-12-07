@@ -24,8 +24,11 @@
 namespace PowerPC
 {
 class CPUContext;
+class Host;
 class MMU;
 struct PowerPCState;
+struct RunFrame;
+enum class RunEnd;
 }  // namespace PowerPC
 
 // #define JIT_LOG_GENERATED_CODE  // Enables logging of generated code
@@ -151,6 +154,10 @@ protected:
 
   void RefreshConfig();
 
+  // Takes the cycles the blocks since the last refill used off the run's budget, and hands out the
+  // next slice of it. Returns false, and stops the run, if the budget is spent.
+  bool RefillDowncount(PowerPC::RunFrame& frame);
+
   void InitFastmemArena();
 
   void InitBLROptimization();
@@ -177,6 +184,16 @@ public:
   JitBase& operator=(const JitBase&) = delete;
   JitBase& operator=(JitBase&&) = delete;
   ~JitBase() override;
+
+  // The cycles between two polls of the dispatcher, which is where the invalidations of other
+  // threads will be drained (plan section 3): the most a linked loop can delay them
+  static constexpr int DOWNCOUNT_SLICE = 1000;
+
+  // Runs guest code until Stop() or, if max_instructions is above 0, until at least that many
+  // cycles (the cycle counts of PPCTables) have run: blocks are not split, so it may run a block
+  // more. The run is Interpreter::RunFrameLoop's: the same frame, fault guard and host calls.
+  virtual PowerPC::RunEnd Run(PowerPC::Host& host, int max_instructions = 0) = 0;
+  using CPUCoreBase::Run;
 
   static const u8* Dispatch(JitBase& jit);
   virtual JitBaseBlockCache* GetBlockCache() = 0;
