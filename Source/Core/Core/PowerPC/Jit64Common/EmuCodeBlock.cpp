@@ -17,6 +17,60 @@
 
 using namespace Gen;
 
+namespace
+{
+OpArg SwapImmediate(int access_size, const OpArg& reg_value)
+{
+  if (access_size == 32)
+    return Imm32(Common::swap32(reg_value.Imm32()));
+
+  if (access_size == 16)
+    return Imm16(Common::swap16(reg_value.Imm16()));
+
+  return Imm8(reg_value.Imm8());
+}
+
+OpArg FixImmediate(int access_size, OpArg arg)
+{
+  if (arg.IsImm())
+  {
+    arg = access_size == 8 ? arg.AsImm8() : access_size == 16 ? arg.AsImm16() : arg.AsImm32();
+  }
+  return arg;
+}
+}  // Anonymous namespace
+
+void EmuCodeBlock::MemoryExceptionCheck()
+{
+  // TODO: We really should untangle the trampolines, exception handlers and
+  // memory checks.
+
+  // If we are currently generating a trampoline for a failed fastmem
+  // load/store, the trampoline generator will have stashed the exception
+  // handler (that we previously generated after the fastmem instruction) in
+  // trampolineExceptionHandler.
+  auto& js = m_jit.js;
+  if (js.generatingTrampoline)
+  {
+    if (js.trampolineExceptionHandler)
+    {
+      TEST(32, PPCSTATE(Exceptions), Gen::Imm32(EXCEPTION_DSI));
+      J_CC(CC_NZ, js.trampolineExceptionHandler);
+    }
+    return;
+  }
+
+  // If memcheck (ie: MMU) mode is enabled and we haven't generated an
+  // exception handler for this instruction yet, we will generate an
+  // exception check.
+  if (m_jit.jo.memcheck && !js.fastmemLoadStore && !js.fixupExceptionHandler)
+  {
+    TEST(32, PPCSTATE(Exceptions), Gen::Imm32(EXCEPTION_DSI));
+    js.exceptionHandler = J_CC(Gen::CC_NZ, Jump::Near);
+    js.fixupExceptionHandler = true;
+  }
+}
+
 void EmuCodeBlock::SwitchToFarCode()
 {
   m_near_code = GetWritableCodePtr();
@@ -30,6 +84,360 @@ void EmuCodeBlock::SwitchToNearCode()
 {
   m_far_code.SetCodePtr(GetWritableCodePtr(), GetWritableCodeEnd(), HasWriteFailed());
   SetCodePtr(m_near_code, m_near_code_end, m_near_code_write_failed);
+}
+
+void EmuCodeBlock::FlushPCBeforeSlowAccess()
+{
+  // PC is used by memory watchpoints (if enabled), profiling where to insert gather pipe
+  // interrupt checks, and printing accurate PC locations in debug logs.
+  MOV(32, PPCSTATE(pc), Imm32(m_jit.js.compilerPC));
+}
+
+void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int accessSize, s32 offset,
+                                       bool swap, MovInfo* info)
+{
+  if (info)
+  {
+    info->address = GetWritableCodePtr();
+    info->nonAtomicSwapStore = false;
+  }
+
+  OpArg dest = MComplex(RMEM, reg_addr, SCALE_1, offset);
+  if (reg_value.IsImm())
+  {
+    if (swap)
+      reg_value = SwapImmediate(accessSize, reg_value);
+    MOV(accessSize, dest, reg_value);
+  }
+  else if (swap)
+  {
+    SwapAndStore(accessSize, dest, reg_value.GetSimpleReg(), info);
+  }
+  else
+  {
+    MOV(accessSize, dest, reg_value);
+  }
+}
+
+void EmuCodeBlock::UnsafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize,
+                                       s32 offset, bool swap, Gen::MovInfo* info)
+{
+  UnsafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, swap, info);
+}
+
+bool EmuCodeBlock::UnsafeLoadToReg(X64Reg reg_value, OpArg opAddress, int accessSize, s32 offset,
+                                   bool signExtend, MovInfo* info)
+{
+  bool offsetAddedToAddress = false;
+  OpArg memOperand;
+  if (opAddress.IsSimpleReg())
+  {
+    // Deal with potential wraparound.  (This is just a heuristic, and it would
+    // be more correct to actually mirror the first page at the end, but the
+    // only case where it probably actually matters is JitIL turning adds into
+    // offsets with the wrong sign, so whatever.  Since the original code
+    // *could* try to wrap an address around, however, this is the correct
+    // place to address the issue.)
+    if ((u32)offset >= 0x1000)
+    {
+      // This method can potentially clobber the address if it shares a register
+      // with the load target. In this case we can just subtract offset from the
+      // register (see Jit64 for this implementation).
+      offsetAddedToAddress = (reg_value == opAddress.GetSimpleReg());
+
+      LEA(32, reg_value, MDisp(opAddress.GetSimpleReg(), offset));
+      opAddress = R(reg_value);
+      offset = 0;
+    }
+    memOperand = MComplex(RMEM, opAddress.GetSimpleReg(), SCALE_1, offset);
+  }
+  else if (opAddress.IsImm())
+  {
+    MOV(32, R(reg_value), Imm32((u32)(opAddress.Imm32() + offset)));
+    memOperand = MRegSum(RMEM, reg_value);
+  }
+  else
+  {
+    MOV(32, R(reg_value), opAddress);
+    memOperand = MComplex(RMEM, reg_value, SCALE_1, offset);
+  }
+
+  LoadAndSwap(accessSize, reg_value, memOperand, signExtend, info);
+  return offsetAddedToAddress;
+}
+
+void EmuCodeBlock::SafeLoadToReg(X64Reg reg_value, const Gen::OpArg& opAddress, int accessSize,
+                                 s32 offset, BitSet32 registersInUse, bool signExtend, int flags)
+{
+  bool force_slow_access = (flags & SAFE_LOADSTORE_FORCE_SLOW_ACCESS) != 0;
+
+  auto& js = m_jit.js;
+  registersInUse[reg_value] = false;
+  if (m_jit.jo.fastmem && !(flags & (SAFE_LOADSTORE_NO_FASTMEM | SAFE_LOADSTORE_NO_UPDATE_PC)) &&
+      !force_slow_access)
+  {
+    u8* backpatchStart = GetWritableCodePtr();
+    MovInfo mov;
+    bool offsetAddedToAddress =
+        UnsafeLoadToReg(reg_value, opAddress, accessSize, offset, signExtend, &mov);
+
+    ptrdiff_t padding = BACKPATCH_SIZE - (GetCodePtr() - backpatchStart);
+    if (padding > 0)
+    {
+      NOP(padding);
+    }
+
+    TrampolineInfo& info = m_back_patch_info_temp.emplace_back();
+    info = {
+        .start = backpatchStart,
+        .len = static_cast<u16>(GetCodePtr() - backpatchStart),
+        .flags = static_cast<u8>(flags),
+        .accessSize = static_cast<u8>(accessSize >> 3),
+        .read = true,
+        .signExtend = signExtend,
+        .offsetAddedToAddress = offsetAddedToAddress,
+        .pc = js.compilerPC,
+        .registersInUse = registersInUse,
+        .nonAtomicSwapStoreSrc = mov.nonAtomicSwapStore ? mov.nonAtomicSwapStoreSrc : INVALID_REG,
+        .offset = offset,
+        .op_reg = reg_value,
+        .op_arg = opAddress,
+    };
+
+    js.fastmemLoadStore = true;
+    return;
+  }
+
+  if (opAddress.IsImm())
+  {
+    u32 address = opAddress.Imm32() + offset;
+    SafeLoadToRegImmediate(reg_value, address, accessSize, registersInUse, signExtend);
+    return;
+  }
+
+  ASSERT_MSG(DYNA_REC, opAddress.IsSimpleReg(),
+             "Incorrect use of SafeLoadToReg (address isn't register or immediate)");
+  X64Reg reg_addr = opAddress.GetSimpleReg();
+  if (offset)
+  {
+    reg_addr = RSCRATCH;
+    LEA(32, RSCRATCH, MDisp(opAddress.GetSimpleReg(), offset));
+  }
+
+  // In the case of Jit64AsmCommon routines, the state we want to store here isn't known
+  // when compiling the routine, so the caller has to store it themselves.
+  if (!(flags & SAFE_LOADSTORE_NO_UPDATE_PC))
+  {
+    FlushPCBeforeSlowAccess();
+  }
+
+  size_t rsp_alignment = (flags & SAFE_LOADSTORE_NO_PROLOG) ? 8 : 0;
+  ABI_PushRegistersAndAdjustStack(registersInUse, rsp_alignment);
+  switch (accessSize)
+  {
+  case 64:
+    ABI_CallFunctionPR(PowerPC::ReadFromJit<u64>, &m_jit.m_mmu, reg_addr);
+    break;
+  case 32:
+    ABI_CallFunctionPR(PowerPC::ReadFromJit<u32>, &m_jit.m_mmu, reg_addr);
+    break;
+  case 16:
+    ABI_CallFunctionPR(PowerPC::ReadFromJit<u16>, &m_jit.m_mmu, reg_addr);
+    break;
+  case 8:
+    ABI_CallFunctionPR(PowerPC::ReadFromJit<u8>, &m_jit.m_mmu, reg_addr);
+    break;
+  }
+  ABI_PopRegistersAndAdjustStack(registersInUse, rsp_alignment);
+
+  MemoryExceptionCheck();
+  if (signExtend && accessSize < 32)
+  {
+    // Need to sign extend values coming from the Read_U* functions.
+    MOVSX(32, accessSize, reg_value, R(ABI_RETURN));
+  }
+  else if (reg_value != ABI_RETURN)
+  {
+    MOVZX(64, accessSize, reg_value, R(ABI_RETURN));
+  }
+}
+
+void EmuCodeBlock::SafeLoadToRegImmediate(X64Reg reg_value, u32 address, int accessSize,
+                                          BitSet32 registersInUse, bool signExtend)
+{
+  FlushPCBeforeSlowAccess();
+
+  // Fall back to general-case code.
+  ABI_PushRegistersAndAdjustStack(registersInUse, 0);
+  switch (accessSize)
+  {
+  case 64:
+    ABI_CallFunctionPC(PowerPC::ReadFromJit<u64>, &m_jit.m_mmu, address);
+    break;
+  case 32:
+    ABI_CallFunctionPC(PowerPC::ReadFromJit<u32>, &m_jit.m_mmu, address);
+    break;
+  case 16:
+    ABI_CallFunctionPC(PowerPC::ReadFromJit<u16>, &m_jit.m_mmu, address);
+    break;
+  case 8:
+    ABI_CallFunctionPC(PowerPC::ReadFromJit<u8>, &m_jit.m_mmu, address);
+    break;
+  }
+  ABI_PopRegistersAndAdjustStack(registersInUse, 0);
+
+  MemoryExceptionCheck();
+  if (signExtend && accessSize < 32)
+  {
+    // Need to sign extend values coming from the Read_U* functions.
+    MOVSX(32, accessSize, reg_value, R(ABI_RETURN));
+  }
+  else if (reg_value != ABI_RETURN)
+  {
+    MOVZX(64, accessSize, reg_value, R(ABI_RETURN));
+  }
+}
+
+void EmuCodeBlock::SafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int accessSize, s32 offset,
+                                     BitSet32 registersInUse, int flags)
+{
+  bool swap = !(flags & SAFE_LOADSTORE_NO_SWAP);
+  bool force_slow_access = (flags & SAFE_LOADSTORE_FORCE_SLOW_ACCESS) != 0;
+
+  // set the correct immediate format
+  reg_value = FixImmediate(accessSize, reg_value);
+
+  auto& js = m_jit.js;
+  if (m_jit.jo.fastmem && !(flags & (SAFE_LOADSTORE_NO_FASTMEM | SAFE_LOADSTORE_NO_UPDATE_PC)) &&
+      !force_slow_access)
+  {
+    u8* backpatchStart = GetWritableCodePtr();
+    MovInfo mov;
+    UnsafeWriteRegToReg(reg_value, reg_addr, accessSize, offset, swap, &mov);
+
+    const ptrdiff_t padding = BACKPATCH_SIZE - (GetCodePtr() - backpatchStart);
+    if (padding > 0)
+    {
+      NOP(padding);
+    }
+
+    TrampolineInfo& info = m_back_patch_info_temp.emplace_back();
+    info = {
+        .start = backpatchStart,
+        .len = static_cast<u16>(GetCodePtr() - backpatchStart),
+        .flags = static_cast<u8>(flags),
+        .accessSize = static_cast<u8>(accessSize >> 3),
+        .read = false,
+        .offsetAddedToAddress = false,
+        .pc = js.compilerPC,
+        .registersInUse = registersInUse,
+        .nonAtomicSwapStoreSrc = mov.nonAtomicSwapStore ? mov.nonAtomicSwapStoreSrc : INVALID_REG,
+        .offset = offset,
+        .op_reg = reg_addr,
+        .op_arg = reg_value,
+    };
+
+    js.fastmemLoadStore = true;
+
+    return;
+  }
+
+  if (offset)
+  {
+    if (flags & SAFE_LOADSTORE_CLOBBER_RSCRATCH_INSTEAD_OF_ADDR)
+    {
+      LEA(32, RSCRATCH, MDisp(reg_addr, (u32)offset));
+      reg_addr = RSCRATCH;
+    }
+    else
+    {
+      ADD(32, R(reg_addr), Imm32((u32)offset));
+    }
+  }
+
+  // In the case of Jit64AsmCommon routines, the state we want to store here isn't known
+  // when compiling the routine, so the caller has to store it themselves.
+  if (!(flags & SAFE_LOADSTORE_NO_UPDATE_PC))
+  {
+    FlushPCBeforeSlowAccess();
+  }
+
+  size_t rsp_alignment = (flags & SAFE_LOADSTORE_NO_PROLOG) ? 8 : 0;
+  ABI_PushRegistersAndAdjustStack(registersInUse, rsp_alignment);
+
+  // If the input is an immediate, we need to put it in a register.
+  X64Reg reg;
+  if (reg_value.IsImm())
+  {
+    reg = reg_addr == ABI_PARAM1 ? RSCRATCH : ABI_PARAM1;
+    MOV(accessSize, R(reg), reg_value);
+  }
+  else
+  {
+    reg = reg_value.GetSimpleReg();
+  }
+
+  switch (accessSize)
+  {
+  case 64:
+    ABI_CallFunctionPRR(swap ? PowerPC::WriteFromJit<u64> : PowerPC::WriteU64SwapFromJit,
+                        &m_jit.m_mmu, reg, reg_addr);
+    break;
+  case 32:
+    ABI_CallFunctionPRR(swap ? PowerPC::WriteFromJit<u32> : PowerPC::WriteU32SwapFromJit,
+                        &m_jit.m_mmu, reg, reg_addr);
+    break;
+  case 16:
+    ABI_CallFunctionPRR(swap ? PowerPC::WriteFromJit<u16> : PowerPC::WriteU16SwapFromJit,
+                        &m_jit.m_mmu, reg, reg_addr);
+    break;
+  case 8:
+    ABI_CallFunctionPRR(PowerPC::WriteFromJit<u8>, &m_jit.m_mmu, reg, reg_addr);
+    break;
+  }
+  ABI_PopRegistersAndAdjustStack(registersInUse, rsp_alignment);
+
+  MemoryExceptionCheck();
+}
+
+void EmuCodeBlock::SafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize,
+                                     s32 offset, BitSet32 registersInUse, int flags)
+{
+  SafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, registersInUse, flags);
+}
+
+bool EmuCodeBlock::WriteClobbersRegValue(int accessSize, bool swap)
+{
+  return swap && !cpu_info.bMOVBE && accessSize > 8;
+}
+
+bool EmuCodeBlock::WriteToConstAddress(int accessSize, OpArg arg, u32 address,
+                                       BitSet32 registersInUse)
+{
+  arg = FixImmediate(accessSize, arg);
+
+  {
+    FlushPCBeforeSlowAccess();
+
+    ABI_PushRegistersAndAdjustStack(registersInUse, 0);
+    switch (accessSize)
+    {
+    case 64:
+      ABI_CallFunctionPAC(64, PowerPC::WriteFromJit<u64>, &m_jit.m_mmu, arg, address);
+      break;
+    case 32:
+      ABI_CallFunctionPAC(32, PowerPC::WriteFromJit<u32>, &m_jit.m_mmu, arg, address);
+      break;
+    case 16:
+      ABI_CallFunctionPAC(16, PowerPC::WriteFromJit<u16>, &m_jit.m_mmu, arg, address);
+      break;
+    case 8:
+      ABI_CallFunctionPAC(8, PowerPC::WriteFromJit<u8>, &m_jit.m_mmu, arg, address);
+      break;
+    }
+    ABI_PopRegistersAndAdjustStack(registersInUse, 0);
+    return true;
+  }
 }
 
 void EmuCodeBlock::JitGetAndClearCAOV(bool oe)
