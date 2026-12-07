@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
@@ -56,6 +57,10 @@ public:
   void InvalidateCode(u32 address, u32 length);
   // The blocks that a block-based core holds, 0 on the interpreter
   size_t GetBlockCount() const;
+
+  // What the core has translated so far, and how much of it verifies its code (CodeProtection.h);
+  // all 0 for the interpreter
+  TranslationCounts GetTranslationCounts() const;
 
   // The host that system calls and exceptions go to; a nested run may use another (see
   // Interpreter::Run).

@@ -86,6 +86,11 @@ size_t CPUContext::GetBlockCount() const
   return m_jit_core ? m_jit_core->GetBlockCache()->GetBlockCount() : 0;
 }
 
+TranslationCounts CPUContext::GetTranslationCounts() const
+{
+  return m_cached ? m_cached->GetTranslationCounts() : TranslationCounts{};
+}
+
 void CPUContext::ClearCache()
 {
   if (m_jit_core)

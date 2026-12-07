@@ -162,6 +162,19 @@ s32 CachedInterpreter::Icbi(PowerPC::PowerPCState& ppc_state, const IcbiOperands
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
+s32 CachedInterpreter::VerifyCode(PowerPC::PowerPCState& ppc_state, const VerifyOperands& operands)
+{
+  if (operands.jit.CodeUnchanged(operands.block))
+    return sizeof(AnyCallback) + sizeof(operands);
+  // pc is still the start of the block, so the loop translates it again from the words as they are
+  // now. Like icbi, this erases the block that is running: its code space is reused only by the
+  // next compile.
+  operands.jit.EraseSingleBlock(operands.block);
+  // A thread that keeps rewriting the words could make this repeat for ever, outside the budget
+  ppc_state.downcount -= 1;
+  return 0;
+}
+
 s32 CachedInterpreter::WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                            const WriteBrokenBlockNPCOperands& operands)
 {
@@ -238,6 +251,7 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
         m_free_ranges.erase(b->near_begin, b->near_end);
 
       m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block);
+      CountTranslatedBlock(*b);
 
       return;
     }
@@ -267,6 +281,9 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.curBlock = b;
 
   auto& interpreter = m_context.GetInterpreter();
+
+  if (RecordVerifiedWords(*b))
+    Write(VerifyCode, VerifyOperands{*this, *b});
 
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
   {
