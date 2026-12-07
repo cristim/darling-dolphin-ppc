@@ -285,7 +285,9 @@ ConstantPropagationResult ConstantPropagation::EvaluateTable31AB(UGeckoInstructi
     break;
   case 459:  // divwux
   case 971:  // divwuox
-    d = d_overflow = b == 0 ? 0x1'0000'0000 : u64(a / b);
+    d = b == 0 ? 0x1'0000'0000 : u64(a / b);
+    // The quotient is unsigned, so only a zero divisor overflows
+    d_overflow = b == 0 ? 0x1'0000'0000 : 0;
     break;
   case 491:   // divwx
   case 1003:  // divwox

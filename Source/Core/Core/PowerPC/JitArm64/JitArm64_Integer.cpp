@@ -30,16 +30,42 @@ using namespace JitCommon;
 #define CARRY_IF_NEEDED(inst_without_carry, inst_with_carry, ...)                                  \
   CARRY_IF_NEEDED_COND(true, inst_without_carry, inst_with_carry, __VA_ARGS__)
 
+// The interpreter keeps XER[SO] in bit 59 of CR0 and of a compare's field, and Dolphin's JIT leaves
+// there the sign that sign extension copies into it. These use no flags: a carry can be live.
+void JitArm64::InsertXerSO(ARM64Reg CR)
+{
+  auto WA = gpr.GetScopedReg();
+  const ARM64Reg XA = EncodeRegTo64(WA);
+  LDRB(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(xer_so_ov));
+  UBFX(WA, WA, 1, 1);
+  BFI(CR, XA, PowerPC::CR_EMU_SO_BIT, 1);
+}
+
+void JitArm64::ComputeCRSO(ARM64Reg CR)
+{
+  {
+    // A zero needs bit 63, or SO in bit 59 would make it GT (Interpreter::Helper_UpdateCR0)
+    auto WA = gpr.GetScopedReg();
+    const ARM64Reg XA = EncodeRegTo64(WA);
+    SUB(XA, CR, 1);
+    AND(XA, XA, LogicalImm(1ULL << 63, GPRSize::B64));
+    ORR(CR, CR, XA);
+  }
+  InsertXerSO(CR);
+}
+
 void JitArm64::ComputeRC0(ARM64Reg reg)
 {
   gpr.BindCRToRegister(0, false);
   SXTW(gpr.CR(0), reg);
+  ComputeCRSO(gpr.CR(0));
 }
 
 void JitArm64::ComputeRC0(u32 imm)
 {
   gpr.BindCRToRegister(0, false);
-  MOVI2R(gpr.CR(0), s64(s32(imm)));
+  MOVI2R(gpr.CR(0), imm == 0 ? 1ULL << 63 : u64(s64(s32(imm))));
+  InsertXerSO(gpr.CR(0));
 }
 
 void JitArm64::GenerateConstantOverflow(bool overflow)

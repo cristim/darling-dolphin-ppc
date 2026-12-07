@@ -95,7 +95,9 @@ constexpr u32 addi(u32 rd, u32 ra, s32 simm) { return D(14, rd, ra, simm); }
 constexpr u32 addis(u32 rd, u32 ra, s32 simm) { return D(15, rd, ra, simm); }
 constexpr u32 li(u32 rd, s32 simm) { return addi(rd, 0, simm); }
 constexpr u32 add(u32 rd, u32 ra, u32 rb) { return X(266, rd, ra, rb); }
+constexpr u32 mfcr(u32 rd) { return X(19, rd, 0, 0); }
 constexpr u32 cmpwi(u32 crf, u32 ra, s32 simm) { return D(11, crf << 2, ra, simm); }
+constexpr u32 cmplwi(u32 crf, u32 ra, u32 uimm) { return D(10, crf << 2, ra, s32(uimm)); }
 constexpr u32 lwz(u32 rd, s32 d, u32 ra) { return D(32, rd, ra, d); }
 constexpr u32 lwzu(u32 rd, s32 d, u32 ra) { return D(33, rd, ra, d); }
 constexpr u32 lbz(u32 rd, s32 d, u32 ra) { return D(34, rd, ra, d); }
@@ -130,6 +132,7 @@ constexpr u32 bc(u32 bo, u32 bi, s32 offset)
 }
 constexpr u32 bge(s32 offset) { return bc(4, 0, offset); }
 constexpr u32 cmpw(u32 crf, u32 ra, u32 rb) { return X(0, crf << 2, ra, rb); }
+constexpr u32 cmplw(u32 crf, u32 ra, u32 rb) { return X(32, crf << 2, ra, rb); }
 constexpr u32 isync() { return (19u << 26) | (150 << 1); }
 constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
 constexpr u32 mtfsfi(u32 crfd, u32 imm) { return (63u << 26) | (crfd << 23) | (imm << 12) | (134 << 1); }
@@ -270,6 +273,59 @@ void TestIntegerArithmetic()
   CHECK_EQ(m.state.gpr[5], 42u);
   CHECK_EQ(m.state.gpr[6], 0xffff1234u);
   CHECK_EQ(m.state.gpr[7], 0x2a00u);
+}
+
+// XER[SO] is in CR0 after every Rc form and in the field of every compare
+void TestSummaryOverflowInCR()
+{
+  // A CR field in PowerPC format: LT 8, GT 4, EQ 2, SO 1
+  const auto field = [](s32 result, u32 so) { return (result < 0 ? 8u : result > 0 ? 4u : 2u) | so; };
+  for (const u32 xer_so_ov : {0u, 2u, 3u})
+  {
+    const u32 so = xer_so_ov >> 1;
+    for (const s32 value : {0, 5, -5, -32768})
+    {
+      // An Rc form on a register, and on a constant
+      Machine reg;
+      reg.state.gpr[8] = u32(value);
+      reg.state.xer_so_ov = xer_so_ov;
+      reg.Run({X(266, 4, 8, 8, true), mfcr(10)});
+      CHECK_EQ(reg.state.gpr[10] >> 28, field(value * 2, so));
+
+      Machine imm;
+      imm.state.xer_so_ov = xer_so_ov;
+      imm.Run({li(3, value), X(266, 4, 3, 3, true), mfcr(10)});
+      CHECK_EQ(imm.state.gpr[10] >> 28, field(value * 2, so));
+
+      // The four compares on registers (r9 is 0), then on constants
+      Machine cmp;
+      cmp.state.gpr[8] = u32(value);
+      cmp.state.xer_so_ov = xer_so_ov;
+      cmp.Run({cmpw(1, 8, 9), cmplw(2, 8, 9), cmpwi(3, 8, 0), cmplwi(4, 8, 0), li(3, value), li(6, 0),
+               cmpwi(5, 3, 0), cmpw(6, 3, 6), cmplwi(7, 3, 0), mfcr(10)});
+      const u32 cr = cmp.state.gpr[10];
+      const u32 unsigned_field = (value != 0 ? 4u : 2u) | so;
+      CHECK_EQ((cr >> 24) & 0xf, field(value, so));
+      CHECK_EQ((cr >> 20) & 0xf, unsigned_field);
+      CHECK_EQ((cr >> 16) & 0xf, field(value, so));
+      CHECK_EQ((cr >> 12) & 0xf, unsigned_field);
+      CHECK_EQ((cr >> 8) & 0xf, field(value, so));
+      CHECK_EQ((cr >> 4) & 0xf, field(value, so));
+      CHECK_EQ(cr & 0xf, unsigned_field);
+    }
+  }
+}
+
+// OV of divwuo is set by a zero divisor only, however large the quotient
+void TestUnsignedDivideOverflow()
+{
+  for (const s32 divisor : {1, 0})
+  {
+    Machine m;
+    m.Run({addis(3, 0, -0x8000), li(4, divisor), X(971, 5, 3, 4)});
+    CHECK_EQ(m.state.gpr[5], divisor ? 0x80000000u : 0u);
+    CHECK_EQ(m.state.xer_so_ov, divisor ? 0u : 3u);
+  }
 }
 
 void TestBigEndianMemory()
@@ -1566,6 +1622,8 @@ int main()
 
   const std::pair<const char*, void (*)()> tests[] = {
       {"IntegerArithmetic", TestIntegerArithmetic},
+      {"SummaryOverflowInCR", TestSummaryOverflowInCR},
+      {"UnsignedDivideOverflow", TestUnsignedDivideOverflow},
       {"BigEndianMemory", TestBigEndianMemory},
       {"Branches", TestBranches},
       {"SystemCall", TestSystemCall},
