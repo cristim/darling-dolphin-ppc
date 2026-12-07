@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/JitArm64/Jit.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <optional>
 #include <utility>
@@ -15,7 +16,9 @@
 #include "Common/MathUtil.h"
 #include "Common/MsgHandler.h"
 #include "Common/StringUtil.h"
+#include "Common/Swap.h"
 
+#include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
@@ -24,17 +27,16 @@
 
 using namespace Arm64Gen;
 
-constexpr size_t NEAR_CODE_SIZE = 1024 * 1024 * 64;
+// Every guest thread has a context, so the four regions are 8 MiB each, not upstream's 64 MiB.
+constexpr size_t NEAR_CODE_SIZE = 1024 * 1024 * 8;
 // We use a bigger farcode size for JitArm64 than Jit64, because JitArm64 always emits farcode
 // for the slow path of each loadstore instruction. Jit64 postpones emitting farcode until the
 // farcode actually is needed, saving it from having to emit farcode for most instructions.
 // TODO: Perhaps implement something similar to Jit64. But using more RAM isn't much of a problem.
-constexpr size_t FAR_CODE_SIZE = 1024 * 1024 * 64;
+constexpr size_t FAR_CODE_SIZE = 1024 * 1024 * 8;
 constexpr size_t TOTAL_CODE_SIZE = NEAR_CODE_SIZE * 2 + FAR_CODE_SIZE * 2;
 
-JitArm64::JitArm64(Core::System& system)
-    : JitBase(system), m_float_emit(this),
-      m_disassembler(HostDisassembler::Factory(HostDisassembler::Platform::aarch64))
+JitArm64::JitArm64(PowerPC::CPUContext& context) : JitBase(context), m_float_emit(this)
 {
 }
 
@@ -80,7 +82,7 @@ bool JitArm64::Init()
 
 void JitArm64::SetBlockLinkingEnabled(bool enabled)
 {
-  jo.enableBlocklink = enabled && !SConfig::GetInstance().bJITNoBlockLinking;
+  jo.enableBlocklink = enabled;
 }
 
 void JitArm64::SetOptimizationEnabled(bool enabled)
@@ -99,8 +101,15 @@ void JitArm64::SetOptimizationEnabled(bool enabled)
   }
 }
 
+bool JitArm64::HandleFault(uintptr_t access_address, SContext* ctx)
+{
+  // Nothing in a block accesses guest memory yet: A4 backpatches fastmem accesses here.
+  return false;
+}
+
 void JitArm64::ClearCache()
 {
+  AbortIfInBlock("ClearCache was called");
   m_fault_to_handler.clear();
 
   blocks.Clear();
@@ -182,13 +191,14 @@ void JitArm64::Shutdown()
 
 void JitArm64::FallBackToInterpreter(UGeckoInstruction inst)
 {
+  m_fell_back = true;
   FlushCarry();
   gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
   fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
 
-  if (js.op->canEndBlock)
   {
-    // also flush the program counter
+    // What Interpreter::SingleStep sets before an instruction: pc is where an exception, or a host
+    // fault of the access it makes, is reported.
     auto WA = gpr.GetScopedReg();
     MOVI2R(WA, js.compilerPC);
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(pc));
@@ -197,7 +207,7 @@ void JitArm64::FallBackToInterpreter(UGeckoInstruction inst)
   }
 
   Interpreter::Instruction instr = Interpreter::GetInterpreterOp(inst);
-  ABI_CallFunction(instr, &m_system.GetInterpreter(), inst.hex);
+  ABI_CallFunction(instr, &m_context.GetInterpreter(), inst.hex);
 
   // If the instruction wrote to any registers which were marked as discarded,
   // we must mark them as no longer discarded
@@ -211,13 +221,15 @@ void JitArm64::FallBackToInterpreter(UGeckoInstruction inst)
   if (js.op->opinfo->flags & FL_SET_MSR)
     EmitUpdateMembase();
 
+  WriteExitIfExceptionPending();
+
   if (js.op->canEndBlock)
   {
     if (js.isLastInstruction)
     {
       auto WA = gpr.GetScopedReg();
       LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(npc));
-      WriteExceptionExit(WA);
+      WriteExit(WA);
     }
     else
     {
@@ -230,10 +242,31 @@ void JitArm64::FallBackToInterpreter(UGeckoInstruction inst)
         CMP(WB, WA);
       }
       FixupBranch c = B(CC_EQ);
-      WriteExceptionExit(WA);
+      WriteExit(WA);
       SetJumpTarget(c);
     }
   }
+}
+
+// Interpreter::icbi only tells the host, so the blocks of the line are dropped here, from the
+// registers in memory, before it runs.
+void JitArm64::icbi(UGeckoInstruction inst)
+{
+  FlushCarry();
+  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
+  {
+    auto WA = gpr.GetScopedReg();
+    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF_GPR(inst.RB));
+    if (inst.RA != 0)
+    {
+      auto WB = gpr.GetScopedReg();
+      LDR(IndexType::Unsigned, WB, PPC_REG, PPCSTATE_OFF_GPR(inst.RA));
+      ADD(WA, WA, WB);
+    }
+    ABI_CallFunction(&JitBase::InvalidateICacheLineFromJIT, static_cast<JitBase*>(this),
+                     static_cast<ARM64Reg>(WA));
+  }
+  FallBackToInterpreter(inst);
 }
 
 void JitArm64::DoNothing(UGeckoInstruction inst)
@@ -568,6 +601,38 @@ void JitArm64::WriteBLRExit(Arm64Gen::ARM64Reg dest)
   B(dispatcher);
 }
 
+// Leaves the block with pc at the instruction that raised an exception. The host is called from
+// do_timing, since it may run guest code or clear the cache, which a block must not be running in.
+void JitArm64::WriteExceptionExit(u32 destination)
+{
+  MOVI2R(DISPATCHER_PC, destination);
+  DoDownCount();
+  B(GetAsmRoutines()->do_timing);
+}
+
+// For the end of an instruction that ran in C++, after its registers are flushed
+void JitArm64::WriteExitIfExceptionPending()
+{
+  auto WA = gpr.GetScopedReg();
+  LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
+  FixupBranch no_exception = CBZ(WA);
+
+  const bool switch_to_far_code = !IsInFarCode();
+  if (switch_to_far_code)
+  {
+    FixupBranch handle_exception = B();
+    SwitchToFarCode();
+    SetJumpTarget(handle_exception);
+  }
+
+  WriteExceptionExit(js.compilerPC);
+
+  if (switch_to_far_code)
+    SwitchToNearCode();
+
+  SetJumpTarget(no_exception);
+}
+
 void JitArm64::WriteConditionalExceptionExit(int exception, u64 increment_sp_on_exit)
 {
   auto WA = gpr.GetScopedReg();
@@ -596,7 +661,7 @@ void JitArm64::WriteConditionalExceptionExit(int exception, ARM64Reg temp_gpr, A
   gpr.Flush(FlushMode::MaintainState, temp_gpr);
   fpr.Flush(FlushMode::MaintainState, temp_fpr);
 
-  WriteExceptionExit(js.compilerPC, false, true);
+  WriteExceptionExit(js.compilerPC);
 
   if (switch_to_far_code)
     SwitchToNearCode();
@@ -612,16 +677,94 @@ void JitArm64::DumpCode(const u8* start, const u8* end)
   WARN_LOG_FMT(DYNA_REC, "Code dump from {} to {}:\n{}", fmt::ptr(start), fmt::ptr(end), output);
 }
 
+void JitArm64::sc(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITBranchOff);
+
+  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+  fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+
+  {
+    // The host reads the LEV field of the word (PPC SystemCall).
+    auto WA = gpr.GetScopedReg();
+    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
+    ORR(WA, WA, LogicalImm(EXCEPTION_SYSCALL, GPRSize::B32));
+    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
+    MOVI2R(WA, inst.hex);
+    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(syscall_inst));
+  }
+
+  WriteExceptionExit(js.compilerPC);
+}
+
+void JitArm64::Run()
+{
+  Run(m_context.GetHost());
+}
+
+PowerPC::RunEnd JitArm64::Run(PowerPC::Host& host, int max_instructions)
+{
+  // The routine that a nested run enters writes the stack pointer that its exit goes back to, and
+  // the outer run's exit needs its own again.
+  u8* const stored_stack_pointer = m_ppc_state.stored_stack_pointer;
+  const PowerPC::RunEnd end =
+      m_context.GetInterpreter().RunFrameLoop(&host, max_instructions, RunLoop, this);
+  m_ppc_state.stored_stack_pointer = stored_stack_pointer;
+  return end;
+}
+
+void JitArm64::RunLoop(void* core, PowerPC::RunFrame& frame, bool after_fault)
+{
+  JitArm64& jit = *static_cast<JitArm64*>(core);
+  // The routine's first poll hands out the budget. A host fault ends the instruction that made
+  // it: the cycle that the block did not get to charge is taken here.
+  jit.m_ppc_state.downcount = after_fault ? jit.m_ppc_state.downcount - 1 : 0;
+  reinterpret_cast<CompiledCode>(jit.enter_code)();
+  frame.in_block = false;
+}
+
+// What do_timing calls, with the registers in memory: the host for a pending exception, then the
+// budget and the stop flag. Returns true when the run is over. It is the dispatcher, not a block:
+// the host may run guest code or clear the cache.
+bool JitArm64::Poll(JitArm64& jit)
+{
+  PowerPC::PowerPCState& ppc_state = jit.m_ppc_state;
+  Interpreter& interpreter = jit.m_context.GetInterpreter();
+  PowerPC::RunFrame& frame = interpreter.GetFrame();
+  frame.in_block = false;
+  if (ppc_state.Exceptions != 0)
+  {
+    // The SYSCALL rule and the host call, which says where to go on (npc)
+    interpreter.CheckExceptions();
+    ppc_state.pc = ppc_state.npc;
+  }
+  if (!frame.stop && ppc_state.downcount <= 0)
+    jit.RefillDowncount(frame);
+  frame.in_block = true;
+  return frame.stop;
+}
+
+void JitArm64::SingleStep()
+{
+  // One block: a budget of 1 is spent by any block
+  Run(m_context.GetHost(), 1);
+}
+
 void JitArm64::Jit(u32 em_address)
 {
+  // The dispatcher calls this, and a full cache is cleared in it
+  PowerPC::RunFrame& frame = m_context.GetInterpreter().GetFrame();
+  const bool in_block = std::exchange(frame.in_block, false);
   Jit(em_address, true);
+  frame.in_block = in_block;
 }
 
 void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 {
   CleanUpAfterStackFault();
 
-  if (SConfig::GetInstance().bJITNoBlockCache)
+  if (bJITNoBlockCache)
     ClearCache();
   FreeRanges();
 
@@ -636,12 +779,10 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 
   if (code_block.m_memory_exception)
   {
-    // Address of instruction could not be translated
-    m_ppc_state.npc = nextPC;
+    // The first instruction cannot be read. The dispatcher hands the ISI to the host, at pc, and
+    // charges a cycle so that a host that retries cannot outrun the budget.
     m_ppc_state.Exceptions |= EXCEPTION_ISI;
-    m_system.GetPowerPC().CheckExceptions();
-    m_system.GetJitInterface().UpdateMembase();
-    WARN_LOG_FMT(POWERPC, "ISI exception at {:#010x}", nextPC);
+    m_ppc_state.downcount -= 1;
     return;
   }
 
@@ -683,7 +824,7 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
         m_fault_to_handler.emplace(near_start, m_fault_to_handler_temp);
       }
 
-      blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
+      blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block);
       return;
     }
   }
@@ -793,7 +934,9 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     js.fpr_is_store_safe = op.fprIsStoreSafeBeforeInst;
     js.instructionsLeft = (code_block.m_num_instructions - 1) - i;
     const GekkoOPInfo* opinfo = op.opinfo;
-    js.downcountAmount += opinfo->num_cycles;
+    // An illegal instruction costs 0 in PPCTables; every op costs at least the cycle that a
+    // retrying host would otherwise get for free
+    js.downcountAmount += std::max(1u, opinfo->num_cycles);
     js.isLastInstruction = i == (code_block.m_num_instructions - 1);
 
     // Skip calling UpdateLastUsed for lmw/stmw - it usually hurts more than it helps

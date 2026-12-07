@@ -134,7 +134,10 @@ protected:
   static constexpr bool bJITPairedOff = false;
   static constexpr bool bJITSystemRegistersOff = false;
   static constexpr bool bJITBranchOff = false;
-  static constexpr bool bJITRegisterCacheOff = false;
+  // On, every instruction is flushed and compiled alone, and constant propagation is off. The
+  // JIT starts like that, with every instruction run by the interpreter; G1-a turns it off when
+  // the integer instructions are native.
+  static constexpr bool bJITRegisterCacheOff = true;
   static constexpr bool bJITNoBlockCache = false;
   static constexpr bool m_enable_branch_following = true;
   static constexpr bool m_enable_float_exceptions = false;
@@ -143,6 +146,10 @@ protected:
   static constexpr bool m_fprf = true;
   static constexpr bool m_accurate_nans = true;
   static constexpr bool m_accurate_fmadds = true;
+  // Upstream's session setting. G6 decides it with the rest of the FP exactness rules.
+  static constexpr bool m_use_fma = true;
+  // FPCR.AH: Arm64FPURoundMode sets only FZ, so the fcmp fast path must not assume AH (G5-a)
+  static constexpr bool m_host_afp = false;
   static constexpr bool m_fastmem_enabled = true;
   static constexpr bool m_accurate_cpu_cache_enabled = false;
 

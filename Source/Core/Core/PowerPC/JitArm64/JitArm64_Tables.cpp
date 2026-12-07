@@ -7,6 +7,7 @@
 
 #include "Common/Assert.h"
 #include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/PPCTables.h"
 
 namespace
 {
@@ -16,7 +17,7 @@ struct JitArm64OpTemplate
   JitArm64::Instruction fn;
 };
 
-constexpr std::array<JitArm64OpTemplate, 54> s_primary_table{{
+constexpr std::array<JitArm64OpTemplate, 5> s_primary_table{{
     {19, &JitArm64::DynaRunTable19},  // RunTable19
     {31, &JitArm64::DynaRunTable31},  // RunTable31
     {59, &JitArm64::DynaRunTable59},  // RunTable59
@@ -24,20 +25,17 @@ constexpr std::array<JitArm64OpTemplate, 54> s_primary_table{{
     {17, &JitArm64::sc},  // sc
 }};
 
-constexpr std::array<JitArm64OpTemplate, 13> s_table19{{
+constexpr std::array<JitArm64OpTemplate, 0> s_table19{};
+
+constexpr std::array<JitArm64OpTemplate, 1> s_table31{{
+    {982, &JitArm64::icbi},  // icbi
 }};
 
-constexpr std::array<JitArm64OpTemplate, 107> s_table31{{
-}};
+constexpr std::array<JitArm64OpTemplate, 0> s_table59{};
 
-constexpr std::array<JitArm64OpTemplate, 9> s_table59{{
-}};
+constexpr std::array<JitArm64OpTemplate, 0> s_table63{};
 
-constexpr std::array<JitArm64OpTemplate, 15> s_table63{{
-}};
-
-constexpr std::array<JitArm64OpTemplate, 10> s_table63_2{{
-}};
+constexpr std::array<JitArm64OpTemplate, 0> s_table63_2{};
 
 constexpr std::array<JitArm64::Instruction, 64> s_dyna_op_table = []() consteval {
   std::array<JitArm64::Instruction, 64> table{};
@@ -139,7 +137,17 @@ void JitArm64::DynaRunTable63(UGeckoInstruction inst)
 
 void JitArm64::CompileInstruction(PPCAnalyst::CodeOp& op)
 {
+  m_fell_back = false;
   (this->*s_dyna_op_table[op.inst.OPCD])(op.inst);
+
+  // The interpreter raises the privileged-instruction exception (plan section 3); sc raises its own
+  ASSERT_MSG(DYNA_REC, !(op.opinfo->flags & FL_PRIVILEGED) || m_fell_back,
+             "A privileged instruction must run in the interpreter");
+  ASSERT_MSG(DYNA_REC, op.inst.OPCD != 17 || !m_fell_back, "sc must not run in the interpreter");
+  // The analyzer ends the block at such an op and the closing exit is written only for a broken
+  // block, so a native row has to write its own exit (sc does)
+  ASSERT_MSG(DYNA_REC, !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17,
+             "A native op that ends the block must write its own exit");
 
   PPCTables::CountInstructionCompile(op.opinfo, js.compilerPC);
 }

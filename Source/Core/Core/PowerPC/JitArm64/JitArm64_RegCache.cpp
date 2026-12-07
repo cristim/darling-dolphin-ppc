@@ -940,8 +940,10 @@ void Arm64FPRCache::FlushRegister(size_t preg, FlushMode mode, ARM64Reg tmp_reg)
 
 void Arm64FPRCache::FlushRegisters(BitSet32 regs, FlushMode mode, ARM64Reg tmp_reg)
 {
+  // A register that an instruction ran in C++ with is already in memory and not in the cache
   for (int j : regs)
-    FlushRegister(j, mode, tmp_reg);
+    if (m_guest_registers[j].IsInHostRegister())
+      FlushRegister(j, mode, tmp_reg);
 }
 
 BitSet32 Arm64FPRCache::GetCallerSavedUsed() const
