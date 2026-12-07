@@ -5,6 +5,7 @@
 // the behaviour the PowerPC architecture defines for user mode ("PowerPC Microprocessor Family:
 // The Programming Environments for 32-Bit Microprocessors").
 
+#include <atomic>
 #include <bit>
 #include <csignal>
 #include <cstdio>
@@ -14,8 +15,10 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "Common/CommonTypes.h"
+#include "Common/FPURoundMode.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -84,7 +87,15 @@ constexpr u32 fdivs(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | 
 constexpr u32 fsqrt(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
 constexpr u32 fsqrts(u32 fd, u32 fb) { return (59u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
 constexpr u32 mffs(u32 fd) { return (63u << 26) | (fd << 21) | (583 << 1); }
+constexpr u32 bc(u32 bo, u32 bi, s32 offset)
+{
+  return (16u << 26) | (bo << 21) | (bi << 16) | (u32(offset) & 0xfffc);
+}
+constexpr u32 bge(s32 offset) { return bc(4, 0, offset); }
+constexpr u32 cmpw(u32 crf, u32 ra, u32 rb) { return X(0, crf << 2, ra, rb); }
+constexpr u32 isync() { return (19u << 26) | (150 << 1); }
 constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
+constexpr u32 mtfsfi(u32 crfd, u32 imm) { return (63u << 26) | (crfd << 23) | (imm << 12) | (134 << 1); }
 constexpr u32 fctiwz(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (15 << 1); }
 constexpr u32 BLR = 0x4e800020;
 constexpr u32 SC = 0x44000002;
@@ -368,6 +379,91 @@ void TestSquareRoot()
   CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 56)) >> (31 - 22)) & 1, 1u);
 }
 
+// FPSCR[RN] must reach the host's own floating-point rounding, which the interpreter's arithmetic
+// uses, and FPSCR[NI] its flush to zero.
+void TestRoundingModes()
+{
+  // 0.75 ulp of 1.0: the modes give a different result for 1.0 + it and for -1.0 - it
+  const double ulp = std::bit_cast<double>(std::bit_cast<u64>(1.0) + 1) - 1.0;
+  const double tiny = 0.75 * ulp;
+  const double one_up = 1.0 + ulp;
+  // RN: nearest, toward zero, toward +infinity, toward -infinity
+  const double expected_pos[] = {one_up, 1.0, one_up, 1.0};
+  const double expected_neg[] = {-one_up, -1.0, -1.0, -one_up};
+
+  Machine m;
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA);
+  m.mmu.Write<u64>(std::bit_cast<u64>(tiny), DATA + 8);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-1.0), DATA + 16);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-tiny), DATA + 24);
+  for (u32 rn = 0; rn < 4; rn++)
+  {
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), lfd(3, 16, 4), lfd(4, 24, 4), mtfsfi(7, rn),
+           fadd(5, 1, 2), fadd(6, 3, 4), stfd(5, 32, 4), stfd(6, 40, 4)});
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 32), std::bit_cast<u64>(expected_pos[rn]));
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 40), std::bit_cast<u64>(expected_neg[rn]));
+  }
+
+  // 1.5 * DBL_MIN - DBL_MIN is a denormal, which non-IEEE mode (NI, FPSCR bit 29) flushes to zero
+  const double min_normal = std::bit_cast<double>(u64(1) << 52);
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.5 * min_normal), DATA);
+  m.mmu.Write<u64>(std::bit_cast<u64>(-min_normal), DATA + 8);
+  for (const u32 ni : {0u, 4u})
+  {
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), mtfsfi(7, ni), fadd(3, 1, 2), stfd(3, 16, 4)});
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 16), ni ? u64(0) : std::bit_cast<u64>(0.5 * min_normal));
+  }
+
+  Common::FPU::LoadDefaultSIMDState();
+}
+
+// The guest idiom lwz; cmpw; bne; isync; lwz is an acquire: a guest thread that reads a flag and
+// then, after the isync, the data the flag guards, must not see data older than the flag. A branch
+// does not order loads on aarch64, so the interpreter's isync has to be a real fence. The writer
+// keeps storing increasing values with no handshake, so the reader's branch is always predicted
+// right and its loads can run out of order. Without the fence this fails only on weakly ordered
+// hardware, and only some of the time.
+void TestIsyncAcquire()
+{
+  constexpr u32 FLAG = DATA;
+  constexpr u32 DATA_WORD = DATA + 0x100;  // another cache line
+  constexpr s32 READS_HIGH = 0x100;        // 0x1000000 reads
+
+  // r3 is the flag, r5 the data read after it, r9 counts the reads where the data is older
+  const std::vector<u32> code = {
+      li(4, DATA), li(9, 0), addis(5, 0, READS_HIGH), mtspr(SPR_CTR, 5),
+      lwz(3, FLAG - DATA, 4),              // loop:
+      cmpw(0, 3, 3),
+      bne(4),                              // never taken: makes the isync's control dependency
+      isync(),
+      lwz(5, DATA_WORD - DATA, 4),
+      cmpw(0, 5, 3),
+      bge(8),
+      addi(9, 9, 1),                       // stale data
+      bdnz(-32),                           // loop
+  };
+
+  Machine reader;
+  reader.Load(code);
+  std::atomic<bool> done = false;
+  std::thread reader_thread([&] {
+    reader.RunLoaded(code.size(), 1 << 30);
+    done.store(true, std::memory_order_relaxed);
+  });
+  auto word = [&](u32 address) {
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(reader.mmu.HostAddress(address)));
+  };
+  // i stays below 2^31, as cmpw compares signed
+  for (u32 i = 1; !done.load(std::memory_order_relaxed); i += i < 0x7fffffff)
+  {
+    word(DATA_WORD).store(std::byteswap(i), std::memory_order_relaxed);
+    word(FLAG).store(std::byteswap(i), std::memory_order_release);
+  }
+  reader_thread.join();
+  CHECK_EQ(reader.state.pc, CODE + u32(code.size()) * 4);
+  CHECK_EQ(reader.state.gpr[9], 0u);
+}
+
 // Records the exceptions of a guest whose memory has a hole, and stops at an ISI
 class FaultHost final : public PowerPC::Host
 {
@@ -402,12 +498,16 @@ void HostFaultHandler(int sig, siginfo_t* info, void*)
 
 void TestHostFault()
 {
-  // Three pages of guest memory, the middle one inaccessible
-  constexpr u32 PAGE = 0x1000;
+  // Three pages of guest memory, the middle one inaccessible. mprotect works on host pages, which
+  // are 16 KiB on some aarch64 hosts; li takes at most 0x7fff.
+  const u32 PAGE = static_cast<u32>(sysconf(_SC_PAGESIZE));
+  CHECK_EQ(PAGE <= 0x4000, true);
+  if (PAGE > 0x4000)
+    return;
   u8* memory = static_cast<u8*>(
       mmap(nullptr, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   CHECK_EQ(memory != MAP_FAILED, true);
-  mprotect(memory + PAGE, PAGE, PROT_NONE);
+  CHECK_EQ(mprotect(memory + PAGE, PAGE, PROT_NONE), 0);
 
   struct sigaction action = {}, old_segv, old_bus;
   action.sa_sigaction = HostFaultHandler;
@@ -472,8 +572,10 @@ int main()
       {"Reservation", TestReservation},
       {"ReservationThreads", TestReservationThreads},
       {"Dcbz", TestDcbz},
+      {"IsyncAcquire", TestIsyncAcquire},
       {"FloatingPoint", TestFloatingPoint},
       {"SquareRoot", TestSquareRoot},
+      {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
   };
   for (const auto& [name, test] : tests)

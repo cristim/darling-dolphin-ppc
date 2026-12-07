@@ -19,6 +19,8 @@ set(DOLPHIN_PPC_SOURCES
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
 	list(APPEND DOLPHIN_PPC_SOURCES Source/Core/Common/x64FPURoundMode.cpp)
+elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+	list(APPEND DOLPHIN_PPC_SOURCES Source/Core/Common/Arm64FPURoundMode.cpp)
 else()
 	message(FATAL_ERROR "darling-dolphin-ppc: no floating-point mode code for ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
@@ -31,6 +33,8 @@ set_target_properties(dolphin-ppc PROPERTIES
 	CXX_EXTENSIONS OFF
 	POSITION_INDEPENDENT_CODE ON
 )
+# A guest fmul and fadd each round; the compiler must not fuse them into one rounding.
+target_compile_options(dolphin-ppc PRIVATE -ffp-contract=off)
 target_include_directories(dolphin-ppc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Source/Core)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
 	# Dolphin's name for the host architecture

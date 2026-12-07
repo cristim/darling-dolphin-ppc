@@ -3,6 +3,8 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
+#include <atomic>
+
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
@@ -319,7 +321,9 @@ void Interpreter::mcrf(Interpreter& interpreter, UGeckoInstruction inst)
 
 void Interpreter::isync(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  // shouldn't do anything
+  // lwz; cmp; bne; isync is the idiom for an acquire: the loads after the isync must not be done
+  // before the load the branch depends on. A branch does not order loads on aarch64.
+  std::atomic_thread_fence(std::memory_order_acquire);
 }
 
 // the following commands read from FPSCR
