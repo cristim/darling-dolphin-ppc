@@ -17,7 +17,7 @@ struct JitArm64OpTemplate
   JitArm64::Instruction fn;
 };
 
-constexpr std::array<JitArm64OpTemplate, 27> s_primary_table{{
+constexpr std::array<JitArm64OpTemplate, 38> s_primary_table{{
     {19, &JitArm64::DynaRunTable19},  // RunTable19
     {31, &JitArm64::DynaRunTable31},  // RunTable31
     {59, &JitArm64::DynaRunTable59},  // RunTable59
@@ -48,7 +48,19 @@ constexpr std::array<JitArm64OpTemplate, 27> s_primary_table{{
 
     {32, &JitArm64::lXX},  // lwz
     {33, &JitArm64::lXX},  // lwzu
+    {34, &JitArm64::lXX},  // lbz
+    {35, &JitArm64::lXX},  // lbzu
+    {40, &JitArm64::lXX},  // lhz
+    {41, &JitArm64::lXX},  // lhzu
+    {42, &JitArm64::lXX},  // lha
+    {43, &JitArm64::lXX},  // lhau
+
+    {44, &JitArm64::stX},  // sth
+    {45, &JitArm64::stX},  // sthu
     {36, &JitArm64::stX},  // stw
+    {37, &JitArm64::stX},  // stwu
+    {38, &JitArm64::stX},  // stb
+    {39, &JitArm64::stX},  // stbu
 }};
 
 constexpr std::array<JitArm64OpTemplate, 11> s_table19{{
@@ -66,7 +78,7 @@ constexpr std::array<JitArm64OpTemplate, 11> s_table19{{
     {0, &JitArm64::mcrf},  // mcrf
 }};
 
-constexpr std::array<JitArm64OpTemplate, 51> s_table31{{
+constexpr std::array<JitArm64OpTemplate, 69> s_table31{{
     {266, &JitArm64::addx},     // addx
     {778, &JitArm64::addx},     // addox
     {10, &JitArm64::addcx},     // addcx
@@ -119,6 +131,26 @@ constexpr std::array<JitArm64OpTemplate, 51> s_table31{{
     {19, &JitArm64::mfcr},    // mfcr
     {144, &JitArm64::mtcrf},  // mtcrf
     {512, &JitArm64::mcrxr},  // mcrxr
+
+    {23, &JitArm64::lXX},   // lwzx
+    {55, &JitArm64::lXX},   // lwzux
+    {279, &JitArm64::lXX},  // lhzx
+    {311, &JitArm64::lXX},  // lhzux
+    {343, &JitArm64::lXX},  // lhax
+    {375, &JitArm64::lXX},  // lhaux
+    {87, &JitArm64::lXX},   // lbzx
+    {119, &JitArm64::lXX},  // lbzux
+    {534, &JitArm64::lXX},  // lwbrx
+    {790, &JitArm64::lXX},  // lhbrx
+
+    {151, &JitArm64::stX},  // stwx
+    {183, &JitArm64::stX},  // stwux
+    {407, &JitArm64::stX},  // sthx
+    {439, &JitArm64::stX},  // sthux
+    {215, &JitArm64::stX},  // stbx
+    {247, &JitArm64::stX},  // stbux
+    {662, &JitArm64::stX},  // stwbrx
+    {918, &JitArm64::stX},  // sthbrx
 
     {982, &JitArm64::icbi},  // icbi
 }};
