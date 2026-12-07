@@ -154,12 +154,6 @@ void Interpreter::Stop()
   m_frame->end_block = true;
 }
 
-void Interpreter::SystemCall(UGeckoInstruction inst)
-{
-  CallHost([this, inst] { GetHost().SystemCall(m_ppc_state, inst.hex); });
-  m_frame->end_block = true;
-}
-
 void Interpreter::unknown_instruction(Interpreter& interpreter, UGeckoInstruction inst)
 {
   GenerateProgramException(interpreter.m_ppc_state, ProgramExceptionCause::IllegalInstruction);
@@ -167,8 +161,18 @@ void Interpreter::unknown_instruction(Interpreter& interpreter, UGeckoInstructio
 
 void Interpreter::CheckExceptions()
 {
-  // The host takes the exception and says where execution goes on (npc).
-  m_ppc_state.npc = m_ppc_state.pc;
-  CallHost([this] { GetHost().Exception(m_ppc_state); });
+  if (m_ppc_state.Exceptions & EXCEPTION_SYSCALL)
+  {
+    // Execution goes on after the sc, unless the host says otherwise (npc).
+    m_ppc_state.Exceptions &= ~EXCEPTION_SYSCALL;
+    m_ppc_state.npc = m_ppc_state.pc + sizeof(UGeckoInstruction);
+    CallHost([this] { GetHost().SystemCall(m_ppc_state, m_ppc_state.syscall_inst); });
+  }
+  else
+  {
+    // The host takes the exception and says where execution goes on (npc).
+    m_ppc_state.npc = m_ppc_state.pc;
+    CallHost([this] { GetHost().Exception(m_ppc_state); });
+  }
   m_frame->end_block = true;
 }

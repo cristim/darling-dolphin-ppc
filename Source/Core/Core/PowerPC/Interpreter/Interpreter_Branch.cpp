@@ -104,5 +104,6 @@ void Interpreter::rfi(Interpreter& interpreter, UGeckoInstruction inst)
 
 void Interpreter::sc(Interpreter& interpreter, UGeckoInstruction inst)
 {
-  interpreter.SystemCall(inst);
+  interpreter.m_ppc_state.Exceptions |= EXCEPTION_SYSCALL;
+  interpreter.m_ppc_state.syscall_inst = inst.hex;
 }

@@ -267,7 +267,6 @@ public:
 
 private:
   void CheckExceptions();
-  void SystemCall(UGeckoInstruction inst);
   template <typename F>
   void CallHost(F&& f);
 

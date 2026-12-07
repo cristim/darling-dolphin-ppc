@@ -139,6 +139,10 @@ public:
     syscalls++;
     last_sc = inst;
     last_r0 = ppc_state.gpr[0];
+    sc_pc = ppc_state.pc;
+    sc_npc = ppc_state.npc;
+    sc_syscall_inst = ppc_state.syscall_inst;
+    sc_exceptions = ppc_state.Exceptions;
     // A system call returns its result in r3.
     ppc_state.gpr[3] = ppc_state.gpr[3] + 1;
   }
@@ -158,6 +162,11 @@ public:
   int syscalls = 0;
   u32 last_sc = 0;
   u32 last_r0 = 0;
+  // The state as the host saw it in its last SystemCall
+  u32 sc_pc = 0;
+  u32 sc_npc = 0;
+  u32 sc_syscall_inst = 0;
+  u32 sc_exceptions = 0;
   int exceptions = 0;
   u32 last_exception = 0;
   u32 last_srr1 = 0;
@@ -256,6 +265,19 @@ void TestSystemCallLevel()
   m.Run({SC1});
   // The LEV field reaches the host
   CHECK_EQ((m.host.last_sc >> 5) & 0x7f, 1u);
+}
+
+void TestSystemCallState()
+{
+  Machine m;
+  m.Run({li(3, 1), SC1, li(4, 2)});
+  CHECK_EQ(m.host.sc_pc, CODE + 4);
+  CHECK_EQ(m.host.sc_npc, CODE + 8);
+  CHECK_EQ(m.host.sc_syscall_inst, SC1);
+  CHECK_EQ(m.host.sc_exceptions & EXCEPTION_SYSCALL, 0u);
+  CHECK_EQ(m.state.Exceptions, 0u);
+  CHECK_EQ(m.host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[4], 2u);
 }
 
 void TestUnknownInstruction()
@@ -761,6 +783,7 @@ int main()
       {"Branches", TestBranches},
       {"SystemCall", TestSystemCall},
       {"SystemCallLevel", TestSystemCallLevel},
+      {"SystemCallState", TestSystemCallState},
       {"UnknownInstruction", TestUnknownInstruction},
       {"PrivilegedInstructions", TestPrivilegedInstructions},
       {"Trap", TestTrap},
