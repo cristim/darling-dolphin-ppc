@@ -7,7 +7,6 @@
 #include "Common/CommonTypes.h"
 
 #include "Core/Core.h"
-#include "Core/CoreTiming.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -104,22 +103,6 @@ void JitArm64::bx(UGeckoInstruction inst)
   gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
   fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
 
-  if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
-  {
-    if (WA == ARM64Reg::INVALID_REG)
-      WA = gpr.GetScopedReg();
-
-    // make idle loops go faster
-    ARM64Reg XA = EncodeRegTo64(WA);
-
-    MOVP2R(XA, &CoreTiming::GlobalIdle);
-    BLR(XA);
-    WA.Unlock();
-
-    WriteExceptionExit(js.op->branchTo);
-    return;
-  }
-
   WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4, WA);
 }
 
@@ -187,20 +170,7 @@ void JitArm64::bcx(UGeckoInstruction inst)
     gpr.Flush(FlushMode::MaintainState, WB);
     fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
 
-    if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
-    {
-      // make idle loops go faster
-      ARM64Reg XA = EncodeRegTo64(WA);
-
-      MOVP2R(XA, &CoreTiming::GlobalIdle);
-      BLR(XA);
-
-      WriteExceptionExit(js.op->branchTo);
-    }
-    else
-    {
       WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4, WA);
-    }
 
     if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
       SetJumpTarget(pConditionDontBranch);
@@ -298,20 +268,7 @@ void JitArm64::bclrx(UGeckoInstruction inst)
     gpr.Flush(conditional ? FlushMode::MaintainState : FlushMode::Full, WB);
     fpr.Flush(conditional ? FlushMode::MaintainState : FlushMode::Full, ARM64Reg::INVALID_REG);
 
-    if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
-    {
-      // make idle loops go faster
-      ARM64Reg XA = EncodeRegTo64(WA);
-
-      MOVP2R(XA, &CoreTiming::GlobalIdle);
-      BLR(XA);
-
-      WriteExceptionExit(js.op->branchTo);
-    }
-    else
-    {
       WriteBLRExit(WA);
-    }
 
     if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
       SetJumpTarget(pConditionDontBranch);
