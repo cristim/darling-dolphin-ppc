@@ -4,13 +4,10 @@
 #include "Core/PowerPC/Jit64/Jit.h"
 
 #include <map>
-#include <span>
-#include <sstream>
 #include <string>
 #include <utility>
 
 #include <fmt/format.h>
-#include <fmt/ostream.h>
 
 // for the PROFILER stuff
 #ifdef _WIN32
@@ -18,9 +15,7 @@
 #endif
 
 #include "Common/CommonTypes.h"
-#include "Common/GekkoDisassembler.h"
 #include "Common/HostDisassembler.h"
-#include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Common/x64ABI.h"
@@ -445,29 +440,6 @@ void Jit64::DoNothing(UGeckoInstruction _inst)
   // Yup, just don't do anything.
 }
 
-void Jit64::ImHere(Jit64& jit)
-{
-  auto& ppc_state = jit.m_ppc_state;
-  static File::IOFile f;
-  if (jit.m_im_here_log)
-  {
-    if (!f)
-      f.Open("log64.txt", "w");
-
-    f.WriteString(fmt::format("{0:08x}\n", ppc_state.pc));
-  }
-  auto& been_here = jit.m_been_here;
-  auto it = been_here.find(ppc_state.pc);
-  if (it != been_here.end())
-  {
-    it->second++;
-    if (it->second & 1023)
-      return;
-  }
-  INFO_LOG_FMT(DYNA_REC, "I'm here - PC = {:08x} , LR = {:08x}", ppc_state.pc, LR(ppc_state));
-  been_here[ppc_state.pc] = 1;
-}
-
 bool Jit64::Cleanup()
 {
   bool did_something = false;
@@ -768,32 +740,6 @@ void Jit64::SingleStep()
   UnprotectStack();
 }
 
-void Jit64::Trace()
-{
-  std::string regs;
-  std::string fregs;
-
-#ifdef JIT_LOG_GPR
-  for (size_t i = 0; i < std::size(m_ppc_state.gpr); i++)
-  {
-    regs += fmt::format("r{:02d}: {:08x} ", i, m_ppc_state.gpr[i]);
-  }
-#endif
-
-#ifdef JIT_LOG_FPR
-  for (size_t i = 0; i < std::size(m_ppc_state.ps); i++)
-  {
-    fregs += fmt::format("f{:02d}: {:016x} ", i, m_ppc_state.ps[i].PS0AsU64());
-  }
-#endif
-
-  DEBUG_LOG_FMT(DYNA_REC,
-                "JIT64 PC: {:08x} SRR0: {:08x} SRR1: {:08x} FPSCR: {:08x} "
-                "MSR: {:08x} LR: {:08x} {} {}",
-                m_ppc_state.pc, SRR0(m_ppc_state), SRR1(m_ppc_state), m_ppc_state.fpscr.Hex,
-                m_ppc_state.msr.Hex, m_ppc_state.spr[8], regs, fregs);
-}
-
 void Jit64::Jit(u32 em_address)
 {
   Jit(em_address, true);
@@ -814,30 +760,6 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
   FreeRanges();
 
   std::size_t block_size = m_code_buffer.size();
-
-  if (IsDebuggingEnabled())
-  {
-    // We can link blocks as long as we are not single stepping
-    EnableBlockLink();
-    EnableOptimization();
-
-    if (!IsProfilingEnabled())
-    {
-      if (m_system.GetCPU().IsStepping())
-      {
-        block_size = 1;
-
-        // Do not link this block to other blocks While single stepping
-        jo.enableBlocklink = false;
-        analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
-        analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_MERGE);
-        analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CROR_MERGE);
-        analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CARRY_MERGE);
-        analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
-      }
-      Trace();
-    }
-  }
 
   // Analyze the block, collect all instructions it is made of (including inlining,
   // if that is enabled), reorder instructions for optimal performance, and join joinable
@@ -888,10 +810,6 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
       }
 
       blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
-
-#ifdef JIT_LOG_GENERATED_CODE
-      LogGeneratedCode();
-#endif
       return;
     }
   }
@@ -948,14 +866,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
   // TODO: Test if this or AlignCode16 make a difference from GetCodePtr
   b->normalEntry = AlignCode4();
-
-  // Used to get a trace of the last few blocks before a crash, sometimes VERY useful
-  if (m_im_here_debug)
-  {
-    ABI_PushRegistersAndAdjustStack({}, 0);
-    ABI_CallFunctionP(ImHere, this);
-    ABI_PopRegistersAndAdjustStack({}, 0);
-  }
 
   // Conditionally add profiling code.
   if (IsProfilingEnabled())
@@ -1060,40 +970,9 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
     if (op.skip)
     {
-      if (IsBranchWatchEnabled())
-      {
-        // The only thing that currently sets op.skip is the BLR following optimization.
-        // If any non-branch instruction starts setting that too, this will need to be changed.
-        ASSERT(op.inst.hex == 0x4e800020);
-        WriteBranchWatch<true>(op.address, op.branchTo, op.inst, CallerSavedRegistersInUse());
-      }
     }
     else
     {
-      auto& cpu = m_system.GetCPU();
-      auto& power_pc = m_system.GetPowerPC();
-      if (IsDebuggingEnabled() && power_pc.GetBreakPoints().IsAddressBreakPoint(op.address) &&
-          !cpu.IsStepping())
-      {
-        gpr.Flush();
-        fpr.Flush();
-
-        MOV(32, PPCSTATE(pc), Imm32(op.address));
-        ABI_PushRegistersAndAdjustStack({}, 0);
-        ABI_CallFunctionP(PowerPC::CheckAndHandleBreakPointsFromJIT, &power_pc);
-        ABI_PopRegistersAndAdjustStack({}, 0);
-        MOV(64, R(RSCRATCH), ImmPtr(cpu.GetStatePtr()));
-        CMP(32, MatR(RSCRATCH), Imm32(std::to_underlying(CPU::State::Running)));
-        FixupBranch noBreakpoint = J_CC(CC_E);
-
-        Cleanup();
-        MOV(32, PPCSTATE(npc), Imm32(op.address));
-        SUB(32, PPCSTATE(downcount), Imm32(js.downcountAmount));
-        JMP(asm_routines.dispatcher_exit);
-
-        SetJumpTarget(noBreakpoint);
-      }
-
       if ((opinfo->flags & FL_USE_FPU) && !js.firstFPInstructionFound)
       {
         // This instruction uses FPU - needs to add FP exception bailout
@@ -1235,13 +1114,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
         ++js.numFloatingPointInst;
     }
 
-#if defined(_DEBUG) || defined(DEBUGFAST)
-    if (!gpr.SanityCheck() || !fpr.SanityCheck())
-    {
-      const std::string ppc_inst = Common::GekkoDisassembler::Disassemble(op.inst.hex, em_address);
-      NOTICE_LOG_FMT(DYNA_REC, "Unflushed register: {}", ppc_inst);
-    }
-#endif
     i += js.skipInstructions;
     js.skipInstructions = 0;
   }
@@ -1281,16 +1153,6 @@ void Jit64::EraseSingleBlock(const JitBlock& block)
 std::vector<JitBase::MemoryStats> Jit64::GetMemoryStats() const
 {
   return {{"near", m_free_ranges_near.get_stats()}, {"far", m_free_ranges_far.get_stats()}};
-}
-
-std::size_t Jit64::DisassembleNearCode(const JitBlock& block, std::ostream& stream) const
-{
-  return m_disassembler->Disassemble(block.normalEntry, block.near_end, stream);
-}
-
-std::size_t Jit64::DisassembleFarCode(const JitBlock& block, std::ostream& stream) const
-{
-  return m_disassembler->Disassemble(block.far_begin, block.far_end, stream);
 }
 
 BitSet32 Jit64::CallerSavedRegistersInUse(BitSet32 additional_registers) const
@@ -1351,25 +1213,6 @@ void Jit64::IntializeSpeculativeConstants()
   }
 }
 
-void Jit64::FlushRegistersBeforeSlowAccess()
-{
-  // Register values can be used by memory watchpoint conditions.
-  MemChecks& mem_checks = m_system.GetPowerPC().GetMemChecks();
-  if (mem_checks.HasAny())
-  {
-    BitSet32 gprs = mem_checks.GetGPRsUsedInConditions();
-    BitSet32 fprs = mem_checks.GetFPRsUsedInConditions();
-    if (gprs || fprs)
-    {
-      RCForkGuard gpr_guard = gpr.Fork();
-      RCForkGuard fpr_guard = fpr.Fork();
-
-      gpr.Flush(gprs);
-      fpr.Flush(fprs);
-    }
-  }
-}
-
 bool Jit64::HandleFunctionHooking(u32 address)
 {
   const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
@@ -1385,26 +1228,4 @@ bool Jit64::HandleFunctionHooking(u32 address)
   js.downcountAmount += js.st.numCycles;
   WriteExitDestInRSCRATCH();
   return true;
-}
-
-void Jit64::LogGeneratedCode() const
-{
-  std::ostringstream stream;
-
-  stream << "\nPPC Code Buffer:\n";
-  for (const PPCAnalyst::CodeOp& op :
-       std::span{m_code_buffer.data(), code_block.m_num_instructions})
-  {
-    fmt::print(stream, "0x{:08x}\t\t{}\n", op.address,
-               Common::GekkoDisassembler::Disassemble(op.inst.hex, op.address));
-  }
-
-  const JitBlock* const block = js.curBlock;
-  stream << "\nHost Near Code:\n";
-  m_disassembler->Disassemble(block->normalEntry, block->near_end, stream);
-  stream << "\nHost Far Code:\n";
-  m_disassembler->Disassemble(block->far_begin, block->far_end, stream);
-
-  // TODO C++20: std::ostringstream::view()
-  DEBUG_LOG_FMT(DYNA_REC, "{}", std::move(stream).str());
 }

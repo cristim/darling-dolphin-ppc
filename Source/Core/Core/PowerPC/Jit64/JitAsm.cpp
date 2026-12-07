@@ -94,14 +94,6 @@ void Jit64AsmRoutineManager::Generate()
 
   auto& system = m_jit.m_system;
 
-  FixupBranch dbg_exit;
-  if (enable_debugging)
-  {
-    MOV(64, R(RSCRATCH), ImmPtr(system.GetCPU().GetStatePtr()));
-    CMP(32, MatR(RSCRATCH), Imm32(std::to_underlying(CPU::State::Running)));
-    dbg_exit = J_CC(CC_NE, Jump::Near);
-  }
-
   SetJumpTarget(skipToRealDispatch);
 
   dispatcher_no_check = GetCodePtr();
@@ -234,8 +226,6 @@ void Jit64AsmRoutineManager::Generate()
 
   // Landing pad for drec space
   dispatcher_exit = GetCodePtr();
-  if (enable_debugging)
-    SetJumpTarget(dbg_exit);
 
   // Reset the stack pointer, since the BLR optimization may have pushed things onto the stack
   // without popping them.
