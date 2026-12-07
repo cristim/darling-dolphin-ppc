@@ -377,11 +377,6 @@ void Jit64::DoMergedBranch()
 
   if (js.op[1].branchAction == PPCAnalyst::BranchAction::IdleLoop)
   {
-    if (next.LK)
-      MOV(32, PPCSTATE_SPR(SPR_LR), Imm32(nextPC + 4));
-
-    const u32 destination = js.op[1].branchTo;
-    WriteIdleExit(destination);
   }
   else if (next.OPCD == 16)  // bcx
   {

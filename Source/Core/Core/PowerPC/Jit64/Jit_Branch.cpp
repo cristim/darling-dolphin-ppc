@@ -96,14 +96,7 @@ void Jit64::bx(UGeckoInstruction inst)
   if (inst.LK)
     AND(32, PPCSTATE(cr), Imm32(~(0xFF000000)));
 #endif
-  if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
-  {
-    WriteIdleExit(js.op->branchTo);
-  }
-  else
-  {
     WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4);
-  }
 }
 
 // TODO - optimize to hell and beyond
@@ -156,14 +149,7 @@ void Jit64::bcx(UGeckoInstruction inst)
     gpr.Flush();
     fpr.Flush();
 
-    if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
-    {
-      WriteIdleExit(js.op->branchTo);
-    }
-    else
-    {
       WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4);
-    }
   }
 
   if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
@@ -279,14 +265,7 @@ void Jit64::bclrx(UGeckoInstruction inst)
     gpr.Flush();
     fpr.Flush();
 
-    if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
-    {
-      WriteIdleExit(js.op->branchTo);
-    }
-    else
-    {
       WriteBLRExit();
-    }
   }
 
   if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
