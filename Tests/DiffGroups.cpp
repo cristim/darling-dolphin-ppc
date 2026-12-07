@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <span>
 #include <string>
 
 namespace
@@ -212,6 +213,139 @@ std::vector<u32> GenerateInt(std::mt19937_64& rng, u32 length, const GenOptions&
     stream.Next(length);
   return std::move(stream.words);
 }
+
+constexpr std::array<u32, 12> EDGE_VALUES = {0,          1,          31,         32,
+                                             63,         0x7fff,     0x7fffffff, 0x80000000,
+                                             0x80000001, 0xffff8000, 0xfffffffe, 0xffffffff};
+constexpr std::array<u32, 5> FEW_VALUES = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff};
+constexpr std::array<u32, 3> ROTATE_VALUES = {0x80000001, 0x7fffffff, 0xffffffff};
+constexpr std::array<u32, 5> SHIFT_AMOUNTS = {0, 1, 31, 32, 63};
+// MB, ME of 24, 31 and 16, 31 make the 0xff and 0xffff masks, which a JIT may special-case when SH
+// is a multiple of 8
+constexpr std::array<u32, 6> ROTATIONS = {0, 1, 8, 16, 24, 31};
+constexpr std::array<u32, 8> BIT_NUMBERS = {0, 1, 8, 15, 16, 23, 24, 31};
+constexpr std::array<u32, 4> FEW_BIT_NUMBERS = {0, 16, 24, 31};
+constexpr std::array<u32, 5> IMMEDIATES = {0, 1, 0x7fff, 0x8000, 0xffff};
+
+// Which registers of an instruction are the same one: its destination D, first source A, second B
+enum class Alias
+{
+  None,
+  DestA,
+  DestB,
+  AB
+};
+
+// The OE, Rc, SH, MB, ME and immediate settings to try for an instruction. Aliased variants try
+// fewer rotate masks.
+std::vector<Fields> Variants(const Op& op, bool aliased)
+{
+  std::vector<Fields> variants;
+  const Form form = op.form;
+  const bool has_rc = form == Form::XO || form == Form::X || form == Form::XSh || form == Form::M ||
+                      form == Form::MReg;
+  const std::span<const u32> bits =
+      aliased ? std::span<const u32>(FEW_BIT_NUMBERS) : std::span<const u32>(BIT_NUMBERS);
+  for (u32 oe = 0; oe < (form == Form::XO && !(op.flags & NO_OE) ? 2u : 1u); oe++)
+  {
+    for (u32 rc = 0; rc < (has_rc ? 2u : 1u); rc++)
+    {
+      Fields f{0, 0, 0, oe, rc};
+      if (form == Form::D || form == Form::DLogic || form == Form::DCmp)
+      {
+        for (const u32 imm : IMMEDIATES)
+          variants.push_back((f.imm = imm, f));
+      }
+      else if (form == Form::XSh)
+      {
+        for (const u32 sh : ROTATIONS)
+          variants.push_back((f.sh = sh, f));
+      }
+      else if (form == Form::M || form == Form::MReg)
+      {
+        for (const u32 sh : form == Form::M ? std::span<const u32>(ROTATIONS) :
+                                              std::span<const u32>(ROTATIONS).first(1))
+          for (const u32 mb : bits)
+            for (const u32 me : bits)
+              variants.push_back((f.sh = sh, f.mb = mb, f.me = me, f));
+      }
+      else
+      {
+        variants.push_back(f);
+      }
+    }
+  }
+  return variants;
+}
+
+// Every instruction, with every OE and Rc combination, over the edge operands, and with its
+// registers aliased: one instruction per stream, with its operands preset. The first source is in
+// r3, the second in r4, the destination is r5 unless aliased. n cycles the CR field of a compare and
+// the XER bits that are not edge cases of their own; Rc=1 forms and compares read SO, and the
+// instructions that read CA get both values.
+std::vector<Case> IntEdgeCases()
+{
+  constexpr u32 JUNK = 0xa5c3a5c3;
+  std::vector<Case> cases;
+  u32 n = 0;
+  for (const Op& op : OPS)
+  {
+    const bool rotate = op.form == Form::M || op.form == Form::MReg;
+    const bool reads_b = !(op.flags & NO_B) && (op.form == Form::XO || op.form == Form::X ||
+                                                op.form == Form::Cmp || op.form == Form::MReg);
+    std::vector<Alias> aliases = {Alias::None};
+    if (HasDest(op.form))
+      aliases.push_back(Alias::DestA);
+    if (reads_b && HasDest(op.form))
+      aliases.insert(aliases.end(), {Alias::DestB, Alias::AB});
+    if (op.form == Form::Cmp)
+      aliases.push_back(Alias::AB);
+    for (const Alias alias : aliases)
+    {
+      const bool aliased = alias != Alias::None;
+      const bool uses_b = reads_b && op.form != Form::MReg;
+      const std::span<const u32> some = FEW_VALUES;
+      const std::span<const u32> all = aliased ? some : std::span<const u32>(EDGE_VALUES);
+      const std::span<const u32> a_values = rotate ? std::span<const u32>(ROTATE_VALUES) : all;
+      std::span<const u32> b_values = op.form == Form::MReg ? std::span<const u32>(SHIFT_AMOUNTS) :
+                                      uses_b                ? all :
+                                                              some.first(1);
+      if (alias == Alias::AB)
+        b_values = b_values.first(1);  // rB is rA
+      const u32 reg_a = 3, reg_b = alias == Alias::AB ? reg_a : 4;
+      const u32 reg_d = alias == Alias::DestA ? reg_a : alias == Alias::DestB ? reg_b : 5;
+      const char* const alias_name = alias == Alias::DestA   ? " d=a" :
+                                     alias == Alias::DestB   ? " d=b" :
+                                     alias == Alias::AB      ? " a=b" :
+                                                               "";
+      for (Fields f : Variants(op, aliased))
+      {
+        f.rt = DestIsRa(op.form) ? reg_a : reg_d;
+        f.ra = DestIsRa(op.form) ? reg_d : reg_a;
+        f.rb = reg_b;
+        for (const u32 a : a_values)
+        {
+          for (const u32 b : b_values)
+          {
+            for (u32 ca = 0; ca < (op.flags & USES_CA ? 2u : 1u); ca++, n++)
+            {
+              f.crf = n % 8;
+              Case c;
+              c.name = std::string(op.name) + (f.oe ? " oe" : "") + (f.rc ? " rc" : "") + alias_name;
+              c.stream = {Encode(op, f)};
+              c.gprs = {{reg_d, JUNK}, {reg_b, b}, {reg_a, a}};
+              c.preset_xer = true;
+              c.xer_ca = op.flags & USES_CA ? ca : n & 1;
+              c.xer_so_ov = (n >> 1) & 3;
+              cases.push_back(std::move(c));
+            }
+          }
+        }
+      }
+    }
+  }
+  return cases;
+}
 } // namespace
 
-const Group INT_GROUP = {"int", GenerateInt, nullptr, true};
+const Group INT_GROUP = {"int", GenerateInt, IntEdgeCases, true};
