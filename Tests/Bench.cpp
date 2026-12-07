@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/CPUContext.h"
@@ -38,6 +39,8 @@ constexpr int RUNS = 5;
 constexpr u32 MEMORY_SIZE = 0x10000;
 constexpr u32 CODE = 0x1000;
 constexpr u32 FUNCTION = CODE + 0x1000;  // a page of its own, so it can be reported writable
+constexpr u32 FP_DATA = 0x3000;
+constexpr u32 LOCK = 0x3100;
 constexpr u32 SRC = 0x4000;
 constexpr u32 DST = 0x6000;
 constexpr u32 COPY_WORDS = 1024;
@@ -106,6 +109,31 @@ Kernel IcbiLoop()
           {function_word, BLR}};
 }
 
+// fadd, fsqrt, fadd: 4 instructions per iteration, with f1 = 2.0 and f2 = 1.0
+Kernel FloatLoop()
+{
+  return {"fp",
+          {mtspr(SPR_CTR, 3), li(4, FP_DATA), lfd(1, 0, 4), lfd(2, 8, 4), fadd(3, 3, 1),
+           fsqrt(4, 3), fadd(5, 4, 2), bdnz(-12), SC},
+          8,
+          [](u64 n) { return 4 + 4 * n; },
+          [](u64 n) { return n; },
+          {}};
+}
+
+// A lock taken with lwarx and stwcx. and released with a store, with an isync after the acquire
+// (the idiom that decides what an isync costs): 8 instructions per iteration
+Kernel IsyncLoop()
+{
+  return {"isync",
+          {mtspr(SPR_CTR, 3), li(7, LOCK), li(5, 1), li(8, 0), lwarx(6, 0, 7), cmpwi(0, 6, 0),
+           bne(-8), stwcx(5, 0, 7), bne(-16), isync(), stw(8, 0, 7), bdnz(-28), SC},
+          12,
+          [](u64 n) { return 4 + 8 * n; },
+          [](u64 n) { return n; },
+          {}};
+}
+
 class BenchHost final : public PowerPC::Host
 {
 public:
@@ -150,6 +178,8 @@ struct Machine
       context.GetMMU().Write<u32>(kernel.function[i], FUNCTION + u32(i) * 4);
     for (u32 i = 0; i < COPY_WORDS; i++)
       context.GetMMU().Write<u32>(i * 0x9e3779b9u, SRC + i * 4);
+    context.GetMMU().Write<u32>(0x40000000, FP_DATA);      // 2.0
+    context.GetMMU().Write<u32>(0x3ff00000, FP_DATA + 8);  // 1.0
     context.GetPPCState().pc = CODE;
   }
 
@@ -262,6 +292,42 @@ const char* CoreName(PowerPC::CoreType core)
   return "?";
 }
 
+// Virtual and resident KiB of the process, which one more context changes by what it reserves and
+// touches
+struct Footprint
+{
+  long vm_kb = 0;
+  long rss_kb = 0;
+};
+
+Footprint ReadFootprint()
+{
+  long vm = 0, rss = 0;
+  std::FILE* f = std::fopen("/proc/self/statm", "r");
+  if (f == nullptr || std::fscanf(f, "%ld %ld", &vm, &rss) != 2)
+  {
+    std::fprintf(stderr, "bench: cannot read /proc/self/statm\n");
+    std::exit(1);
+  }
+  std::fclose(f);
+  const long page_kb = sysconf(_SC_PAGESIZE) / 1024;
+  return {vm * page_kb, rss * page_kb};
+}
+
+// What one more thread costs on `core`, measured right after its context is built, before it runs
+// anything. The first context also sets up what the process shares, so one is made first.
+void PrintBookkeeping(PowerPC::CoreType core)
+{
+  std::vector<u8> memory(MEMORY_SIZE);
+  const auto base = reinterpret_cast<uintptr_t>(memory.data());
+  PowerPC::CPUContext first(base, core);
+  const Footprint before = ReadFootprint();
+  PowerPC::CPUContext second(base, core);
+  const Footprint after = ReadFootprint();
+  std::printf("%-12s virtual %8ld KiB, resident %6ld KiB per context\n", CoreName(core),
+              after.vm_kb - before.vm_kb, after.rss_kb - before.rss_kb);
+}
+
 // What the guest's mmap and mprotect would have told ProtectCode: the kernel's code read-only, or
 // nothing. A function on a page of its own is rewritten by the kernel, so the page is writable.
 void ReportPages(const Kernel& kernel, bool read_only)
@@ -318,7 +384,8 @@ int main(int argc, char** argv)
     }
   }
 
-  const std::vector<Kernel> kernels = {IntegerLoop(), CopyLoop(), CallLoop(), IcbiLoop()};
+  const std::vector<Kernel> kernels = {IntegerLoop(), CopyLoop(), CallLoop(),
+                                       FloatLoop(),   IcbiLoop(), IsyncLoop()};
   std::printf("%-6s %-12s %-9s %12s %10s %9s %8s %8s %9s\n", "kernel", "core", "mode",
               "guest insns", "time ms", "MIPS", "speedup", "blocks", "verified");
   for (const Kernel& kernel : kernels)
@@ -355,5 +422,11 @@ int main(int argc, char** argv)
     }
     ReportPages(kernel, false);
   }
+
+  std::printf("\nbookkeeping of one more thread, as measured when its context is built "
+              "(sizeof(CPUContext) = %zu bytes):\n",
+              sizeof(PowerPC::CPUContext));
+  for (const PowerPC::CoreType core : cores)
+    PrintBookkeeping(core);
   return 0;
 }
