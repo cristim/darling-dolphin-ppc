@@ -5,7 +5,6 @@
 
 #include <array>
 #include <cstddef>
-#include <iosfwd>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -27,7 +26,6 @@
 
 namespace Core
 {
-class BranchWatch;
 class System;
 }  // namespace Core
 namespace PowerPC
@@ -35,7 +33,6 @@ namespace PowerPC
 class MMU;
 struct PowerPCState;
 }  // namespace PowerPC
-class PPCSymbolDB;
 
 // #define JIT_LOG_GENERATED_CODE  // Enables logging of generated code
 // #define JIT_LOG_GPR             // Enables logging of the PPC general purpose regs
@@ -204,14 +201,6 @@ public:
   JitBase& operator=(JitBase&&) = delete;
   ~JitBase() override;
 
-  bool IsProfilingEnabled() const { return m_enable_profiling && m_enable_debugging; }
-  bool IsDebuggingEnabled() const { return m_enable_debugging; }
-  bool IsBranchWatchEnabled() const
-  {
-    auto& branch_watch = m_system.GetPowerPC().GetBranchWatch();
-    return branch_watch.GetRecordingActive();
-  }
-
   static const u8* Dispatch(JitBase& jit);
   virtual JitBaseBlockCache* GetBlockCache() = 0;
 
@@ -222,9 +211,6 @@ public:
   // Memory region name, free size, and fragmentation ratio
   using MemoryStats = std::pair<std::string_view, std::pair<std::size_t, double>>;
   virtual std::vector<MemoryStats> GetMemoryStats() const = 0;
-
-  virtual std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const = 0;
-  virtual std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const = 0;
 
   virtual const CommonAsmRoutinesBase* GetAsmRoutines() = 0;
 
@@ -242,8 +228,6 @@ public:
   Core::System& m_system;
   PowerPC::PowerPCState& m_ppc_state;
   PowerPC::MMU& m_mmu;
-  Core::BranchWatch& m_branch_watch;
-  PPCSymbolDB& m_ppc_symbol_db;
 };
 
 void JitTrampoline(JitBase& jit, u32 em_address);

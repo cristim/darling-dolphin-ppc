@@ -3,21 +3,13 @@
 
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 
-#include <span>
-#include <sstream>
 #include <utility>
 
-#include <fmt/ostream.h>
-
 #include "Common/CommonTypes.h"
-#include "Common/GekkoDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Core/ConfigManager.h"
-#include "Core/Core.h"
 #include "Core/CoreTiming.h"
-#include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
-#include "Core/Host.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Jit64Common/Jit64Constants.h"
@@ -118,23 +110,12 @@ void CachedInterpreter::SingleStep()
   ExecuteOneBlock();
 }
 
-s32 CachedInterpreter::StartProfiledBlock(PowerPC::PowerPCState& ppc_state,
-                                          const StartProfiledBlockOperands& operands)
-{
-  JitBlock::ProfileData::BeginProfiling(operands.profile_data);
-  return sizeof(AnyCallback) + sizeof(operands);
-}
-
 template <bool profiled>
 s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
                                 const EndBlockOperands<profiled>& operands)
 {
   ppc_state.pc = ppc_state.npc;
   ppc_state.downcount -= operands.downcount;
-  PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
-                                    operands.num_fp_inst, ppc_state);
-  if constexpr (profiled)
-    JitBlock::ProfileData::EndProfiling(operands.profile_data, operands.downcount);
   return 0;
 }
 
@@ -172,15 +153,6 @@ s32 CachedInterpreter::InterpretAndCheckExceptions(
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
-s32 CachedInterpreter::HLEFunction(PowerPC::PowerPCState& ppc_state,
-                                   const HLEFunctionOperands& operands)
-{
-  const auto& [system, current_pc, hook_index] = operands;
-  ppc_state.pc = current_pc;
-  HLE::Execute(Core::CPUThreadGuard{system}, current_pc, hook_index);
-  return sizeof(AnyCallback) + sizeof(operands);
-}
-
 s32 CachedInterpreter::WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                            const WriteBrokenBlockNPCOperands& operands)
 {
@@ -203,58 +175,9 @@ s32 CachedInterpreter::CheckFPU(PowerPC::PowerPCState& ppc_state, const CheckHal
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
-s32 CachedInterpreter::CheckBreakpoint(PowerPC::PowerPCState& ppc_state,
-                                       const CheckHaltOperands& operands)
-{
-  const auto& [power_pc, current_pc, downcount] = operands;
-  ppc_state.pc = current_pc;
-  if (power_pc.CheckAndHandleBreakPoints())
-  {
-    // Accessing PowerPCState through power_pc instead of ppc_state produces better assembly.
-    power_pc.GetPPCState().downcount -= downcount;
-    return 0;
-  }
-  return sizeof(AnyCallback) + sizeof(operands);
-}
-
-s32 CachedInterpreter::CheckIdle(PowerPC::PowerPCState& ppc_state,
-                                 const CheckIdleOperands& operands)
-{
-  const auto& [core_timing, idle_pc] = operands;
-  if (ppc_state.npc == idle_pc)
-    core_timing.Idle();
-  return sizeof(AnyCallback) + sizeof(operands);
-}
-
-bool CachedInterpreter::HandleFunctionHooking(u32 address)
-{
-  // CachedInterpreter inherits from JitBase and is considered a JIT by relevant code.
-  // (see JitInterface and how m_mode is set within PowerPC.cpp)
-  const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
-  if (!result)
-    return false;
-
-  Write(HLEFunction, {m_system, address, result.hook_index});
-
-  if (result.type != HLE::HookType::Replace)
-    return false;
-
-  js.downcountAmount += js.st.numCycles;
-  WriteEndBlock();
-  return true;
-}
-
 void CachedInterpreter::WriteEndBlock()
 {
-  if (IsProfilingEnabled())
-  {
-    Write(EndBlock<true>, {{js.downcountAmount, js.numLoadStoreInst, js.numFloatingPointInst},
-                           js.curBlock->profile_data.get()});
-  }
-  else
-  {
     Write(EndBlock<false>, {js.downcountAmount, js.numLoadStoreInst, js.numFloatingPointInst});
-  }
 }
 
 bool CachedInterpreter::SetEmitterStateToFreeCodeRegion()
@@ -324,10 +247,6 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
 
       m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
 
-#ifdef JIT_LOG_GENERATED_CODE
-      LogGeneratedCode();
-#endif
-
       return;
     }
   }
@@ -357,11 +276,6 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
   auto& interpreter = m_system.GetInterpreter();
   auto& power_pc = m_system.GetPowerPC();
-  auto& cpu = m_system.GetCPU();
-  auto& breakpoints = power_pc.GetBreakPoints();
-
-  if (IsProfilingEnabled())
-    Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
 
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
   {
@@ -376,16 +290,8 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     if (op.opinfo->flags & FL_USE_FPU)
       ++js.numFloatingPointInst;
 
-    if (HandleFunctionHooking(js.compilerPC))
-      break;
-
     if (!op.skip)
     {
-      if (IsDebuggingEnabled() && !cpu.IsStepping() &&
-          breakpoints.IsAddressBreakPoint(js.compilerPC))
-      {
-        Write(CheckBreakpoint, {power_pc, js.compilerPC, js.downcountAmount});
-      }
       if (!js.firstFPInstructionFound && (op.opinfo->flags & FL_USE_FPU) != 0)
       {
         Write(CheckFPU, {power_pc, js.compilerPC, js.downcountAmount});
@@ -412,8 +318,6 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
               operands);
       }
 
-      if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
-        Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
       if (op.canEndBlock)
         WriteEndBlock();
     }
@@ -443,18 +347,6 @@ std::vector<JitBase::MemoryStats> CachedInterpreter::GetMemoryStats() const
   return {{"free", m_free_ranges.get_stats()}};
 }
 
-std::size_t CachedInterpreter::DisassembleNearCode(const JitBlock& block,
-                                                   std::ostream& stream) const
-{
-  return Disassemble(block, stream);
-}
-
-std::size_t CachedInterpreter::DisassembleFarCode(const JitBlock& block, std::ostream& stream) const
-{
-  stream << "N/A\n";
-  return 0;
-}
-
 void CachedInterpreter::ClearCache()
 {
   m_block_cache.Clear();
@@ -462,24 +354,4 @@ void CachedInterpreter::ClearCache()
   ClearCodeSpace();
   ResetFreeMemoryRanges();
   RefreshConfig();
-  Host_JitCacheInvalidation();
-}
-
-void CachedInterpreter::LogGeneratedCode() const
-{
-  std::ostringstream stream;
-
-  stream << "\nPPC Code Buffer:\n";
-  for (const PPCAnalyst::CodeOp& op :
-       std::span{m_code_buffer.data(), code_block.m_num_instructions})
-  {
-    fmt::print(stream, "0x{:08x}\t\t{}\n", op.address,
-               Common::GekkoDisassembler::Disassemble(op.inst.hex, op.address));
-  }
-
-  stream << "\nHost Code:\n";
-  Disassemble(*js.curBlock, stream);
-
-  // TODO C++20: std::ostringstream::view()
-  DEBUG_LOG_FMT(DYNA_REC, "{}", std::move(stream).str());
 }

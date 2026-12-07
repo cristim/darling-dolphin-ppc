@@ -120,6 +120,5 @@ bool IsValidInstruction(UGeckoInstruction inst, u32 pc);
 void CountInstruction(UGeckoInstruction inst, u32 pc);
 void CountInstructionCompile(const GekkoOPInfo* info, u32 pc);
 void PrintInstructionRunCounts();
-void LogCompiledInstructions();
 const char* GetInstructionName(UGeckoInstruction inst, u32 pc);
 }  // namespace PPCTables

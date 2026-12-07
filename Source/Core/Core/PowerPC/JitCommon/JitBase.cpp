@@ -16,9 +16,7 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
-#include "Core/CoreTiming.h"
 #include "Core/HW/CPU.h"
-#include "Core/MemTools.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -157,7 +155,6 @@ void JitBase::RefreshConfig()
     m_low_dcbz_hack = false;
   }
 
-  analyzer.SetDebuggingEnabled(m_enable_debugging);
   analyzer.SetBranchFollowingEnabled(m_enable_branch_following);
   analyzer.SetFloatExceptionsEnabled(m_enable_float_exceptions);
   analyzer.SetDivByZeroExceptionsEnabled(m_enable_div_by_zero_exceptions);
@@ -281,7 +278,6 @@ bool JitBase::HandleStackFault()
   // to reset the guard page.
   // Yeah, it's kind of gross.
   GetBlockCache()->InvalidateICache(0, 0xffffffff, true);
-  m_system.GetCoreTiming().ForceExceptionCheck(0);
   m_cleanup_after_stackfault = true;
 
   return true;
@@ -304,15 +300,6 @@ bool JitBase::CanMergeNextInstructions(int count) const
 {
   if (m_system.GetCPU().IsStepping() || js.instructionsLeft < count)
     return false;
-  // Be careful: a breakpoint kills flags in between instructions
-  for (int i = 1; i <= count; i++)
-  {
-    if (IsDebuggingEnabled() &&
-        m_system.GetPowerPC().GetBreakPoints().IsAddressBreakPoint(js.op[i].address))
-    {
-      return false;
-    }
-  }
   return true;
 }
 

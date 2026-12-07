@@ -8,21 +8,14 @@
 #include <cstring>
 #include <functional>
 #include <map>
-#include <ranges>
 #include <set>
-#include <span>
 #include <utility>
 
 #include "Common/Align.h"
 #include "Common/CommonTypes.h"
-#include "Common/JitRegister.h"
-#include "Core/Config/MainSettings.h"
-#include "Core/Core.h"
-#include "Core/Host.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
-#include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
 
 #ifdef _WIN32
@@ -34,18 +27,6 @@ using namespace Gen;
 bool JitBlock::OverlapsPhysicalRange(u32 address, u32 length) const
 {
   return physical_addresses.overlaps(address, address + length);
-}
-
-void JitBlock::ProfileData::BeginProfiling(ProfileData* data)
-{
-  data->run_count += 1;
-  data->time_start = Clock::now();
-}
-
-void JitBlock::ProfileData::EndProfiling(ProfileData* data, u32 downcount_amount)
-{
-  data->cycles_spent += downcount_amount;
-  data->time_spent += Clock::now() - data->time_start;
 }
 
 JitBaseBlockCache::JitBaseBlockCache(JitBase& jit) : m_jit{jit}
@@ -62,13 +43,7 @@ bool JitBaseBlockCache::Init()
     return false;
   }
 
-  Common::JitRegister::Init(Config::Get(Config::MAIN_PERF_MAP_DIR));
-
   m_entry_points_ptr = nullptr;
-#ifdef _ARCH_64
-  if (Config::Get(Config::MAIN_LARGE_ENTRY_POINTS_MAP))
-    m_entry_points_ptr = static_cast<u8**>(m_entry_points_arena.Create(FAST_BLOCK_MAP_SIZE));
-#endif
 
   Clear();
 
@@ -77,8 +52,6 @@ bool JitBaseBlockCache::Init()
 
 void JitBaseBlockCache::Shutdown()
 {
-  Common::JitRegister::Shutdown();
-
   m_entry_points_arena.Release();
 }
 
@@ -86,9 +59,6 @@ void JitBaseBlockCache::Shutdown()
 // is full and when saving and loading states.
 void JitBaseBlockCache::Clear()
 {
-#if defined(_DEBUG) || defined(DEBUGFAST)
-  Core::DisplayMessage("Clearing code cache.", 3000);
-#endif
   m_jit.js.fifoWriteAddresses.Clear();
   m_jit.js.pairedQuantizeAddresses.Clear();
   m_jit.js.noSpeculativeConstantsAddresses.Clear();
@@ -122,23 +92,6 @@ JitBlock** JitBaseBlockCache::GetFastBlockMapFallback()
   return m_fast_block_map_fallback.data();
 }
 
-void JitBaseBlockCache::RunOnBlocks(const Core::CPUThreadGuard&,
-                                    const std::function<void(const JitBlock&)>& f) const
-{
-  for (const auto& e : block_map)
-    f(e.second);
-}
-
-void JitBaseBlockCache::WipeBlockProfilingData(const Core::CPUThreadGuard&)
-{
-  for (const auto& kv : block_map)
-  {
-    if (JitBlock::ProfileData* const profile_data = kv.second.profile_data.get())
-      *profile_data = {};
-  }
-  Host_JitProfileDataWiped();
-}
-
 JitBlock* JitBaseBlockCache::AllocateBlock(u32 em_address)
 {
   const u32 physical_address = m_jit.m_mmu.JitCache_TranslateAddress(em_address).address;
@@ -170,15 +123,6 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
   block.physical_addresses = code_block.m_physical_addresses;
 
   block.originalSize = code_block.m_num_instructions;
-  if (m_jit.IsDebuggingEnabled())
-  {
-    // TODO C++23: Can do this all in one statement with `std::vector::assign_range`.
-    const std::ranges::transform_view original_buffer_transform_view{
-        std::span{code_buffer.data(), block.originalSize},
-        [](const PPCAnalyst::CodeOp& op) { return std::make_pair(op.address, op.inst); }};
-    block.original_buffer.assign(original_buffer_transform_view.begin(),
-                                 original_buffer_transform_view.end());
-  }
 
   for (auto [range_start, range_end] : block.physical_addresses)
   {
@@ -197,20 +141,6 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
     }
 
     LinkBlock(block);
-  }
-
-  const Common::Symbol* symbol = nullptr;
-  if (Common::JitRegister::IsEnabled() &&
-      (symbol = m_jit.m_ppc_symbol_db.GetSymbolFromAddr(block.effectiveAddress)) != nullptr)
-  {
-    Common::JitRegister::Register(block.normalEntry, block.near_end - block.normalEntry,
-                                  "JIT_PPC_{}_{:08x}", symbol->function_name,
-                                  block.physicalAddress);
-  }
-  else
-  {
-    Common::JitRegister::Register(block.normalEntry, block.near_end - block.normalEntry,
-                                  "JIT_PPC_{:08x}", block.physicalAddress);
   }
 }
 

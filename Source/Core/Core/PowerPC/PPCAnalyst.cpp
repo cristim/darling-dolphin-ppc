@@ -4,200 +4,20 @@
 #include "Core/PowerPC/PPCAnalyst.h"
 
 #include <algorithm>
-#include <map>
 #include <string>
 #include <vector>
 
-#include <fmt/format.h>
-
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
-#include "Common/Logging/Log.h"
-#include "Core/ConfigManager.h"
-#include "Core/Core.h"
-#include "Core/HLE/HLE.h"
-#include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
-#include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/PowerPC/SignatureDB/SignatureDB.h"
 #include "Core/System.h"
-
-// Analyzes PowerPC code in memory to find functions
-// After running, for each function we will know what functions it calls
-// and what functions calls it. That is, we will have an incomplete call graph,
-// but only missing indirect branches.
-
-// The results of this analysis is displayed in the code browsing sections at the bottom left
-// of the disassembly window (debugger).
-
-// It is also useful for finding function boundaries so that we can find, fingerprint and detect
-// library functions.
-// We don't do this much currently. Only for the special case Super Monkey Ball.
 
 namespace PPCAnalyst
 {
 // 0 does not perform block merging
 constexpr u32 BRANCH_FOLLOWING_THRESHOLD = 2;
-
-constexpr u32 INVALID_BRANCH_TARGET = 0xFFFFFFFF;
-
-static u32 EvaluateBranchTarget(UGeckoInstruction instr, u32 pc)
-{
-  switch (instr.OPCD)
-  {
-  case 16:  // bcx - Branch Conditional instructions
-  {
-    u32 target = SignExt16(instr.BD << 2);
-    if (!instr.AA)
-      target += pc;
-
-    return target;
-  }
-  case 18:  // bx - Branch instructions
-  {
-    u32 target = SignExt26(instr.LI << 2);
-    if (!instr.AA)
-      target += pc;
-
-    return target;
-  }
-  default:
-    return INVALID_BRANCH_TARGET;
-  }
-}
-
-// To find the size of each found function, scan
-// forward until we hit blr or rfi. In the meantime, collect information
-// about which functions this function calls.
-// Also collect which internal branch goes the farthest.
-// If any one goes farther than the blr or rfi, assume that there is more than
-// one blr or rfi, and keep scanning.
-bool AnalyzeFunction(const Core::CPUThreadGuard& guard, u32 startAddr, Common::Symbol& func,
-                     u32 max_size)
-{
-  if (func.name.empty())
-    func.Rename(fmt::format("zz_{:08x}_", startAddr));
-  if (func.analyzed)
-    return true;  // No error, just already did it.
-
-  auto& mmu = guard.GetSystem().GetMMU();
-
-  func.calls.clear();
-  func.callers.clear();
-  func.size = 0;
-  func.flags = Common::FFLAG_LEAF;
-
-  u32 farthestInternalBranchTarget = startAddr;
-  int numInternalBranches = 0;
-  for (u32 addr = startAddr; true; addr += 4)
-  {
-    func.size += 4;
-    if (func.size >= JitBase::code_buffer_size * 4 ||
-        !PowerPC::MMU::HostIsInstructionRAMAddress(guard, addr))
-    {
-      return false;
-    }
-
-    if (max_size && func.size > max_size)
-    {
-      func.address = startAddr;
-      func.analyzed = true;
-      func.size -= 4;
-      func.hash = HashSignatureDB::ComputeCodeChecksum(guard, startAddr, addr - 4);
-      if (numInternalBranches == 0)
-        func.flags |= Common::FFLAG_STRAIGHT;
-      return true;
-    }
-    const PowerPC::TryReadInstResult read_result = mmu.TryReadInstruction(addr);
-    const UGeckoInstruction instr = read_result.hex;
-    if (read_result.valid && PPCTables::IsValidInstruction(instr, addr))
-    {
-      // BLR or RFI
-      // 4e800021 is blrl, not the end of a function
-      if (instr.hex == 0x4e800020 || instr.hex == 0x4C000064)
-      {
-        // Not this one, continue..
-        if (farthestInternalBranchTarget > addr)
-          continue;
-
-        // A final blr!
-        // We're done! Looks like we have a neat valid function. Perfect.
-        // Let's calc the checksum and get outta here
-        func.address = startAddr;
-        func.analyzed = true;
-        func.hash = HashSignatureDB::ComputeCodeChecksum(guard, startAddr, addr);
-        if (numInternalBranches == 0)
-          func.flags |= Common::FFLAG_STRAIGHT;
-        return true;
-      }
-      else if (instr.hex == 0x4e800021 || instr.hex == 0x4e800420 || instr.hex == 0x4e800421)
-      {
-        func.flags &= ~Common::FFLAG_LEAF;
-        func.flags |= Common::FFLAG_EVIL;
-      }
-      else if (instr.hex == 0x4c000064)
-      {
-        func.flags &= ~Common::FFLAG_LEAF;
-        func.flags |= Common::FFLAG_RFI;
-      }
-      else
-      {
-        u32 target = EvaluateBranchTarget(instr, addr);
-        if (target == INVALID_BRANCH_TARGET)
-          continue;
-
-        const bool is_external = target < startAddr || (max_size && target >= startAddr + max_size);
-        if (instr.LK || is_external)
-        {
-          // Found a function call
-          func.calls.emplace_back(target, addr);
-          func.flags &= ~Common::FFLAG_LEAF;
-        }
-        else if (instr.OPCD == 16)
-        {
-          // Found a conditional branch
-          if (target > farthestInternalBranchTarget)
-          {
-            farthestInternalBranchTarget = target;
-          }
-          numInternalBranches++;
-        }
-      }
-    }
-    else
-    {
-      return false;
-    }
-  }
-}
-
-bool ReanalyzeFunction(const Core::CPUThreadGuard& guard, u32 start_addr, Common::Symbol& func,
-                       u32 max_size)
-{
-  ASSERT_MSG(SYMBOLS, func.analyzed, "The function wasn't previously analyzed!");
-
-  func.analyzed = false;
-  return AnalyzeFunction(guard, start_addr, func, max_size);
-}
-
-// Second pass analysis, done after the first pass is done for all functions
-// so we have more information to work with
-static void AnalyzeFunction2(PPCSymbolDB* func_db, Common::Symbol* func)
-{
-  u32 flags = func->flags;
-
-  bool nonleafcall = std::ranges::any_of(func->calls, [&](const auto& call) {
-    const Common::Symbol* const called_func = func_db->GetSymbolFromAddr(call.function);
-    return called_func && (called_func->flags & Common::FFLAG_LEAF) == 0;
-  });
-
-  if (nonleafcall && !(flags & Common::FFLAG_EVIL) && !(flags & Common::FFLAG_RFI))
-    flags |= Common::FFLAG_ONLYCALLSNICELEAFS;
-
-  func->flags = flags;
-}
 
 static bool IsFrsp(UGeckoInstruction inst)
 {
@@ -252,13 +72,6 @@ bool PPCAnalyzer::CanSwapAdjacentOps(const CodeOp& a, const CodeOp& b) const
   u64 a_flags = a_info->flags;
   u64 b_flags = b_info->flags;
 
-  // can't reorder around breakpoints
-  if (m_is_debugging_enabled)
-  {
-    auto& breakpoints = Core::System::GetInstance().GetPowerPC().GetBreakPoints();
-    if (breakpoints.IsAddressBreakPoint(a.address) || breakpoints.IsAddressBreakPoint(b.address))
-      return false;
-  }
   // Any instruction which can raise an interrupt is *not* a possible swap candidate:
   // see [1] for an example of a crash caused by this error.
   //
@@ -299,194 +112,6 @@ bool PPCAnalyzer::CanSwapAdjacentOps(const CodeOp& a, const CodeOp& b) const
     return false;
 
   return true;
-}
-
-// Most functions that are relevant to analyze should be
-// called by another function. Therefore, let's scan the
-// entire space for bl operations and find what functions
-// get called.
-static void FindFunctionsFromBranches(const Core::CPUThreadGuard& guard, u32 startAddr, u32 endAddr,
-                                      Common::SymbolDB* func_db)
-{
-  auto& mmu = guard.GetSystem().GetMMU();
-  for (u32 addr = startAddr; addr < endAddr; addr += 4)
-  {
-    const PowerPC::TryReadInstResult read_result = mmu.TryReadInstruction(addr);
-    const UGeckoInstruction instr = read_result.hex;
-
-    if (read_result.valid && PPCTables::IsValidInstruction(instr, addr))
-    {
-      switch (instr.OPCD)
-      {
-      case 18:  // branch instruction
-      {
-        if (instr.LK)  // bl
-        {
-          u32 target = SignExt26(instr.LI << 2);
-          if (!instr.AA)
-            target += addr;
-          if (PowerPC::MMU::HostIsRAMAddress(guard, target))
-          {
-            func_db->AddFunction(guard, target);
-          }
-        }
-      }
-      break;
-      default:
-        break;
-      }
-    }
-  }
-}
-
-static void FindFunctionsFromHandlers(const Core::CPUThreadGuard& guard, PPCSymbolDB* func_db)
-{
-  static const std::map<u32, const char* const> handlers = {
-      {0x80000100, "system_reset_exception_handler"},
-      {0x80000200, "machine_check_exception_handler"},
-      {0x80000300, "dsi_exception_handler"},
-      {0x80000400, "isi_exception_handler"},
-      {0x80000500, "external_interrupt_exception_handler"},
-      {0x80000600, "alignment_exception_handler"},
-      {0x80000700, "program_exception_handler"},
-      {0x80000800, "floating_point_unavailable_exception_handler"},
-      {0x80000900, "decrementer_exception_handler"},
-      {0x80000C00, "system_call_exception_handler"},
-      {0x80000D00, "trace_exception_handler"},
-      {0x80000E00, "floating_point_assist_exception_handler"},
-      {0x80000F00, "performance_monitor_interrupt_handler"},
-      {0x80001300, "instruction_address_breakpoint_exception_handler"},
-      {0x80001400, "system_management_interrupt_handler"},
-      {0x80001700, "thermal_management_interrupt_exception_handler"}};
-
-  auto& mmu = guard.GetSystem().GetMMU();
-  for (const auto& entry : handlers)
-  {
-    const PowerPC::TryReadInstResult read_result = mmu.TryReadInstruction(entry.first);
-    if (read_result.valid && PPCTables::IsValidInstruction(read_result.hex, entry.first))
-    {
-      // Check if this function is already mapped
-      const Common::Symbol* f = func_db->AddFunction(guard, entry.first);
-      if (!f)
-        continue;
-      func_db->RenameSymbol(*f, entry.second);
-    }
-  }
-}
-
-static void FindFunctionsAfterReturnInstruction(const Core::CPUThreadGuard& guard,
-                                                PPCSymbolDB* func_db)
-{
-  std::vector<u32> funcAddrs;
-
-  func_db->ForEachSymbol(
-      [&](const Common::Symbol& symbol) { funcAddrs.push_back(symbol.address + symbol.size); });
-
-  auto& mmu = guard.GetSystem().GetMMU();
-  for (u32& location : funcAddrs)
-  {
-    while (true)
-    {
-      // Skip zeroes (e.g. Donkey Kong Country Returns) and nop (e.g. libogc)
-      // that sometimes pad function to 16 byte boundary.
-      PowerPC::TryReadInstResult read_result = mmu.TryReadInstruction(location);
-      while (read_result.valid && (location & 0xf) != 0)
-      {
-        if (read_result.hex != 0 && read_result.hex != 0x60000000)
-          break;
-        location += 4;
-        read_result = mmu.TryReadInstruction(location);
-      }
-      if (read_result.valid && PPCTables::IsValidInstruction(read_result.hex, location))
-      {
-        // check if this function is already mapped
-        const Common::Symbol* f = func_db->AddFunction(guard, location);
-        if (!f)
-          break;
-        else
-          location += f->size;
-      }
-      else
-        break;
-    }
-  }
-}
-
-void FindFunctions(const Core::CPUThreadGuard& guard, u32 startAddr, u32 endAddr,
-                   PPCSymbolDB* func_db)
-{
-  // Step 1: Find all functions
-  FindFunctionsFromBranches(guard, startAddr, endAddr, func_db);
-  FindFunctionsFromHandlers(guard, func_db);
-  FindFunctionsAfterReturnInstruction(guard, func_db);
-
-  // Step 2:
-  func_db->FillInCallers();
-  func_db->Index();
-
-  int numLeafs = 0, numNice = 0, numUnNice = 0;
-  int numTimer = 0, numRFI = 0, numStraightLeaf = 0;
-  int leafSize = 0, niceSize = 0, unniceSize = 0;
-  func_db->ForEachSymbolWithMutation([&](Common::Symbol& f) {
-    if (f.address == 4)
-    {
-      WARN_LOG_FMT(SYMBOLS, "Weird function");
-    }
-    else
-    {
-      AnalyzeFunction2(func_db, &f);
-      if (f.name.substr(0, 3) == "zzz")
-      {
-        if (f.flags & Common::FFLAG_LEAF)
-          f.Rename(f.name + "_leaf");
-        if (f.flags & Common::FFLAG_STRAIGHT)
-          f.Rename(f.name + "_straight");
-      }
-      if (f.flags & Common::FFLAG_LEAF)
-      {
-        numLeafs++;
-        leafSize += f.size;
-      }
-      else if (f.flags & Common::FFLAG_ONLYCALLSNICELEAFS)
-      {
-        numNice++;
-        niceSize += f.size;
-      }
-      else
-      {
-        numUnNice++;
-        unniceSize += f.size;
-      }
-
-      if (f.flags & Common::FFLAG_TIMERINSTRUCTIONS)
-        numTimer++;
-      if (f.flags & Common::FFLAG_RFI)
-        numRFI++;
-      if ((f.flags & Common::FFLAG_STRAIGHT) && (f.flags & Common::FFLAG_LEAF))
-        numStraightLeaf++;
-    }
-  });
-  if (numLeafs == 0)
-    leafSize = 0;
-  else
-    leafSize /= numLeafs;
-
-  if (numNice == 0)
-    niceSize = 0;
-  else
-    niceSize /= numNice;
-
-  if (numUnNice == 0)
-    unniceSize = 0;
-  else
-    unniceSize /= numUnNice;
-
-  INFO_LOG_FMT(SYMBOLS,
-               "Functions analyzed. {} leafs, {} nice, {} unnice."
-               "{} timer, {} rfi. {} are branchless leafs.",
-               numLeafs, numNice, numUnNice, numTimer, numRFI, numStraightLeaf);
-  INFO_LOG_FMT(SYMBOLS, "Average size: {} (leaf), {} (nice), {}(unnice)", leafSize, niceSize,
-               unniceSize);
 }
 
 static bool isCarryOp(const CodeOp& a)
@@ -744,76 +369,6 @@ void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
   }
 }
 
-static bool DoesBranchUseCtr(CodeOp* code)
-{
-  if (code->inst.OPCD == 16 ||                                // bcx
-      (code->inst.OPCD == 19 && code->inst.SUBOP10 == 16) ||  // bclrx
-      (code->inst.OPCD == 19 && code->inst.SUBOP10 == 528)    // bcctrx
-  )
-    return !(code->inst.BO & BO_DONT_DECREMENT_FLAG);
-  else
-    return false;
-}
-
-bool PPCAnalyzer::IsBusyWaitLoop(CodeBlock* block, CodeOp* code, size_t instructions) const
-{
-  // Very basic algorithm to detect busy wait loops:
-  //   * It loops to itself and does not contain any other branches.
-  //   * It does not write to memory.
-  //   * It only reads from registers it wrote to earlier in the loop, or it
-  //     does not write to these registers.
-  //
-  // Would benefit a lot from basic inlining support - a lot of the most
-  // used busy loops are DSP register interactions, which are bl/cmp/bne
-  // (with the bl target a pure function that follows the above rules). We
-  // don't detect these at the moment.
-  std::bitset<32> write_disallowed_regs;
-  std::bitset<32> written_regs;
-  for (size_t i = 0; i <= instructions; ++i)
-  {
-    if (code[i].opinfo->type == OpType::Branch)
-    {
-      if (DoesBranchUseCtr(&code[i]))
-        return false;
-      if (code[i].branchTo == block->m_address && i == instructions)
-        return true;
-    }
-    // A `nop` is actually a `ori r0, r0, 0`, which would violate the rules (unless `r0` was written
-    // earlier).
-    else if (code[i].inst.hex == 0x60000000)
-    {
-      continue;
-    }
-    else if (code[i].opinfo->type != OpType::Integer && code[i].opinfo->type != OpType::Load)
-    {
-      // In the future, some subsets of other instruction types might get
-      // supported. Right now, only try loops that have this very
-      // restricted instruction set.
-      return false;
-    }
-    else
-    {
-      for (int reg : code[i].regsIn)
-      {
-        if (reg == -1)
-          continue;
-        if (written_regs[reg])
-          continue;
-        write_disallowed_regs[reg] = true;
-      }
-      for (int reg : code[i].regsOut)
-      {
-        if (reg == -1)
-          continue;
-        if (write_disallowed_regs[reg])
-          return false;
-        written_regs[reg] = true;
-      }
-    }
-  }
-  return false;
-}
-
 static bool CanCauseGatherPipeInterruptCheck(const CodeOp& op)
 {
   // eieio
@@ -967,9 +522,6 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
       }
     }
 
-    if (code[i].branchTo == block->m_address && IsBusyWaitLoop(block, code, i))
-      code[i].branchAction = BranchAction::IdleLoop;
-
     if (follow && code[i].branchAction != BranchAction::IdleLoop &&
         numFollows < BRANCH_FOLLOWING_THRESHOLD)
     {
@@ -1007,8 +559,6 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
     block->m_broken = true;
   }
 
-  auto& power_pc = system.GetPowerPC();
-  auto& ppc_symbol_db = power_pc.GetSymbolDB();
   // Scan for flag dependencies; assume the next block (or any branch that can leave the block)
   // wants flags, to be safe.
   bool wantsFPRF = true;
@@ -1029,9 +579,6 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
       crDiscardable = BitSet8{};
     }
 
-    const auto ppc_mode = power_pc.GetMode();
-    const bool hle = !!HLE::TryReplaceFunction(ppc_symbol_db, op.address, ppc_mode);
-    const bool breakpoint = power_pc.GetBreakPoints().IsAddressBreakPoint(op.address);
     const bool may_exit_block = hle || breakpoint || op.canEndBlock || op.canCauseException;
 
     const bool opWantsFPRF = op.wantsFPRF;

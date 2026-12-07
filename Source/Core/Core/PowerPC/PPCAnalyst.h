@@ -12,18 +12,6 @@
 #include "Common/RangeSet.h"
 #include "Core/PowerPC/PPCTables.h"
 
-class PPCSymbolDB;
-
-namespace Common
-{
-struct Symbol;
-}
-
-namespace Core
-{
-class CPUThreadGuard;
-}
-
 namespace PPCAnalyst
 {
 enum class BranchAction : u8
@@ -32,10 +20,6 @@ enum class BranchAction : u8
   // The analyzer followed the branch, and thus the next instruction corresponds to its target. This
   // can only be done if the branch is unconditional.
   Follow,
-  // The branch represents a loop with idempotent properties: if the condition is true, then the
-  // emulation should skip directly to timing handling, as interrupts are the only thing that can
-  // change the loop's effects.
-  IdleLoop,
 };
 
 struct CodeOp  // 16B
@@ -191,7 +175,6 @@ public:
   void SetOption(AnalystOption option) { m_options |= option; }
   void ClearOption(AnalystOption option) { m_options &= ~(option); }
   bool HasOption(AnalystOption option) const { return !!(m_options & option); }
-  void SetDebuggingEnabled(bool enabled) { m_is_debugging_enabled = enabled; }
   void SetBranchFollowingEnabled(bool enabled) { m_enable_branch_following = enabled; }
   void SetFloatExceptionsEnabled(bool enabled) { m_enable_float_exceptions = enabled; }
   void SetDivByZeroExceptionsEnabled(bool enabled) { m_enable_div_by_zero_exceptions = enabled; }
@@ -210,22 +193,13 @@ private:
                                ReorderType type) const;
   void ReorderInstructions(u32 instructions, CodeOp* code) const;
   void SetInstructionStats(CodeBlock* block, CodeOp* code, const GekkoOPInfo* opinfo) const;
-  bool IsBusyWaitLoop(CodeBlock* block, CodeOp* code, size_t instructions) const;
 
   // Options
   u32 m_options = 0;
 
-  bool m_is_debugging_enabled = false;
   bool m_enable_branch_following = false;
   bool m_enable_float_exceptions = false;
   bool m_enable_div_by_zero_exceptions = false;
 };
-
-void FindFunctions(const Core::CPUThreadGuard& guard, u32 startAddr, u32 endAddr,
-                   PPCSymbolDB* func_db);
-bool AnalyzeFunction(const Core::CPUThreadGuard& guard, u32 startAddr, Common::Symbol& func,
-                     u32 max_size = 0);
-bool ReanalyzeFunction(const Core::CPUThreadGuard& guard, u32 start_addr, Common::Symbol& func,
-                       u32 max_size = 0);
 
 }  // namespace PPCAnalyst
