@@ -498,16 +498,16 @@ void HostFaultHandler(int sig, siginfo_t* info, void*)
 
 void TestHostFault()
 {
-  // Three pages of guest memory, the middle one inaccessible. mprotect works on host pages, which
-  // are 16 KiB on some aarch64 hosts; li takes at most 0x7fff.
-  const u32 PAGE = static_cast<u32>(sysconf(_SC_PAGESIZE));
-  CHECK_EQ(PAGE <= 0x4000, true);
-  if (PAGE > 0x4000)
+  // A multiple of every host page up to 16 KiB: qemu-user reports 4 KiB pages but cannot protect
+  // less than one host page. Three blocks of guest memory, the middle one inaccessible.
+  constexpr u32 BLOCK = 0x4000;  // li takes at most 0x7fff
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
     return;
   u8* memory = static_cast<u8*>(
-      mmap(nullptr, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+      mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   CHECK_EQ(memory != MAP_FAILED, true);
-  CHECK_EQ(mprotect(memory + PAGE, PAGE, PROT_NONE), 0);
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
 
   struct sigaction action = {}, old_segv, old_bus;
   action.sa_sigaction = HostFaultHandler;
@@ -523,8 +523,8 @@ void TestHostFault()
   FaultHost host;
   Interpreter interpreter(state, mmu, host);
   host.interpreter = &interpreter;
-  const std::vector<u32> code = {li(4, PAGE), lwz(3, 0, 4), stw(3, 4, 4), lwzu(6, 8, 4), li(5, 7),
-                                 b(PAGE - 5 * 4)};
+  const std::vector<u32> code = {li(4, BLOCK), lwz(3, 0, 4), stw(3, 4, 4), lwzu(6, 8, 4), li(5, 7),
+                                 b(BLOCK - 5 * 4)};
   for (size_t i = 0; i < code.size(); i++)
     mmu.Write<u32>(code[i], u32(i) * 4);
   state.gpr[3] = 0x55;
@@ -540,19 +540,19 @@ void TestHostFault()
   {
     CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
     CHECK_EQ(host.pcs[0], 4u);
-    CHECK_EQ(host.dars[0], PAGE);
+    CHECK_EQ(host.dars[0], BLOCK);
     CHECK_EQ(host.exceptions[1], u32(EXCEPTION_DSI));
-    CHECK_EQ(host.dars[1], PAGE + 4);
+    CHECK_EQ(host.dars[1], BLOCK + 4);
     CHECK_EQ(host.exceptions[2], u32(EXCEPTION_DSI));
-    CHECK_EQ(host.dars[2], PAGE + 8);
+    CHECK_EQ(host.dars[2], BLOCK + 8);
     CHECK_EQ(host.exceptions[3], u32(EXCEPTION_ISI));
-    CHECK_EQ(host.pcs[3], PAGE);
+    CHECK_EQ(host.pcs[3], BLOCK);
   }
   // The faulting instructions changed no register; the one after them ran
   CHECK_EQ(state.gpr[3], 0x55u);
-  CHECK_EQ(state.gpr[4], PAGE);
+  CHECK_EQ(state.gpr[4], BLOCK);
   CHECK_EQ(state.gpr[5], 7u);
-  munmap(memory, 3 * PAGE);
+  munmap(memory, 3 * BLOCK);
 }
 
 }  // namespace
