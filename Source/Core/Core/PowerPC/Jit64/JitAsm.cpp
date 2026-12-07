@@ -266,11 +266,4 @@ void Jit64AsmRoutineManager::GenerateCommon()
   GenConvertDoubleToSingle();
   fmadds_eft = AlignCode4();
   GenerateFmaddsEft();
-  ps_madd_eft = AlignCode4();
-  GeneratePsMaddEft();
-
-  GenQuantizedLoads();
-  GenQuantizedSingleLoads();
-  GenQuantizedStores();
-  GenQuantizedSingleStores();
 }

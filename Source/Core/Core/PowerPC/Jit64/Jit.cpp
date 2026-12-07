@@ -976,39 +976,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.downcountAmount = 0;
   js.skipInstructions = 0;
   js.carryFlag = CarryFlag::InPPCState;
-  js.constantGqrValid = BitSet8();
-
-  // Assume that GQR values don't change often at runtime. Many paired-heavy games use largely float
-  // loads and stores, which are significantly faster when inlined (especially in MMU mode, where
-  // this lets them use fastmem).
-  if (!js.pairedQuantizeAddresses.TestBit(js.blockStart / sizeof(UGeckoInstruction)))
-  {
-    // If there are GQRs used but not set, we'll treat those as constant and optimize them
-    BitSet8 gqr_static = ComputeStaticGQRs(code_block);
-    if (gqr_static)
-    {
-      SwitchToFarCode();
-      const u8* target = GetCodePtr();
-      MOV(32, PPCSTATE(pc), Imm32(js.blockStart));
-      ABI_PushRegistersAndAdjustStack({}, 0);
-      ABI_CallFunctionPC(JitInterface::CompileExceptionCheckFromJIT, &m_system.GetJitInterface(),
-                         static_cast<u32>(JitInterface::ExceptionType::PairedQuantize));
-      ABI_PopRegistersAndAdjustStack({}, 0);
-      JMP(asm_routines.dispatcher_no_check);
-      SwitchToNearCode();
-
-      // Insert a check that the GQRs are still the value we expect at
-      // the start of the block in case our guess turns out wrong.
-      for (int gqr : gqr_static)
-      {
-        u32 value = GQR(m_ppc_state, gqr);
-        js.constantGqr[gqr] = value;
-        CMP_or_TEST(32, PPCSTATE_SPR(SPR_GQR0 + gqr), Imm32(value));
-        J_CC(CC_NZ, target);
-      }
-      js.constantGqrValid = gqr_static;
-    }
-  }
 
   if (!js.noSpeculativeConstantsAddresses.TestBit(js.blockStart / sizeof(UGeckoInstruction)))
   {
@@ -1324,11 +1291,6 @@ std::size_t Jit64::DisassembleNearCode(const JitBlock& block, std::ostream& stre
 std::size_t Jit64::DisassembleFarCode(const JitBlock& block, std::ostream& stream) const
 {
   return m_disassembler->Disassemble(block.far_begin, block.far_end, stream);
-}
-
-BitSet8 Jit64::ComputeStaticGQRs(const PPCAnalyst::CodeBlock& cb) const
-{
-  return cb.m_gqr_used & ~cb.m_gqr_modified;
 }
 
 BitSet32 Jit64::CallerSavedRegistersInUse(BitSet32 additional_registers) const

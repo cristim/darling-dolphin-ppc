@@ -243,15 +243,6 @@ void Jit64::mtspr(UGeckoInstruction inst)
 
   case SPR_LR:
   case SPR_CTR:
-
-  case SPR_GQR0:
-  case SPR_GQR0 + 1:
-  case SPR_GQR0 + 2:
-  case SPR_GQR0 + 3:
-  case SPR_GQR0 + 4:
-  case SPR_GQR0 + 5:
-  case SPR_GQR0 + 6:
-  case SPR_GQR0 + 7:
     // These are safe to do the easy way, see the bottom of this function.
     break;
 
