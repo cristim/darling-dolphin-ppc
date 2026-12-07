@@ -20,7 +20,6 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
-#include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
@@ -320,15 +319,6 @@ void JitArm64::FallBackToInterpreter(UGeckoInstruction inst)
   }
 }
 
-void JitArm64::HLEFunction(u32 hook_index)
-{
-  FlushCarry();
-  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-  fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-
-  ABI_CallFunction(&HLE::ExecuteFromJIT, js.compilerPC, hook_index, &m_system);
-}
-
 void JitArm64::DoNothing(UGeckoInstruction inst)
 {
   // Yup, just don't do anything.
@@ -352,12 +342,6 @@ void JitArm64::Cleanup()
     FixupBranch exit = B(CC_LT);
     ABI_CallFunction(&GPFifo::UpdateGatherPipe, &m_system.GetGPFifo());
     SetJumpTarget(exit);
-  }
-
-  if (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON)
-  {
-    ABI_CallFunction(&PowerPC::UpdatePerformanceMonitor, js.downcountAmount, js.numLoadStoreInst,
-                     js.numFloatingPointInst, &m_ppc_state);
   }
 }
 
@@ -511,11 +495,6 @@ void JitArm64::WriteExit(u32 destination, bool LK, u32 exit_address_after_return
                          ARM64Reg exit_address_after_return_reg)
 {
   Cleanup();
-  if (IsProfilingEnabled())
-  {
-    ABI_CallFunction(&JitBlock::ProfileData::EndProfiling, js.curBlock->profile_data.get(),
-                     js.downcountAmount);
-  }
   DoDownCount();
 
   LK &= m_enable_blr_optimization;
@@ -616,11 +595,6 @@ void JitArm64::WriteExit(Arm64Gen::ARM64Reg dest, bool LK, u32 exit_address_afte
     MOV(DISPATCHER_PC, dest);
 
   Cleanup();
-  if (IsProfilingEnabled())
-  {
-    ABI_CallFunction(&JitBlock::ProfileData::EndProfiling, js.curBlock->profile_data.get(),
-                     js.downcountAmount);
-  }
   DoDownCount();
 
   LK &= m_enable_blr_optimization;
@@ -785,11 +759,6 @@ void JitArm64::WriteBLRExit(Arm64Gen::ARM64Reg dest)
     MOV(DISPATCHER_PC, dest);
 
   Cleanup();
-  if (IsProfilingEnabled())
-  {
-    ABI_CallFunction(&JitBlock::ProfileData::EndProfiling, js.curBlock->profile_data.get(),
-                     js.downcountAmount);
-  }
 
   // Check if {PPC_PC, feature_flags} matches the current state, then RET to ARM_PC.
   LDP(IndexType::Post, ARM64Reg::X2, ARM64Reg::X1, ARM64Reg::SP, 16);
@@ -853,11 +822,6 @@ void JitArm64::WriteExceptionExit(ARM64Reg dest, bool only_external, bool always
   if (!always_exception)
     SetJumpTarget(no_exceptions);
 
-  if (IsProfilingEnabled())
-  {
-    ABI_CallFunction(&JitBlock::ProfileData::EndProfiling, js.curBlock->profile_data.get(),
-                     js.downcountAmount);
-  }
   DoDownCount();
 
   B(dispatcher);
@@ -897,23 +861,6 @@ void JitArm64::WriteConditionalExceptionExit(int exception, ARM64Reg temp_gpr, A
     SwitchToNearCode();
 
   SetJumpTarget(no_exception);
-}
-
-bool JitArm64::HandleFunctionHooking(u32 address)
-{
-  const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
-  if (!result)
-    return false;
-
-  HLEFunction(result.hook_index);
-
-  if (result.type != HLE::HookType::Replace)
-    return false;
-
-  LDR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(npc));
-  js.downcountAmount += js.st.numCycles;
-  WriteExit(DISPATCHER_PC);
-  return true;
 }
 
 void JitArm64::DumpCode(const u8* start, const u8* end)
@@ -1110,15 +1057,9 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.skipInstructions = 0;
   js.curBlock = b;
   js.carryFlag = CarryFlag::InPPCState;
-  js.numLoadStoreInst = 0;
-  js.numFloatingPointInst = 0;
   m_fault_to_handler_temp.clear();
 
   b->normalEntry = GetWritableCodePtr();
-
-  // Conditionally add profiling code.
-  if (IsProfilingEnabled())
-    ABI_CallFunction(&JitBlock::ProfileData::BeginProfiling, b->profile_data.get());
 
   gpr.Start(js.gpa);
   fpr.Start(js.fpa);
@@ -1212,9 +1153,6 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
         SetJumpTarget(exit);
       }
     }
-
-    if (HandleFunctionHooking(op.address))
-      break;
 
     if (op.skip)
     {
@@ -1311,12 +1249,6 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       gpr.FlushRegisters(~op.gprWillBeWritten & op.regsOut, FlushMode::Undirty);
       fpr.FlushRegisters(~op.fprWillBeWritten & op.GetFregsOut(), FlushMode::Undirty);
       gpr.FlushCRRegisters(~op.crWillBeWritten & op.crOut, FlushMode::Undirty);
-
-      if (opinfo->flags & FL_LOADSTORE)
-        ++js.numLoadStoreInst;
-
-      if (opinfo->flags & FL_USE_FPU)
-        ++js.numFloatingPointInst;
     }
 
     i += js.skipInstructions;

@@ -60,7 +60,6 @@ public:
   using Instruction = void (JitArm64::*)(UGeckoInstruction);
   void FallBackToInterpreter(UGeckoInstruction inst);
   void DoNothing(UGeckoInstruction inst);
-  void HLEFunction(u32 hook_index);
 
   void DynaRunTable19(UGeckoInstruction inst);
   void DynaRunTable31(UGeckoInstruction inst);
@@ -183,8 +182,6 @@ protected:
   void SetOptimizationEnabled(bool enabled);
 
   void CompileInstruction(PPCAnalyst::CodeOp& op);
-
-  bool HandleFunctionHooking(u32 address);
 
   // Simple functions to switch between near and far code emitting
   void SwitchToFarCode()
