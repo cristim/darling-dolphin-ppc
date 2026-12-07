@@ -46,6 +46,7 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
 		Source/Core/Common/Arm64FPURoundMode.cpp
 		Source/Core/Core/PowerPC/JitArm64/Jit.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_BackPatch.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_Integer.cpp
