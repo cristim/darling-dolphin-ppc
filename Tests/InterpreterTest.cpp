@@ -27,6 +27,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
 #include "Common/MsgHandler.h"
+#include "Core/MachineContext.h"
 #include "Core/PowerPC/CodeInvalidation.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/CPUContext.h"
@@ -35,6 +36,9 @@
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#ifdef _M_X86_64
+#include "Core/PowerPC/Jit64/Jit.h"
+#endif
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "PPCEncoding.h"
@@ -1168,6 +1172,85 @@ void TestDcbzBounds()
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
 }
+
+// An update form with rA = 0 or rA = rD is invalid, and the interpreter defines it: rD gets the
+// word, then rA gets the address (so rA = rD ends with the address). A JIT leaves it to the
+// interpreter, with or without an offset, and does not abort.
+void TestInvalidUpdateForms()
+{
+  struct Case
+  {
+    u32 inst;
+    u32 reg;  // rA's value (r0 or r3)
+    u32 want_r3;
+    u32 want_r0;
+  };
+  const Case cases[] = {
+      {lwzu(3, 4, 3), 0x200, 0x204, 0},
+      {lwzu(3, 4, 0), 0x200, 0xaabbccdd, 0x204},
+      {lwzu(3, 0, 0), 0x200, 0xaabbccdd, 0x200},
+      {lwzu(3, 0, 3), 0x200, 0x200, 0},
+  };
+  for (const Case& c : cases)
+  {
+    Machine m;
+    const bool ra_is_r0 = ((c.inst >> 16) & 31) == 0;
+    m.state.gpr[ra_is_r0 ? 0 : 3] = c.reg;
+    m.mmu.Write<u32>(0xaabbccdd, c.reg + (c.inst & 0xffff));
+    m.mmu.Write<u32>(0x11111111, 0);
+    m.Run({c.inst});
+    CHECK_EQ(m.state.gpr[3], c.want_r3);
+    CHECK_EQ(m.state.gpr[0], ra_is_r0 ? c.want_r0 : 0u);
+  }
+}
+
+#ifdef _M_X86_64
+// The JIT claims a host fault only inside the guest's 4 GiB. One outside it is the host's, even at
+// a pc in the JIT's code: BackPatch would abort for it.
+class ForeignFaultHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { context->Stop(); }
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+
+  // Called from inside a block, where the run's JIT is known
+  u64 TimeBase() override
+  {
+    Jit64* const jit = static_cast<Jit64*>(Interpreter::RunningJit());
+    SContext ctx = {};
+    ctx.CTX_PC = reinterpret_cast<u64>(jit->GetCodePtr() - 16);
+    const uintptr_t base = mmu->GetBase();
+    below = jit->HandleFault(base - 1, &ctx);
+    above = jit->HandleFault(base + (uintptr_t(1) << 32), &ctx);
+    return 0;
+  }
+
+  PowerPC::CPUContext* context = nullptr;
+  PowerPC::MMU* mmu = nullptr;
+  bool below = true;
+  bool above = true;
+};
+
+void TestFaultOutsideGuest()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  Machine m;
+  ForeignFaultHost host;
+  host.context = &m.context;
+  host.mmu = &m.mmu;
+  m.mmu.Write<u32>(mftb(3, 268), CODE);
+  m.mmu.Write<u32>(SC, CODE + 4);
+  m.state.pc = CODE;
+  m.context.Run(host);
+  CHECK_EQ(host.below, false);
+  CHECK_EQ(host.above, false);
+}
+#else
+void TestFaultOutsideGuest()
+{
+}
+#endif
 
 // Guest memory with a hole, the way Darling's backend runs a nested guest: the first system call
 // runs a second guest on the same interpreter, on the same state that is saved and restored around
@@ -2476,6 +2559,8 @@ int main()
       {"EffectiveAddressWrap", TestEffectiveAddressWrap},
       {"DcbzFault", TestDcbzFault},
       {"DcbzBounds", TestDcbzBounds},
+      {"InvalidUpdateForms", TestInvalidUpdateForms},
+      {"FaultOutsideGuest", TestFaultOutsideGuest},
       {"NestedRun", TestNestedRun},
       {"NestedSharedBlock", TestNestedSharedBlock},
       {"NestedRunStack", TestNestedRunStack},

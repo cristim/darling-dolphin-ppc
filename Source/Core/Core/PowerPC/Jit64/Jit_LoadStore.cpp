@@ -33,6 +33,11 @@ void Jit64::lXXx(UGeckoInstruction inst)
   FALLBACK_IF(bJITLoadStorelXzOff && ((inst.OPCD == 34) || (inst.OPCD == 40) || (inst.OPCD == 32)));
   FALLBACK_IF(bJITLoadStorelwzOff && (inst.OPCD == 32));
 
+  // An update form with rA = 0 or rA = rD is invalid; the interpreter defines what it does, with
+  // or without an offset
+  const bool update_form = inst.OPCD == 31 ? (inst.SUBOP10 & 0x20) != 0 : (inst.OPCD & 1) != 0;
+  FALLBACK_IF(update_form && (a == 0 || a == d));
+
   // Determine memory access size and sign extend
   int accessSize = 0;
   bool signExtend = false;
@@ -144,10 +149,6 @@ void Jit64::lXXx(UGeckoInstruction inst)
       opAddress = RCOpArg::Imm32((u32)(s32)inst.SIMM_16);
     }
   }
-  else if (update && ((a == 0) || (d == a)))
-  {
-    PanicAlertFmt("Invalid instruction");
-  }
   else
   {
     if (!indexed && gpr.IsImm(a) && !jo.memcheck)
@@ -241,19 +242,22 @@ void Jit64::dcbz(UGeckoInstruction inst)
     AND(32, R(RSCRATCH), Imm32(~31));
   }
 
-    // Fast path: compute full address, then zero out 32 bytes of memory.
-    if (cpu_info.bAVX)
-    {
-      VXORPS(XMM0, XMM0, R(XMM0));
-      VMOVAPS(MComplex(RMEM, RSCRATCH, SCALE_1, 0), YMM0);
-      VZEROUPPER();
-    }
-    else
-    {
-      XORPS(XMM0, R(XMM0));
-      MOVAPS(MComplex(RMEM, RSCRATCH, SCALE_1, 0), XMM0);
-      MOVAPS(MComplex(RMEM, RSCRATCH, SCALE_1, 16), XMM0);
-    }
+  // Zero out 32 bytes of memory. A host fault is backpatched to a call of ClearDCacheLineFromJit
+  // (the line address is in RSCRATCH), which raises the DSI. The stores are unaligned: the base of
+  // the guest's memory is the host's choice.
+  u8* const backpatch_start = GetWritableCodePtr();
+  XORPS(XMM0, R(XMM0));
+  MOVUPS(MComplex(RMEM, RSCRATCH, SCALE_1, 0), XMM0);
+  MOVUPS(MComplex(RMEM, RSCRATCH, SCALE_1, 16), XMM0);
+
+  TrampolineInfo& info = m_back_patch_info_temp.emplace_back();
+  info.start = backpatch_start;
+  info.len = static_cast<u16>(GetCodePtr() - backpatch_start);
+  info.clearDCacheLine = true;
+  info.pc = js.compilerPC;
+  info.registersInUse = CallerSavedRegistersInUse();
+  info.nonAtomicSwapStoreSrc = INVALID_REG;
+  js.fastmemLoadStore = true;
 }
 
 void Jit64::stX(UGeckoInstruction inst)
@@ -266,8 +270,8 @@ void Jit64::stX(UGeckoInstruction inst)
   s32 offset = (s32)(s16)inst.SIMM_16;
   bool update = (inst.OPCD & 1) && offset;
 
-  if (!a && update)
-    PanicAlertFmt("Invalid stX");
+  // An update form with rA = 0 is invalid; the interpreter defines what it does
+  FALLBACK_IF((inst.OPCD & 1) && !a);
 
   int accessSize;
   switch (inst.OPCD & ~1)

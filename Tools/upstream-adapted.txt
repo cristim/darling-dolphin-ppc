@@ -32,5 +32,6 @@ Source/Core/Core/PowerPC/JitCommon/DivUtils.cpp 4648407e866aef2968228f4f01f9a17c
 Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.cpp a8a9300ffd69cc94b6f1d8b5adb550a67bbf7132
 Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.h 12805de98f73a67a2664e64abb2024022a3101f2
 Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.cpp df16c177a231f57cd24abe667c2d970cd595528e
+Source/Core/Core/PowerPC/Jit64/Jit_LoadStore.cpp 8500081804e51f6b57e0513798cd280a4b274a9b
 Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.h 0caf134eb061f113dd3302a270d4c40ad523db12
 Source/Core/Core/PowerPC/Jit64Common/TrampolineInfo.h c230abe992f0540a748ab34e24b91142f552d247
