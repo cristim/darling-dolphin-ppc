@@ -4,6 +4,8 @@
 #include "Core/PowerPC/JitCommon/JitBase.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <utility>
 
@@ -106,6 +108,15 @@ bool JitBase::RefillDowncount(PowerPC::RunFrame& frame)
                          DOWNCOUNT_SLICE;
   m_ppc_state.downcount = frame.downcount_granted;
   return true;
+}
+
+void JitBase::AbortIfInBlock(const char* what) const
+{
+  if (m_context.GetInterpreter().GetFrame().in_block)
+  {
+    std::fprintf(stderr, "%s: %s from inside a block\n", GetName(), what);
+    std::abort();
+  }
 }
 
 void JitBase::InitFastmemArena()
