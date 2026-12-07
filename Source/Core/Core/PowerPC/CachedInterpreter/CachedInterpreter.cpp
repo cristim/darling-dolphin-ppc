@@ -4,7 +4,6 @@
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <utility>
 
@@ -19,11 +18,6 @@
 namespace
 {
 constexpr size_t CODE_SIZE = 1024 * 1024 * 32;
-[[noreturn]] void AbortInBlock(const char* what)
-{
-  std::fprintf(stderr, "CachedInterpreter: %s from inside a block\n", what);
-  std::abort();
-}
 }  // namespace
 
 CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context)
@@ -97,8 +91,7 @@ void CachedInterpreter::ExecuteOneBlock()
 // icbi): the in_block flag makes a run or ClearCache from them abort.
 void CachedInterpreter::SingleStep()
 {
-  if (m_context.GetInterpreter().GetFrame().in_block)
-    AbortInBlock("SingleStep was called");
+  AbortIfInBlock("SingleStep was called");
   ExecuteOneBlock();
   if (m_ppc_state.Exceptions != 0)
   {
@@ -330,8 +323,7 @@ std::vector<JitBase::MemoryStats> CachedInterpreter::GetMemoryStats() const
 
 void CachedInterpreter::ClearCache()
 {
-  if (m_context.GetInterpreter().GetFrame().in_block)
-    AbortInBlock("ClearCache was called");
+  AbortIfInBlock("ClearCache was called");
   m_block_cache.Clear();
   m_block_cache.ClearRangesToFree();
   ClearCodeSpace();

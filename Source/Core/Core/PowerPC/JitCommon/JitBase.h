@@ -156,6 +156,10 @@ protected:
   // next slice of it. Returns false, and stops the run, if the budget is spent.
   bool RefillDowncount(PowerPC::RunFrame& frame);
 
+  // Guest code must not run, nor the cache be cleared, while a block of this thread is executing
+  // (plan section 3): the block would be running in freed code. Aborts if a run is in a block.
+  void AbortIfInBlock(const char* what) const;
+
   void InitFastmemArena();
 
   void InitBLROptimization();
