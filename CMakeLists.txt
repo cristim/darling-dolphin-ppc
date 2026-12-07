@@ -17,6 +17,7 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Common/StringUtil.cpp
 	Source/Core/Common/Thread.cpp
 	Source/Core/Core/PowerPC/ConditionRegister.cpp
+	Source/Core/Core/PowerPC/CoreType.cpp
 	Source/Core/Core/PowerPC/CPUContext.cpp
 	Source/Core/Core/PowerPC/HostFault.cpp
 	Source/Core/Core/PowerPC/PowerPC.cpp

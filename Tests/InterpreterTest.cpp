@@ -9,16 +9,22 @@
 #include <bit>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
+#include "Common/MsgHandler.h"
+#include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/HostFault.h"
@@ -773,6 +779,79 @@ void TestCPUContext()
   CHECK_EQ(second.syscalls, 1);
 }
 
+// What a forked child that ran a function did: the signal that ended it (0 if it exited) and what
+// it wrote to stderr
+struct ChildResult
+{
+  int signal = 0;
+  std::string output;
+};
+
+ChildResult RunInChild(void (*function)())
+{
+  int pipe_fds[2];
+  CHECK_EQ(pipe(pipe_fds), 0);
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    const rlimit no_core = {0, 0};
+    setrlimit(RLIMIT_CORE, &no_core);
+    dup2(pipe_fds[1], STDERR_FILENO);
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    function();
+    _exit(0);
+  }
+  close(pipe_fds[1]);
+  ChildResult result;
+  char buffer[256];
+  ssize_t count;
+  while ((count = read(pipe_fds[0], buffer, sizeof(buffer))) > 0)
+    result.output.append(buffer, size_t(count));
+  close(pipe_fds[0]);
+  int status = 0;
+  CHECK_EQ(waitpid(pid, &status, 0), pid);
+  result.signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+  return result;
+}
+
+void TestCoreSelection()
+{
+  using PowerPC::CoreType;
+  unsetenv("DARLING_PPC_CORE");
+  CHECK_EQ(PowerPC::SelectCore() == PowerPC::DEFAULT_CORE, true);
+  setenv("DARLING_PPC_CORE", "interpreter", 1);
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::Interpreter, true);
+  setenv("DARLING_PPC_CORE", "cached", 1);
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::CachedInterpreter, true);
+  setenv("DARLING_PPC_CORE", "jit", 1);
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::JIT, true);
+
+  // An unknown name, even an empty one or another case, aborts and names the variable and value
+  for (const char* name : {"bogus", "", "JIT"})
+  {
+    setenv("DARLING_PPC_CORE", name, 1);
+    const ChildResult result = RunInChild([] { PowerPC::SelectCore(); });
+    CHECK_EQ(result.signal, SIGABRT);
+    CHECK_EQ(result.output.find("DARLING_PPC_CORE=\"" + std::string(name) + "\"") != std::string::npos,
+             true);
+  }
+  unsetenv("DARLING_PPC_CORE");
+}
+
+// A CPUContext makes a panic alert fatal. This runs before TestCPUContext, which makes one in this
+// process, so the first child still has the alerts off.
+void TestPanicAbortsWithContext()
+{
+  const ChildResult without = RunInChild([] { PanicAlertFmt("a panic without a context"); });
+  CHECK_EQ(without.signal, 0);
+  const ChildResult with = RunInChild([] {
+    PowerPC::CPUContext context(0);
+    PanicAlertFmt("a panic with a context");
+  });
+  CHECK_EQ(with.signal, SIGABRT);
+}
+
 }  // namespace
 
 int main()
@@ -798,6 +877,8 @@ int main()
       {"HostFault", TestHostFault},
       {"NestedRun", TestNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
+      {"CoreSelection", TestCoreSelection},
+      {"PanicAbortsWithContext", TestPanicAbortsWithContext},
       {"CPUContext", TestCPUContext},
   };
   for (const auto& [name, test] : tests)
