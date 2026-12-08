@@ -11,6 +11,8 @@
 #include "Common/MathUtil.h"
 #include "Common/SmallVector.h"
 
+#include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -258,50 +260,184 @@ void JitArm64::mcrxr(UGeckoInstruction inst)
   STRH(IndexType::Unsigned, ARM64Reg::WZR, PPC_REG, PPCSTATE_OFF(xer_ca));
 }
 
+constexpr u32 SPR_VRSAVE = 256;
+constexpr u32 SPR_USPRG3 = 259;
+
+static u32 SPRIndex(UGeckoInstruction inst)
+{
+  return (inst.SPRU << 5) | (inst.SPRL & 0x1F);
+}
+
+static u64 ReadTimeBase(PowerPC::CPUContext* context)
+{
+  return context->GetHost().TimeBase();
+}
+
+void JitArm64::EmitReadTimeBase(u32 rd, u32 index)
+{
+  gpr.BindToRegister(rd, false);
+  ARM64Reg RD = gpr.R(rd);
+  BitSet32 gprs_to_save = gpr.GetCallerSavedUsed();
+  gprs_to_save[DecodeReg(RD)] = false;
+  const BitSet32 fprs_to_save = fpr.GetCallerSavedUsed();
+
+  ABI_PushRegisters(gprs_to_save);
+  m_float_emit.ABI_PushRegisters(fprs_to_save, ARM64Reg::X8);
+  ABI_CallFunction(&ReadTimeBase, &m_context);
+  m_float_emit.ABI_PopRegisters(fprs_to_save, ARM64Reg::X8);
+  if (index == SPR_TU)
+    LSR(EncodeRegTo64(RD), ARM64Reg::X0, 32);
+  else
+    MOV(RD, ARM64Reg::W0);
+  ABI_PopRegisters(gprs_to_save);
+}
+
+void JitArm64::mftb(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITSystemRegistersOff);
+
+  const u32 index = SPRIndex(inst);
+  FALLBACK_IF(index != SPR_TL && index != SPR_TU);
+  EmitReadTimeBase(inst.RD, index);
+}
+
+void JitArm64::mfspr(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITSystemRegistersOff);
+
+  const u32 index = SPRIndex(inst);
+
+  switch (index)
+  {
+  case SPR_XER:
+  {
+    gpr.BindToRegister(inst.RD, false);
+    ARM64Reg RD = gpr.R(inst.RD);
+    auto WA = gpr.GetScopedReg();
+    LDRH(IndexType::Unsigned, RD, PPC_REG, PPCSTATE_OFF(xer_stringctrl));
+    LDRB(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(xer_ca));
+    BFI(RD, WA, XER_CA_SHIFT, 1);
+    LDRB(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(xer_so_ov));
+    BFI(RD, WA, XER_OV_SHIFT, 2);
+    break;
+  }
+  case SPR_LR:
+  case SPR_CTR:
+  case SPR_VRSAVE:
+    gpr.BindToRegister(inst.RD, false);
+    LDR(IndexType::Unsigned, gpr.R(inst.RD), PPC_REG, PPCSTATE_OFF_SPR(index));
+    break;
+  case SPR_USPRG3:
+    gpr.BindToRegister(inst.RD, false);
+    LDR(IndexType::Unsigned, gpr.R(inst.RD), PPC_REG, PPCSTATE_OFF_SPR(SPR_SPRG3));
+    break;
+  case SPR_TL:
+  case SPR_TU:
+    EmitReadTimeBase(inst.RD, index);
+    break;
+  default:
+    FALLBACK_IF(true);
+  }
+}
+
 void JitArm64::mtspr(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITSystemRegistersOff);
 
-  u32 iIndex = (inst.SPRU << 5) | (inst.SPRL & 0x1F);
+  const u32 index = SPRIndex(inst);
 
-  switch (iIndex)
+  switch (index)
   {
-  case SPR_DMAU:
-
-  case SPR_SPRG0:
-  case SPR_SPRG1:
-  case SPR_SPRG2:
-  case SPR_SPRG3:
-
-  case SPR_SRR0:
-  case SPR_SRR1:
-    // These are safe to do the easy way, see the bottom of this function.
-    break;
-
   case SPR_LR:
   case SPR_CTR:
-    // These are safe to do the easy way, see the bottom of this function.
+  case SPR_VRSAVE:
+  {
+    ARM64Reg RD = gpr.IsImm(inst.RD, 0) ? ARM64Reg::WZR : gpr.R(inst.RD);
+    STR(IndexType::Unsigned, RD, PPC_REG, PPCSTATE_OFF_SPR(index));
     break;
+  }
   case SPR_XER:
   {
     ARM64Reg RD = gpr.R(inst.RD);
     auto WA = gpr.GetScopedReg();
     AND(WA, RD, LogicalImm(0xFFFFFF7F, GPRSize::B32));
     STRH(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(xer_stringctrl));
-    UBFM(WA, RD, XER_CA_SHIFT, XER_CA_SHIFT + 1);
+    UBFX(WA, RD, XER_CA_SHIFT, 1);
     STRB(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(xer_ca));
     UBFM(WA, RD, XER_OV_SHIFT, 31);  // Same as WA = RD >> XER_OV_SHIFT
     STRB(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(xer_so_ov));
+    break;
   }
-  break;
   default:
     FALLBACK_IF(true);
   }
+}
 
-  // OK, this is easy.
-  ARM64Reg RD = gpr.IsImm(inst.RD, 0) ? ARM64Reg::WZR : gpr.R(inst.RD);
-  STR(IndexType::Unsigned, RD, PPC_REG, PPCSTATE_OFF_SPR(iIndex));
+void JitArm64::twx(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITSystemRegistersOff);
+
+  if (inst.OPCD == 3)  // twi
+  {
+    ARM64Reg RA = gpr.R(inst.RA);
+    auto WB = gpr.GetScopedReg();
+    MOVI2R(WB, u32(s32{inst.SIMM_16}));
+    CMP(RA, WB);
+  }
+  else  // tw
+  {
+    ARM64Reg RA = gpr.R(inst.RA);
+    ARM64Reg RB = gpr.R(inst.RB);
+    CMP(RA, RB);
+  }
+
+  constexpr std::array<CCFlags, 5> conditions{{CC_HI, CC_LO, CC_EQ, CC_GT, CC_LT}};
+  Common::SmallVector<FixupBranch, conditions.size()> fixups;
+
+  for (size_t i = 0; i < conditions.size(); i++)
+  {
+    if (inst.TO & (1U << i))
+      fixups.push_back(B(conditions[i]));
+  }
+
+  if (!fixups.empty())
+  {
+    // Allocate scratch before branching so far code never triggers register eviction.
+    auto WA = gpr.GetScopedReg();
+
+    // Conditional B.cond only reaches +/-1 MiB, whereas far code is several MiB away.
+    FixupBranch no_trap = B();
+    for (const FixupBranch& fixup : fixups)
+      SetJumpTarget(fixup);
+    FixupBranch to_far = B();
+
+    SwitchToFarCode();
+    SetJumpTarget(to_far);
+
+    gpr.Flush(FlushMode::MaintainState, WA);
+    fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
+
+    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
+    ORR(WA, WA, LogicalImm(EXCEPTION_PROGRAM, GPRSize::B32));
+    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
+    MOVI2R(WA, static_cast<u32>(ProgramExceptionCause::Trap));
+    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF_SPR(SPR_SRR1));
+
+    WriteExceptionExit(js.compilerPC);
+    SwitchToNearCode();
+    SetJumpTarget(no_trap);
+  }
+
+  if (!analyzer.HasOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE))
+  {
+    gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+    fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+    WriteExit(js.compilerPC + 4);
+  }
 }
 
 void JitArm64::crXXX(UGeckoInstruction inst)
