@@ -26,3 +26,5 @@ Source/Core/Core/PowerPC/Jit64/Jit.cpp 2e880a0fb3703752f1c847c92c7355a1025a9202
 Source/Core/Core/PowerPC/Jit64/Jit.h c0626059080bc0769716544ec9b9b8f4af27c6cd
 Source/Core/Core/PowerPC/Jit64/Jit_Integer.cpp 940c53a2e880558067f25f19b8040011541e3fed
 Source/Core/Core/PowerPC/Jit64Common/Jit64AsmCommon.h 8d60b005b35528995fff976575dae433439e6136
+Source/Core/Core/PowerPC/JitCommon/ConstantPropagation.cpp b632cd3fc4e30a7b0cf242f574238ca1e78ca0f0
+Source/Core/Core/PowerPC/JitCommon/DivUtils.cpp 4648407e866aef2968228f4f01f9a17cbb56004b
