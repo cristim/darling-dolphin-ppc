@@ -11,11 +11,13 @@
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 #ifdef _M_ARM_64
 #include "Core/PowerPC/JitArm64/Jit.h"
+#elif defined(_M_X86_64)
+#include "Core/PowerPC/Jit64/Jit.h"
 #endif
 
 namespace PowerPC
 {
-CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
+CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
     : m_mmu(mmu_base, m_ppc_state), m_interpreter(m_ppc_state, m_mmu), m_core(core)
 {
   // A panic alert means the core's own invariants broke (for example, no executable memory), and
@@ -31,7 +33,7 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
   case CoreType::Interpreter:
     break;
   case CoreType::CachedInterpreter:
-    m_jit_core = std::make_unique<CachedInterpreter>(*this);
+    m_jit_core = std::make_unique<CachedInterpreter>(*this, code_size);
     if (!m_jit_core->Init())
     {
       std::fprintf(stderr, "CPUContext: the cached interpreter failed to start\n");
@@ -39,8 +41,12 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core)
     }
     break;
   case CoreType::JIT:
+#if defined(_M_ARM_64) || defined(_M_X86_64)
 #ifdef _M_ARM_64
     m_jit_core = std::make_unique<JitArm64>(*this);
+#else
+    m_jit_core = std::make_unique<Jit64>(*this, code_size);
+#endif
     if (!m_jit_core->Init())
     {
       std::fprintf(stderr, "CPUContext: the JIT failed to start\n");
@@ -78,12 +84,17 @@ void CPUContext::SingleStep()
 void CPUContext::InvalidateCode(u32 address, u32 length)
 {
   if (m_jit_core)
-    m_jit_core->GetBlockCache()->InvalidateICache(address, length);
+    m_jit_core->InvalidateCode(address, length);
 }
 
 size_t CPUContext::GetBlockCount() const
 {
   return m_jit_core ? m_jit_core->GetBlockCache()->GetBlockCount() : 0;
+}
+
+TranslationCounts CPUContext::GetTranslationCounts() const
+{
+  return m_jit_core ? m_jit_core->GetTranslationCounts() : TranslationCounts{};
 }
 
 void CPUContext::ClearCache()

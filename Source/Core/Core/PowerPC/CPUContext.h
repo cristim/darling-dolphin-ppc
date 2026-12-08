@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
@@ -25,9 +26,15 @@ class Host;
 class CPUContext
 {
 public:
+  // The code space of a translating core. A context that fills it clears it and translates on.
+  static constexpr size_t DEFAULT_CODE_SIZE = 32 * 1024 * 1024;
+
   // `mmu_base` is the host address of guest address 0. The state starts in user mode, with the
   // floating-point unit available. `core` runs the guest's code in Run; the JIT is not built yet.
-  explicit CPUContext(uintptr_t mmu_base, CoreType core = CoreType::Interpreter);
+  // `code_size` is the code space of a translating core, the near code space for the JIT (its
+  // largest block must fit; the interpreter has none).
+  explicit CPUContext(uintptr_t mmu_base, CoreType core = CoreType::Interpreter,
+                      size_t code_size = DEFAULT_CODE_SIZE);
   CPUContext(const CPUContext&) = delete;
   CPUContext& operator=(const CPUContext&) = delete;
   ~CPUContext();
@@ -53,9 +60,17 @@ public:
   // InvalidateInstructionCache run inside a block: ClearCache aborts there, and InvalidateCode is
   // allowed because it only poisons the entry of a block.
   void ClearCache();
+  // InvalidateCode drops the blocks of this context at once and queues the range for the process's
+  // other contexts, which drop them when they next poll (a block boundary). Call it on the context's
+  // own thread, after the new code is written. For a page that becomes writable, call ProtectCode
+  // first: a context that drained the range at once would otherwise translate the page unverified.
   void InvalidateCode(u32 address, u32 length);
   // The blocks that a block-based core holds, 0 on the interpreter
   size_t GetBlockCount() const;
+
+  // What the core has translated so far, and how much of it verifies its code (CodeProtection.h);
+  // all 0 for the interpreter
+  TranslationCounts GetTranslationCounts() const;
 
   // The host that system calls and exceptions go to; a nested run may use another (see
   // Interpreter::Run).

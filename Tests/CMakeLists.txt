@@ -24,7 +24,7 @@ add_test(NAME difftest-loadstore-edge COMMAND dolphin-ppc-diff-test --group load
 add_test(NAME difftest-loadstore-cached COMMAND dolphin-ppc-diff-test --core cached --group loadstore --streams 20000)
 add_test(NAME difftest-loadstore-edge-cached COMMAND dolphin-ppc-diff-test --core cached --group loadstore --edge)
 add_test(NAME difftest-self COMMAND dolphin-ppc-diff-test --self-test)
-if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64|x86[-_]64|AMD64|amd64")
 	add_test(NAME difftest-jit COMMAND dolphin-ppc-diff-test --core jit --group int --streams 20000)
 	add_test(NAME difftest-int-edge-jit COMMAND dolphin-ppc-diff-test --core jit --group int --edge)
 	add_test(NAME difftest-branch-jit COMMAND dolphin-ppc-diff-test --core jit --group branch --streams 20000)
@@ -42,6 +42,21 @@ add_executable(dolphin-ppc-analyst-test AnalystTest.cpp)
 target_link_libraries(dolphin-ppc-analyst-test PRIVATE dolphin-ppc)
 set_target_properties(dolphin-ppc-analyst-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 add_test(NAME analyst COMMAND dolphin-ppc-analyst-test)
+
+add_executable(dolphin-ppc-invalidation-test InvalidationTest.cpp)
+target_link_libraries(dolphin-ppc-invalidation-test PRIVATE dolphin-ppc Threads::Threads)
+set_target_properties(dolphin-ppc-invalidation-test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+add_test(NAME invalidation COMMAND dolphin-ppc-invalidation-test)
+
+# Prints the benchmark table; the smoke test runs it with a tiny iteration count, which still checks
+# every kernel's instruction count
+add_executable(dolphin-ppc-bench Bench.cpp)
+target_link_libraries(dolphin-ppc-bench PRIVATE dolphin-ppc)
+set_target_properties(dolphin-ppc-bench PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
+	target_compile_definitions(dolphin-ppc-bench PRIVATE DOLPHIN_PPC_BENCH_JIT)
+endif()
+add_test(NAME bench-smoke COMMAND dolphin-ppc-bench --iterations 100)
 
 # A linked jump that never checks the downcount runs forever; fail it in minutes
 get_property(ALL_TESTS DIRECTORY PROPERTY TESTS)

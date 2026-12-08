@@ -7,12 +7,14 @@
 
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,14 +27,17 @@
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
 #include "Common/MsgHandler.h"
+#include "Core/PowerPC/CodeInvalidation.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "PPCEncoding.h"
 
 namespace
 {
@@ -40,6 +45,8 @@ int s_failures = 0;
 
 // The core every test runs on; main runs the tests once for each.
 PowerPC::CoreType g_core = PowerPC::CoreType::Interpreter;
+// Only the cached interpreter takes the code space size of CPUContext
+bool Cached() { return g_core == PowerPC::CoreType::CachedInterpreter; }
 // The cached interpreter and the JIT run blocks, and count and step in them
 bool BlockBased() { return g_core != PowerPC::CoreType::Interpreter; }
 
@@ -78,69 +85,6 @@ static_assert(OFFSET(ps) < 520, "AArch64 reaches ps with a scaled immediate");
     }                                                                                              \
   } while (0)
 
-// Instruction encodings
-constexpr u32 D(u32 op, u32 rd, u32 ra, s32 d)
-{
-  return (op << 26) | (rd << 21) | (ra << 16) | (u32(d) & 0xffff);
-}
-constexpr u32 X(u32 xo, u32 rd, u32 ra, u32 rb, bool rc = false)
-{
-  return (31u << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | u32(rc);
-}
-constexpr u32 SPRField(u32 spr)
-{
-  return ((spr & 0x1f) << 16) | (((spr >> 5) & 0x1f) << 11);
-}
-constexpr u32 addi(u32 rd, u32 ra, s32 simm) { return D(14, rd, ra, simm); }
-constexpr u32 addis(u32 rd, u32 ra, s32 simm) { return D(15, rd, ra, simm); }
-constexpr u32 li(u32 rd, s32 simm) { return addi(rd, 0, simm); }
-constexpr u32 add(u32 rd, u32 ra, u32 rb) { return X(266, rd, ra, rb); }
-constexpr u32 divw(u32 rd, u32 ra, u32 rb) { return X(491, rd, ra, rb); }
-constexpr u32 ori(u32 ra, u32 rs, u32 uimm) { return D(24, rs, ra, s32(uimm)); }
-constexpr u32 mfcr(u32 rd) { return X(19, rd, 0, 0); }
-constexpr u32 cmpwi(u32 crf, u32 ra, s32 simm) { return D(11, crf << 2, ra, simm); }
-constexpr u32 cmplwi(u32 crf, u32 ra, u32 uimm) { return D(10, crf << 2, ra, s32(uimm)); }
-constexpr u32 lwz(u32 rd, s32 d, u32 ra) { return D(32, rd, ra, d); }
-constexpr u32 lwzu(u32 rd, s32 d, u32 ra) { return D(33, rd, ra, d); }
-constexpr u32 lbz(u32 rd, s32 d, u32 ra) { return D(34, rd, ra, d); }
-constexpr u32 stw(u32 rs, s32 d, u32 ra) { return D(36, rs, ra, d); }
-constexpr u32 lfd(u32 fd, s32 d, u32 ra) { return D(50, fd, ra, d); }
-constexpr u32 stfd(u32 fs, s32 d, u32 ra) { return D(54, fs, ra, d); }
-constexpr u32 lwbrx(u32 rd, u32 ra, u32 rb) { return X(534, rd, ra, rb); }
-constexpr u32 stwbrx(u32 rs, u32 ra, u32 rb) { return X(662, rs, ra, rb); }
-constexpr u32 lwarx(u32 rd, u32 ra, u32 rb) { return X(20, rd, ra, rb); }
-constexpr u32 stwcx(u32 rs, u32 ra, u32 rb) { return X(150, rs, ra, rb, true); }
-constexpr u32 dcbz(u32 ra, u32 rb) { return X(1014, 0, ra, rb); }
-constexpr u32 icbi(u32 ra, u32 rb) { return X(982, 0, ra, rb); }
-constexpr u32 mfspr(u32 rd, u32 spr) { return X(339, rd, 0, 0) | SPRField(spr); }
-constexpr u32 mtspr(u32 spr, u32 rs) { return X(467, rs, 0, 0) | SPRField(spr); }
-constexpr u32 mftb(u32 rd, u32 tbr) { return X(371, rd, 0, 0) | SPRField(tbr); }
-constexpr u32 mfmsr(u32 rd) { return X(83, rd, 0, 0); }
-constexpr u32 rlwinm(u32 ra, u32 rs, u32 sh, u32 mb, u32 me)
-{
-  return (21u << 26) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1);
-}
-constexpr u32 bdnz(s32 offset) { return (16u << 26) | (16u << 21) | (u32(offset) & 0xfffc); }
-constexpr u32 b(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc); }
-constexpr u32 bl(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc) | 1; }
-constexpr u32 fadd(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (21 << 1); }
-constexpr u32 fdivs(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (18 << 1); }
-constexpr u32 fsqrt(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
-constexpr u32 fsqrts(u32 fd, u32 fb) { return (59u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
-constexpr u32 mffs(u32 fd) { return (63u << 26) | (fd << 21) | (583 << 1); }
-constexpr u32 bc(u32 bo, u32 bi, s32 offset)
-{
-  return (16u << 26) | (bo << 21) | (bi << 16) | (u32(offset) & 0xfffc);
-}
-constexpr u32 bge(s32 offset) { return bc(4, 0, offset); }
-constexpr u32 cmpw(u32 crf, u32 ra, u32 rb) { return X(0, crf << 2, ra, rb); }
-constexpr u32 cmplw(u32 crf, u32 ra, u32 rb) { return X(32, crf << 2, ra, rb); }
-constexpr u32 isync() { return (19u << 26) | (150 << 1); }
-constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
-constexpr u32 mtfsfi(u32 crfd, u32 imm) { return (63u << 26) | (crfd << 23) | (imm << 12) | (134 << 1); }
-constexpr u32 fctiwz(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (15 << 1); }
-constexpr u32 BLR = 0x4e800020;
-constexpr u32 SC = 0x44000002;
 constexpr u32 SC1 = 0x44000022;
 constexpr u32 TRAP = 0x7fe00008;
 constexpr u32 SPR_VRSAVE = 256;
@@ -211,10 +155,12 @@ public:
 struct Machine
 {
   // The memory is the guest's [top - MEMORY_SIZE, top); top 0 is the end of the address space. Code
-  // starts at `code`.
-  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE)
+  // starts at `code`. `code_size` is the cached core's code space.
+  explicit Machine(u32 top = MEMORY_SIZE, u32 code = CODE,
+                   size_t code_size = PowerPC::CPUContext::DEFAULT_CODE_SIZE)
       : memory(MEMORY_SIZE),
-        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core),
+        context(reinterpret_cast<uintptr_t>(memory.data()) - (top - MEMORY_SIZE), g_core,
+                code_size),
         state(context.GetPPCState()), mmu(context.GetMMU()), code_start(code)
   {
     Init();
@@ -556,15 +502,16 @@ void TestReservationThreads()
 
   Machine first;
   first.Load(code);
-  std::vector<std::unique_ptr<Machine>> machines;
-  for (int i = 0; i < THREADS; i++)
-    machines.push_back(std::make_unique<Machine>(first));
 
+  // Each thread makes its own context, as a guest thread does, and it ends with the thread
   std::vector<u32> ends(THREADS);
   std::vector<std::thread> threads;
   for (int i = 0; i < THREADS; i++)
   {
-    threads.emplace_back([&, i] { ends[i] = machines[i]->RunLoaded(code.size(), 100000000); });
+    threads.emplace_back([&, i] {
+      Machine machine(first);
+      ends[i] = machine.RunLoaded(code.size(), 100000000);
+    });
   }
   for (auto& thread : threads)
     thread.join();
@@ -683,15 +630,20 @@ void TestIsyncAcquire()
       bdnz(-32),                           // loop
   };
 
-  Machine reader;
-  reader.Load(code);
+  // The reader is a guest thread of the writer's process: it makes its own context
+  Machine writer;
+  writer.Load(code);
   std::atomic<bool> done = false;
+  u32 end_pc = 0;
+  u32 stale_reads = 0;
   std::thread reader_thread([&] {
-    reader.RunLoaded(code.size(), 1 << 30);
+    Machine reader(writer);
+    end_pc = reader.RunLoaded(code.size(), 1 << 30);
+    stale_reads = reader.state.gpr[9];
     done.store(true, std::memory_order_relaxed);
   });
   auto word = [&](u32 address) {
-    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(reader.mmu.HostAddress(address)));
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(writer.mmu.HostAddress(address)));
   };
   // i stays below 2^31, as cmpw compares signed
   for (u32 i = 1; !done.load(std::memory_order_relaxed); i += i < 0x7fffffff)
@@ -700,8 +652,8 @@ void TestIsyncAcquire()
     word(FLAG).store(std::byteswap(i), std::memory_order_release);
   }
   reader_thread.join();
-  CHECK_EQ(reader.state.pc, CODE + u32(code.size()) * 4);
-  CHECK_EQ(reader.state.gpr[9], 0u);
+  CHECK_EQ(end_pc, CODE + u32(code.size()) * 4);
+  CHECK_EQ(stale_reads, 0u);
 }
 
 // Records the exceptions of a guest whose memory has a hole, and stops at an ISI
@@ -730,8 +682,17 @@ public:
   std::vector<u32> dars;
 };
 
+// Whether the last fault was handled on the thread's alternate signal stack
+std::atomic<bool> g_fault_on_altstack = false;
+
 void HostFaultHandler(int sig, siginfo_t* info, void* context)
 {
+  stack_t altstack;
+  sigaltstack(nullptr, &altstack);
+  const char* const here = reinterpret_cast<const char*>(&altstack);
+  g_fault_on_altstack = !(altstack.ss_flags & SS_DISABLE) &&
+                        here >= static_cast<const char*>(altstack.ss_sp) &&
+                        here < static_cast<const char*>(altstack.ss_sp) + altstack.ss_size;
   if (!PowerPC::HandleHostFault(info->si_addr, context))
     std::signal(sig, SIG_DFL);  // not the guest's: the fault happens again and ends the test
 }
@@ -751,7 +712,7 @@ void TestHostFault()
 
   struct sigaction action = {}, old_segv, old_bus;
   action.sa_sigaction = HostFaultHandler;
-  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
   sigemptyset(&action.sa_mask);
   sigaction(SIGSEGV, &action, &old_segv);
   sigaction(SIGBUS, &action, &old_bus);
@@ -772,6 +733,8 @@ void TestHostFault()
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
 
+  // The handler ran on the alternate stack that the run gave this thread
+  CHECK_EQ(g_fault_on_altstack.load(), true);
   // lwz, stw and lwzu raise a DSI with the guest address in DAR, the branch an ISI at its target
   CHECK_EQ(host.exceptions.size(), size_t(4));
   if (host.exceptions.size() == 4)
@@ -1018,13 +981,17 @@ public:
     if (syscalls == 1)
     {
       PowerPC::PowerPCState saved(ppc_state);
-      ppc_state.pc = NESTED_CODE;
+      ppc_state.pc = nested_pc;
+      if (nested_r6_in)
+        ppc_state.gpr[6] = *nested_r6_in;
+      blocks_before = context->GetTranslationCounts().blocks;
       depth++;
       context->Run();
       depth--;
+      blocks_after = context->GetTranslationCounts().blocks;
       nested_r10 = ppc_state.gpr[10];
-      // Not copy-assignable (its bit fields are not); PowerPC.h asserts that memcpy is defined
-      std::memcpy(static_cast<void*>(&ppc_state), &saved, sizeof(saved));
+      nested_r6 = ppc_state.gpr[6];
+      PowerPC::CopyState(ppc_state, saved);
     }
     else
     {
@@ -1050,9 +1017,14 @@ public:
   static constexpr u32 BLOCK = 0x4000;  // li takes at most 0x7fff
   PowerPC::CPUContext* context = nullptr;
   bool clear_cache = false;  // in the nested run's last system call
+  u32 nested_pc = NESTED_CODE;
+  std::optional<u32> nested_r6_in;  // the nested run's own r6
   int syscalls = 0;
   int depth = 0;
   u32 nested_r10 = 0;
+  u32 nested_r6 = 0;
+  u64 blocks_before = 0;  // what the context had translated when the nested run started and ended
+  u64 blocks_after = 0;
   std::vector<u32> exceptions;
   std::vector<u32> dars;
   std::vector<int> depths;
@@ -1128,6 +1100,93 @@ void TestClearCacheInNestedRun()
   CHECK_EQ(state.pc, 5u * 4);
 }
 
+// The nested run starts at the outer run's own first block, which the outer run translated: it finds
+// that block, runs it on its own registers, and the outer run goes on with its own.
+void TestNestedSharedBlock()
+{
+  NestedHost host;
+  host.nested_pc = 0;
+  host.nested_r6_in = 100;
+  const PowerPC::PowerPCState state =
+      RunNested(host, {addi(6, 6, 1), SC, addi(6, 6, 1), SC}, {}, 10);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.nested_r6, 101u);
+  CHECK_EQ(state.gpr[6], 12u);
+  CHECK_EQ(state.pc, 4u * 4);
+  if (BlockBased())
+    CHECK_EQ(host.blocks_before > 0, true);
+  CHECK_EQ(host.blocks_after, host.blocks_before);
+}
+
+// The host stack pointer at each system call of the outer run, as a host function sees it
+class StackHost final : public PowerPC::Host
+{
+public:
+  static constexpr u32 NESTED_CODE = 0x2000;
+  static constexpr int CALLS = 4;
+
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (depth > 0)
+    {
+      context->Stop();
+      return;
+    }
+    const uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    if (++calls == 1)
+    {
+      first_sp = sp;
+      PowerPC::PowerPCState saved(ppc_state);
+      ppc_state.pc = NESTED_CODE;
+      depth = 1;
+      context->Run();
+      depth = 0;
+      // The host puts back the registers of the outer run, but the stored stack pointer is not
+      // the host's to put back: the run has to leave it as it found it.
+      u8* const stored_stack_pointer = ppc_state.stored_stack_pointer;
+      PowerPC::CopyState(ppc_state, saved);
+      ppc_state.stored_stack_pointer = stored_stack_pointer;
+      return;
+    }
+    // Each later call is made after a block that was translated since the run began: the
+    // dispatcher has put the stack pointer back to the one the run stored
+    CHECK_EQ(sp, first_sp);
+    if (calls == CALLS)
+      context->Stop();
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  int depth = 0;
+  int calls = 0;
+  uintptr_t first_sp = 0;
+};
+
+// The JIT's run enters its asm routine, which stores the host stack pointer that every exit and
+// every translation goes back to. A nested run stores its own, so the outer run, which executes
+// more blocks and translates them after the nested run, would go back to a dead frame unless the
+// nested run puts the stored pointer back.
+void TestNestedRunStack()
+{
+  Machine m;
+  for (u32 i = 0; i < u32(StackHost::CALLS); i++)
+  {
+    m.mmu.Write<u32>(addi(7, 7, 1), CODE + i * 8);
+    m.mmu.Write<u32>(SC, CODE + i * 8 + 4);
+  }
+  m.mmu.Write<u32>(addi(6, 6, 1), StackHost::NESTED_CODE);
+  m.mmu.Write<u32>(SC, StackHost::NESTED_CODE + 4);
+  StackHost host;
+  host.context = &m.context;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 100000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.calls, StackHost::CALLS);
+  CHECK_EQ(m.state.gpr[7], u32(StackHost::CALLS));
+  CHECK_EQ(m.state.gpr[6], 0u);
+}
+
 void TestFaultAfterNestedRun()
 {
   NestedHost host;
@@ -1152,6 +1211,79 @@ void TestFaultAfterNestedRun()
   CHECK_EQ(state.gpr[6], 0x55u);
   CHECK_EQ(state.gpr[7], 9u);
   CHECK_EQ(state.pc, 6u * 4);
+}
+
+// The outer run's first system call runs a nested guest of many small blocks, which fills a code
+// space that is too small for them; its second one stops the outer run.
+class FillHost final : public PowerPC::Host
+{
+public:
+  static constexpr u32 NESTED_CODE = 0x2000;
+  static constexpr int BLOCKS = 3000;
+
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (depth > 0)
+    {
+      if (++nested_syscalls == BLOCKS)
+        context->Stop();
+      return;
+    }
+    if (++outer_syscalls > 1)
+    {
+      context->Stop();
+      return;
+    }
+    PowerPC::PowerPCState saved(ppc_state);
+    ppc_state.pc = NESTED_CODE;
+    clears_before = context->GetTranslationCounts().cache_clears;
+    depth = 1;
+    context->Run();
+    depth = 0;
+    clears_after = context->GetTranslationCounts().cache_clears;
+    nested_r6 = ppc_state.gpr[6];
+    PowerPC::CopyState(ppc_state, saved);
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override { exceptions++; }
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  int depth = 0;
+  int outer_syscalls = 0;
+  int nested_syscalls = 0;
+  int exceptions = 0;
+  u64 clears_before = 0;
+  u64 clears_after = 0;
+  u32 nested_r6 = 0;
+};
+
+// A block-based core's code space is 128 KiB, which 3000 blocks overflow: the nested run clears the
+// cache while the outer run, which translated a block before, has a block of its own in it. The
+// outer run goes on, translates that block again and ends with its own registers.
+void TestTinyCodeSpace()
+{
+  Machine m(MEMORY_SIZE, CODE, 128 * 1024);
+  m.Load({addi(7, 7, 1), SC, b(-8)});
+  for (u32 i = 0; i < u32(FillHost::BLOCKS); i++)
+  {
+    m.mmu.Write<u32>(addi(6, 6, 1), FillHost::NESTED_CODE + i * 8);
+    m.mmu.Write<u32>(SC, FillHost::NESTED_CODE + i * 8 + 4);
+  }
+  FillHost host;
+  host.context = &m.context;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 100000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.outer_syscalls, 2);
+  CHECK_EQ(host.nested_syscalls, FillHost::BLOCKS);
+  CHECK_EQ(host.nested_r6, u32(FillHost::BLOCKS));
+  CHECK_EQ(host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[6], 0u);
+  CHECK_EQ(m.state.gpr[7], 2u);
+  CHECK_EQ(m.state.pc, CODE + 8);
+  const PowerPC::TranslationCounts counts = m.context.GetTranslationCounts();
+  CHECK_EQ(host.clears_after > host.clears_before, BlockBased());
+  CHECK_EQ(counts.blocks >= u64(FillHost::BLOCKS + 2), BlockBased());
 }
 
 // A system call stops the run it is made in
@@ -1199,6 +1331,78 @@ void TestCPUContext()
   CHECK_EQ(state.gpr[4], 4u);
   CHECK_EQ(first.syscalls, 1);
   CHECK_EQ(second.syscalls, 1);
+}
+
+// What the alternate signal stack of a thread was when its thread_locals were destroyed
+std::atomic<void*> g_stack_at_exit = nullptr;
+struct StackAtExit
+{
+  ~StackAtExit()
+  {
+    stack_t current;
+    sigaltstack(nullptr, &current);
+    g_stack_at_exit = (current.ss_flags & SS_DISABLE) ? nullptr : current.ss_sp;
+  }
+};
+
+// A thread that runs guest code has an alternate signal stack for the host's fault handler: the run
+// makes one if the host did not, leaves the host's own alone, and the thread gives its own back.
+void TestSignalStack()
+{
+  const auto run_on_thread = [](char* own_stack, size_t own_size, stack_t& before, stack_t& after) {
+    std::thread([&] {
+      if (own_stack != nullptr)
+      {
+        stack_t own = {};
+        own.ss_sp = own_stack;
+        own.ss_size = own_size;
+        CHECK_EQ(sigaltstack(&own, nullptr), 0);
+      }
+      sigaltstack(nullptr, &before);
+      Machine m;
+      m.Run({li(3, 1)});
+      sigaltstack(nullptr, &after);
+    }).join();
+  };
+  const auto mappings = [] {
+    FILE* const maps = std::fopen("/proc/self/maps", "r");
+    int lines = 0;
+    for (int c; (c = std::fgetc(maps)) != EOF;)
+      lines += c == '\n';
+    std::fclose(maps);
+    return lines;
+  };
+
+  stack_t before, after;
+  run_on_thread(nullptr, 0, before, after);
+  CHECK_EQ(before.ss_flags & SS_DISABLE, SS_DISABLE);
+  CHECK_EQ(after.ss_flags & SS_DISABLE, 0);
+  CHECK_EQ(after.ss_size >= MINSIGSTKSZ, true);
+
+  std::vector<char> own(1 << 16);
+  run_on_thread(own.data(), own.size(), before, after);
+  CHECK_EQ(after.ss_sp == own.data(), true);
+
+  // A stack that the host installs after the run's is not disabled when the thread ends. This
+  // thread_local is made first, so it is destroyed after the run's own.
+  g_stack_at_exit = nullptr;
+  std::thread([&] {
+    static thread_local StackAtExit at_exit;
+    (void)&at_exit;
+    Machine m;
+    m.Run({li(3, 1)});
+    stack_t host_stack = {};
+    host_stack.ss_sp = own.data();
+    host_stack.ss_size = own.size();
+    CHECK_EQ(sigaltstack(&host_stack, nullptr), 0);
+  }).join();
+  CHECK_EQ(g_stack_at_exit.load() == own.data(), true);
+
+  // A leaked stack and its guard page would add two mappings for every thread
+  const int mappings_before = mappings();
+  for (int i = 0; i < 100; i++)
+    run_on_thread(nullptr, 0, before, after);
+  CHECK_EQ(mappings() < mappings_before + 20, true);
 }
 
 void TestInstructionBudget()
@@ -1548,6 +1752,162 @@ void TestHostInvalidateCode()
   CHECK_EQ(CallFunction(m, FUNCTION), 2u);
 }
 
+// Code that changes without an icbi or an invalidation (PEF "executable data" pages, trampolines a
+// guest writes) runs as it changed, when its page is writable or nothing was reported for it. The
+// second word is the last one of the block.
+void TestVerifiedCode()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  for (const int prot : {-1, PROT_READ | PROT_WRITE | PROT_EXEC})
+  {
+    if (prot >= 0)
+      PowerPC::ProtectCode(CODE, 0x1000, prot);
+    Machine m;
+    m.mmu.Write<u32>(li(3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+    m.mmu.Write<u32>(li(3, 2), FUNCTION);
+    CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+    m.mmu.Write<u32>(b(0x80), FUNCTION + 4);  // to a blr
+    m.mmu.Write<u32>(BLR, FUNCTION + 4 + 0x80);
+    CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+    m.mmu.Write<u32>(li(3, 3), FUNCTION + 4 + 0x80 - 4);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4 + 0x80);
+    m.mmu.Write<u32>(b(0x7c), FUNCTION + 4);  // the word before the blr
+    CHECK_EQ(CallFunction(m, FUNCTION), 3u);
+    PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+  }
+}
+
+// What a block verifies follows what ProtectCode reported about its pages: a block of read-only
+// pages does not, and one that reaches a page not known to be read-only does. Each case runs a
+// function that crosses from the page at CODE into the next, which makes two blocks: the function
+// and the sc at CODE + 0x200 that ends the run (on the first page).
+void TestUnverifiedCode()
+{
+  if (!BlockBased())
+    return;
+  constexpr int RX = PROT_READ | PROT_EXEC;
+  constexpr int RWX = PROT_READ | PROT_WRITE | PROT_EXEC;
+  constexpr u32 NEXT = CODE + 0x1000;
+  constexpr u32 FUNCTION = NEXT - 8;
+  struct Case
+  {
+    int first;   // what was reported for the page at CODE and for the next one: -1 for nothing
+    int second;
+    u64 verified_blocks;
+  };
+  const Case cases[] = {
+      {-1, -1, 2},
+      {RX, RX, 0},
+      {PROT_EXEC, PROT_EXEC, 0},
+      {RWX, RWX, 2},
+      {RX, -1, 1},   // the function reaches a page nothing was reported for
+      {RX, RWX, 1},
+      {-1, RX, 2},   // the function and the sc are on the unknown page
+      {PROT_NONE, PROT_NONE, 2},  // munmap's report makes a page unknown
+  };
+  for (const auto& [first, second, verified_blocks] : cases)
+  {
+    if (first >= 0)
+      PowerPC::ProtectCode(CODE, 0x1000, first);
+    if (second >= 0)
+      PowerPC::ProtectCode(NEXT, 0x1000, second);
+    Machine m;
+    m.mmu.Write<u32>(li(3, 1), FUNCTION);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION + 4);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION + 8);
+    m.mmu.Write<u32>(BLR, FUNCTION + 12);
+    CHECK_EQ(CallFunction(m, FUNCTION), 3u);
+    const PowerPC::TranslationCounts counts = m.context.GetTranslationCounts();
+    CHECK_EQ(counts.blocks, 2u);
+    CHECK_EQ(counts.verified_blocks, verified_blocks);
+    PowerPC::ProtectCode(CODE, 0x2000, PROT_NONE);
+  }
+}
+
+// Another thread that keeps rewriting the first word of a verified block makes its check fail almost
+// every time. Each failure charges a cycle, so the run still ends within its budget, with at most
+// that many translations. The writer stops after a second, so a core that charges nothing ends with
+// a count far past the budget instead of hanging.
+void TestVerifyRaceBudget()
+{
+  if (!BlockBased())
+    return;
+  constexpr int BUDGET = 1000;
+  Machine m;
+  m.mmu.Write<u32>(li(3, 0), CODE);
+  m.mmu.Write<u32>(b(-4), CODE + 4);
+  std::atomic<bool> done{false};
+  std::atomic<bool> started{false};
+  std::thread writer([&] {
+    const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (u32 v = 0; !done && std::chrono::steady_clock::now() < stop;)
+    {
+      for (int i = 0; i < 1000; i++)
+        std::atomic_ref<u32>(*reinterpret_cast<u32*>(m.mmu.HostAddress(CODE)))
+            .store(std::byteswap(li(3, s32(++v & 0x7fff))), std::memory_order_relaxed);
+      started = true;
+    }
+  });
+  while (!started)
+    std::this_thread::yield();
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(m.host, BUDGET) == PowerPC::RunEnd::Budget, true);
+  done = true;
+  writer.join();
+  CHECK_EQ(m.context.GetTranslationCounts().blocks <= BUDGET + 2, true);
+}
+
+// A block of code that is unmapped, with no invalidation, is verified: the read of its words
+// faults, which is not the guest's DSI, and the block is translated again. It runs the words that are
+// still mapped and takes the ISI at the first that is not. The interpreter does the same on fetch.
+void TestUnmappedCode()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 2 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  FaultHost host;
+  host.context = &context;
+  context.GetMMU().Write<u32>(li(3, 7), BLOCK - 8);
+  context.GetMMU().Write<u32>(li(4, 8), BLOCK - 4);
+  context.GetMMU().Write<u32>(b(0), BLOCK);  // spins until the budget ends
+  state.pc = BLOCK - 8;
+  CHECK_EQ(context.Run(host, 10) == PowerPC::RunEnd::Budget, true);
+  CHECK_EQ(state.gpr[3], 7u);
+
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
+  state.gpr[3] = 0;
+  state.gpr[4] = 0;
+  state.pc = BLOCK - 8;
+  context.Run(host, 10);
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+  CHECK_EQ(host.exceptions.size(), size_t(1));
+  if (host.exceptions.size() == 1)
+  {
+    CHECK_EQ(host.exceptions[0], u32(EXCEPTION_ISI));
+    CHECK_EQ(host.pcs[0], BLOCK);
+  }
+  CHECK_EQ(state.gpr[3], 7u);
+  CHECK_EQ(state.gpr[4], 8u);
+  munmap(memory, 2 * BLOCK);
+}
+
 // A mapping that is unmapped and mapped again at the same address with other code, and invalidated,
 // runs the other code.
 void TestRemappedCode()
@@ -1611,6 +1971,179 @@ void TestCollidingBlocks()
   CHECK_EQ(context.Run(host, 200) == PowerPC::RunEnd::Budget, true);
   CHECK_EQ(state.gpr[3] > 10 && state.gpr[4] > 10, true);
   CHECK_EQ(context.GetBlockCount(), BlockBased() ? size_t{2} : size_t{0});
+}
+
+// Another thread's rewrite of code this thread has translated runs after this thread's isync. The
+// reader calls a function, tells the writer, and waits for the writer's flag. The writer, once told,
+// rewrites the function's first word, invalidates it (an icbi, or the host's InvalidateCode as the
+// loader's hooks do), and sets the flag. The reader's isync, then a call to the function, run the
+// new word. The code pages are reported read-only, so that no block verifies its words and only the
+// invalidation can drop one.
+void TestCrossThreadRewrite()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 READER = 0x2000;
+  constexpr u32 READY = DATA;
+  constexpr u32 FLAG = DATA + 4;
+  const auto word = [](Machine& m, u32 address) {
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(m.mmu.HostAddress(address)));
+  };
+
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_READ | PROT_EXEC);
+  for (const bool with_icbi : {true, false})
+  {
+    Machine writer;
+    Machine reader(writer);
+    reader.code_start = READER;
+    writer.mmu.Write<u32>(li(3, 1), FUNCTION);
+    writer.mmu.Write<u32>(BLR, FUNCTION + 4);
+    const u32 new_word = li(3, 2);
+    // The reader's r10 is the first call's result, and r3 the second's
+    const std::vector<u32> reader_code = {
+        bl(FUNCTION - READER),
+        addi(10, 3, 0),
+        li(8, DATA),
+        li(4, 1),
+        stw(4, 0, 8),  // READY
+        lwz(4, 4, 8),  // loop: FLAG
+        cmpwi(0, 4, 0),
+        beq(-8),
+        isync(),
+        bl(FUNCTION - (READER + 9 * 4)),
+    };
+    reader.Load(reader_code);
+    writer.Load({addis(4, 0, s32(new_word >> 16)), addi(4, 4, s32(new_word & 0xffff)),
+                 li(6, FUNCTION), stw(4, 0, 6), icbi(0, 6), sync(), li(7, 1), li(8, DATA),
+                 stw(7, 4, 8)});
+
+    u32 reader_end = 0;
+    std::thread reader_thread([&] { reader_end = reader.RunLoaded(reader_code.size(), 1 << 30); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (word(reader, READY).load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    CHECK_EQ(word(reader, READY).load(std::memory_order_acquire) != 0, true);
+
+    if (with_icbi)
+    {
+      writer.RunLoaded(9, 1000);
+    }
+    else
+    {
+      writer.mmu.Write<u32>(new_word, FUNCTION);
+      writer.context.InvalidateCode(FUNCTION, 4);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      word(writer, FLAG).store(std::byteswap(u32{1}), std::memory_order_relaxed);
+    }
+    reader_thread.join();
+    CHECK_EQ(reader_end, READER + u32(reader_code.size()) * 4);
+    CHECK_EQ(reader.state.gpr[10], 1u);
+    CHECK_EQ(reader.state.gpr[3], 2u);
+  }
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_NONE);
+}
+
+// Threads that make a context, run on it and end, while another thread invalidates: no context stays
+// registered, and every run sees the function.
+void TestContextsComeAndGo()
+{
+  if (!BlockBased())
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr int THREADS = 100;
+  Machine invalidator;
+  invalidator.mmu.Write<u32>(li(3, 1), FUNCTION);
+  invalidator.mmu.Write<u32>(BLR, FUNCTION + 4);
+  const size_t registered = PowerPC::InvalidationQueue::RegisteredCount();
+
+  for (int i = 0; i < THREADS; i++)
+  {
+    std::atomic<bool> ended{false};
+    u32 result = 0;
+    std::thread worker([&] {
+      // Set after the context is gone, so that the invalidations overlap its destruction
+      struct Ended
+      {
+        std::atomic<bool>& flag;
+        ~Ended() { flag = true; }
+      } on_exit{ended};
+      Machine m(invalidator);
+      result = CallFunction(m, FUNCTION);
+    });
+    while (!ended)
+    {
+      invalidator.context.InvalidateCode(FUNCTION, 4);
+      std::this_thread::yield();
+    }
+    worker.join();
+    CHECK_EQ(result, 1u);
+  }
+  CHECK_EQ(PowerPC::InvalidationQueue::RegisteredCount(), registered);
+}
+
+// A fork's child, with another thread's context left behind, invalidates and runs the new code
+void TestForkInvalidate()
+{
+  if (!BlockBased())
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+
+  std::atomic<bool> other_ready{false};
+  std::atomic<bool> release{false};
+  std::thread other([&] {
+    Machine other_machine(m);
+    other_ready = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!release && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+  });
+  while (!other_ready)
+    std::this_thread::yield();
+
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    alarm(10);
+    m.mmu.Write<u32>(li(3, 2), FUNCTION);
+    m.context.InvalidateCode(FUNCTION, 4);
+    _exit(CallFunction(m, FUNCTION) == 2u ? 0 : 1);
+  }
+  int status = 0;
+  CHECK_EQ(waitpid(pid, &status, 0), pid);
+  CHECK_EQ(WIFEXITED(status) && WEXITSTATUS(status) == 0, true);
+  release = true;
+  other.join();
+}
+
+// A context that is not run while others queue more invalidations than its queue holds drops every
+// block, not only the ones in the ranges it saw. The function is outside all of them. The code pages
+// are reported read-only, so no block verifies its words.
+void TestInvalidationOverflow()
+{
+  if (!BlockBased())
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_READ | PROT_EXEC);
+  Machine invalidator;
+  Machine m(invalidator);
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+  m.mmu.Write<u32>(li(3, 2), FUNCTION);
+
+  // Fewer than the queue holds, and elsewhere: the translated function stays
+  for (u32 i = 0; i < PowerPC::InvalidationQueue::MAX_RANGES; i++)
+    invalidator.context.InvalidateCode(0x20000 + i * 64, 32);
+  CHECK_EQ(CallFunction(m, FUNCTION), 1u);
+
+  for (u32 i = 0; i <= PowerPC::InvalidationQueue::MAX_RANGES; i++)
+    invalidator.context.InvalidateCode(0x20000 + i * 64, 32);
+  CHECK_EQ(CallFunction(m, FUNCTION), 2u);
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
 }
 
 // Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
@@ -1697,6 +2230,8 @@ void TestPanicAbortsWithContext()
 
 int main()
 {
+  // A test that crashes the process must leave its name as the last line
+  setvbuf(stdout, nullptr, _IOLBF, 0);
   // A context makes a panic alert fatal for the process, so this runs before any context exists.
   // It and the core selection do not depend on the core.
   const std::pair<const char*, void (*)()> once[] = {
@@ -1739,6 +2274,10 @@ int main()
       {"DsiInBlock", TestDsiInBlock},
       {"EffectiveAddressWrap", TestEffectiveAddressWrap},
       {"NestedRun", TestNestedRun},
+      {"NestedSharedBlock", TestNestedSharedBlock},
+      {"NestedRunStack", TestNestedRunStack},
+      {"TinyCodeSpace", TestTinyCodeSpace},
+      {"SignalStack", TestSignalStack},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
       {"InstructionBudget", TestInstructionBudget},
@@ -1753,11 +2292,19 @@ int main()
       {"IcbiSelf", TestIcbiSelf},
       {"HostInvalidateCode", TestHostInvalidateCode},
       {"RemappedCode", TestRemappedCode},
+      {"CrossThreadRewrite", TestCrossThreadRewrite},
+      {"ContextsComeAndGo", TestContextsComeAndGo},
+      {"ForkInvalidate", TestForkInvalidate},
+      {"InvalidationOverflow", TestInvalidationOverflow},
+      {"VerifiedCode", TestVerifiedCode},
+      {"UnverifiedCode", TestUnverifiedCode},
+      {"UnmappedCode", TestUnmappedCode},
+      {"VerifyRaceBudget", TestVerifyRaceBudget},
   };
   const std::pair<PowerPC::CoreType, const char*> cores[] = {
       {PowerPC::CoreType::Interpreter, "interpreter"},
       {PowerPC::CoreType::CachedInterpreter, "cached"},
-#ifdef _M_ARM_64
+#if defined(_M_ARM_64) || defined(_M_X86_64)
       {PowerPC::CoreType::JIT, "jit"},
 #endif
   };
@@ -1767,8 +2314,11 @@ int main()
     for (const auto& [name, test] : tests)
     {
       const int before = s_failures;
+      // The name goes out first, so that a crash leaves it as the last line
+      std::printf("%s %s: ", core_name, name);
+      std::fflush(stdout);
       test();
-      std::printf("%s %s: %s\n", core_name, name, s_failures == before ? "ok" : "FAILED");
+      std::printf("%s\n", s_failures == before ? "ok" : "FAILED");
     }
   }
   return s_failures == 0 ? 0 : 1;

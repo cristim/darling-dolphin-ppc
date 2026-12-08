@@ -23,6 +23,7 @@
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "PPCEncoding.h"
 
 namespace
 {
@@ -147,23 +148,6 @@ void TestTryReadInstruction()
   CHECK_EQ(result.valid, true);
 }
 
-constexpr u32 addi(u32 d, u32 a, u32 imm)
-{
-  return 14u << 26 | d << 21 | a << 16 | (imm & 0xffff);
-}
-constexpr u32 cmpwi(u32 a, u32 imm)
-{
-  return 11u << 26 | a << 16 | (imm & 0xffff);
-}
-// bc BO, BI, target: `displacement` is in bytes from the branch
-constexpr u32 bc(u32 bo, u32 bi, s32 displacement)
-{
-  return 16u << 26 | bo << 21 | bi << 16 | (u32(displacement) & 0xfffc);
-}
-constexpr u32 b(s32 displacement)
-{
-  return 18u << 26 | (u32(displacement) & 0x3fffffc);
-}
 constexpr u32 BEQ_BO = 12;
 constexpr u32 CR0_EQ = 2;
 
@@ -175,10 +159,12 @@ struct Analysis
   u32 next_address;
 };
 
-std::unique_ptr<Analysis> Analyze(const PowerPC::MMU& mmu, u32 address)
+std::unique_ptr<Analysis> Analyze(const PowerPC::MMU& mmu, u32 address, bool branch_merge = false)
 {
   PPCAnalyst::PPCAnalyzer analyzer(mmu);
   analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  if (branch_merge)
+    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_MERGE);
   analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
   analyzer.SetBranchFollowingEnabled(true);
 
@@ -220,7 +206,7 @@ void TestBranchesIntoUnmappedPage()
   constexpr u32 START = 0x100;
   constexpr u32 CONDITIONAL_TARGET = BLOCK + 0x40;
   constexpr u32 FOLLOWED_TARGET = BLOCK + 0x80;
-  mmu.Write<u32>(cmpwi(3, 0), START);
+  mmu.Write<u32>(cmpwi(0, 3, 0), START);
   mmu.Write<u32>(bc(BEQ_BO, CR0_EQ, CONDITIONAL_TARGET - (START + 4)), START + 4);
   mmu.Write<u32>(b(FOLLOWED_TARGET - (START + 8)), START + 8);
 
@@ -276,6 +262,34 @@ void TestStringInstructionRegisters()
   const auto lswx = Analyze(mmu, START);
   CHECK_EQ(lswx->block.m_num_instructions, 1u);
   CHECK_EQ(lswx->code[0].regsOut == BitSet32{}, true);
+}
+
+constexpr u32 MCRXR_CR5 = 31u << 26 | 5u << 23 | 512u << 1;
+
+// Moving compares next to their branch (Jit64's branch merging) keeps the order of a compare and an
+// earlier instruction that changes XER[SO], which the compare copies into its CR field
+void TestCompareStaysAfterMcrxr()
+{
+  GuestMemory memory;
+  FaultHandler handler;
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
+  constexpr u32 START = 0x100;
+
+  // An instruction the compare does not depend on: the compare moves down to the branch
+  mmu.Write<u32>(cmpwi(4, 3, 0), START);
+  mmu.Write<u32>(addi(5, 5, 1), START + 4);
+  mmu.Write<u32>(bc(BEQ_BO, 4 * 4 + 2, 8), START + 8);
+  auto analysis = Analyze(mmu, START, true);
+  CHECK_EQ(analysis->code[0].inst.hex, addi(5, 5, 1));
+  CHECK_EQ(analysis->code[1].inst.hex, cmpwi(4, 3, 0));
+
+  // mcrxr into another field: the compare reads the SO that mcrxr has cleared, so it stays after it
+  mmu.Write<u32>(MCRXR_CR5, START);
+  mmu.Write<u32>(cmpwi(4, 3, 0), START + 4);
+  analysis = Analyze(mmu, START, true);
+  CHECK_EQ(analysis->code[0].inst.hex, MCRXR_CR5);
+  CHECK_EQ(analysis->code[1].inst.hex, cmpwi(4, 3, 0));
 }
 
 constexpr u32 PRIMARY_SHIFT = 26;
@@ -378,6 +392,7 @@ int main()
   TestBranchesIntoUnmappedPage();
   TestFirstWordUnmapped();
   TestStringInstructionRegisters();
+  TestCompareStaysAfterMcrxr();
   if (s_failures != 0)
   {
     std::fprintf(stderr, "%d check(s) failed\n", s_failures);

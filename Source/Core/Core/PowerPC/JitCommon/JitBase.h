@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <string_view>
 #include <thread>
@@ -13,6 +14,8 @@
 #include "Common/CommonTypes.h"
 #include "Core/MachineContext.h"
 #include "Core/PowerPC/CPUCoreBase.h"
+#include "Core/PowerPC/CodeInvalidation.h"
+#include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitAsmCommon.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
@@ -205,15 +208,42 @@ public:
   static const u8* Dispatch(JitBase& jit);
   virtual JitBaseBlockCache* GetBlockCache() = 0;
 
-  // icbi: drops the blocks of the 32-byte cache line at `address` from this context. Called from
-  // inside a block, whose code space stays untouched until the next compile, and the block ends
-  // right after the icbi (FL_ENDBLOCK). Static, so that a JIT can call it as a plain function.
+  // Drops the blocks that share a byte with the range: from this context's cache at once, and from
+  // every other context's at its next poll (DrainInvalidations). Call it on this context's thread,
+  // after the new code is written and, for a page that becomes writable, after ProtectCode. Like the
+  // drain, it is allowed inside a block, whose code space stays untouched until the next compile.
+  void InvalidateCode(u32 address, u32 length);
+
+  // icbi: InvalidateCode of the 32-byte cache line at `address`. The block ends right after the icbi
+  // (FL_ENDBLOCK). Static, so that a JIT can call it as a plain function.
   static void InvalidateICacheLineFromJIT(JitBase& jit, u32 address)
   {
-    jit.GetBlockCache()->InvalidateICacheLine(address);
+    jit.InvalidateCode(address & ~0x1fu, 32);
   }
 
+  // True if other threads queued invalidations since the last drain. The poll of a dispatcher, the
+  // downcount refill and isync: plan section 3 (isync needs an acquire fence before it).
+  bool HasPendingInvalidations() const { return m_invalidations.Pending(); }
+  // The flag itself, for a JIT's dispatcher to test without a call
+  const std::atomic<bool>& GetPendingInvalidationsFlag() const { return m_invalidations.Flag(); }
+  // Applies the queued invalidations to this context's cache, on its thread. A plain static
+  // function, so that emitted code can call it when the flag is set.
+  static void DrainInvalidations(JitBase& jit);
+
   virtual void Jit(u32 em_address) = 0;
+
+  // For a block just analyzed (code_block and m_code_buffer): if any of its instructions is on a page
+  // not known to be read-only, records the words of all of them in `block` and returns true. The
+  // block must then begin by calling CodeUnchanged and, if that is false, erase itself and leave
+  // without moving pc.
+  bool RecordVerifiedWords(JitBlock& block);
+  // True if the guest's memory still holds the words of block.verified_words. A word that cannot be
+  // read counts as changed.
+  bool CodeUnchanged(const JitBlock& block) const;
+  // Counts a block that was finalized, once, for GetTranslationCounts
+  void CountTranslatedBlock(const JitBlock& block);
+  void CountCacheClear() { m_translation_counts.cache_clears++; }
+  PowerPC::TranslationCounts GetTranslationCounts() const { return m_translation_counts; }
 
   virtual void EraseSingleBlock(const JitBlock& block) = 0;
 
@@ -237,6 +267,8 @@ public:
   PowerPC::MMU& m_mmu;
 
 private:
+  PowerPC::InvalidationQueue m_invalidations;
+  PowerPC::TranslationCounts m_translation_counts;
   // The thread this context runs on (plan section 3: one context per host thread).
   const std::thread::id m_thread = std::this_thread::get_id();
 };

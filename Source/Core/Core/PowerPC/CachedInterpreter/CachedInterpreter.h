@@ -23,7 +23,7 @@ class Interpreter;
 class CachedInterpreter : public JitBase, public CachedInterpreterCodeBlock
 {
 public:
-  explicit CachedInterpreter(PowerPC::CPUContext& context);
+  CachedInterpreter(PowerPC::CPUContext& context, size_t code_size);
   CachedInterpreter(const CachedInterpreter&) = delete;
   CachedInterpreter(CachedInterpreter&&) = delete;
   CachedInterpreter& operator=(const CachedInterpreter&) = delete;
@@ -69,14 +69,17 @@ private:
   struct EndBlockOperands;
   struct InterpretOperands;
   struct IcbiOperands;
+  struct VerifyOperands;
   struct WriteBrokenBlockNPCOperands;
 
   static s32 EndBlock(PowerPC::PowerPCState& ppc_state, const EndBlockOperands& operands);
   static s32 Interpret(PowerPC::PowerPCState& ppc_state, const InterpretOperands& operands);
   static s32 Icbi(PowerPC::PowerPCState& ppc_state, const IcbiOperands& operands);
+  static s32 VerifyCode(PowerPC::PowerPCState& ppc_state, const VerifyOperands& operands);
   static s32 WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                  const WriteBrokenBlockNPCOperands& operands);
 
+  const size_t m_code_size;
   Common::RangeSizeSet<u8*> m_free_ranges;
   CachedInterpreterBlockCache m_block_cache;
 };
@@ -103,6 +106,13 @@ struct CachedInterpreter::IcbiOperands
 {
   CachedInterpreter& jit;
   InterpretOperands interpret;
+};
+
+// The start of a block translated from pages not known to be read-only
+struct CachedInterpreter::VerifyOperands
+{
+  CachedInterpreter& jit;
+  JitBlock& block;
 };
 
 struct CachedInterpreter::WriteBrokenBlockNPCOperands

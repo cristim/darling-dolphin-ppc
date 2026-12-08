@@ -485,6 +485,24 @@ std::vector<Case> CrEdgeCases()
       }
     }
   }
+  // mcrxr clears XER[SO], and a compare or record form after it copies SO into its own CR field.
+  // With SO set before mcrxr, a core that runs the second instruction first sees SO set.
+  const std::pair<const char*, u32> so_readers[] = {
+      {"cmpwi", Cmpwi(4, 6, 0x8001)}, {"cmplwi", Cmplwi(4, 6, 1)}, {"cmpw", Cmpw(4, 6, 8)},
+      {"cmplw", Cmplw(4, 6, 8)},      {"add.", AddRc(10, 6, 8)},   {"andi.", AndiRc(10, 6, 0xff)}};
+  for (const auto& [name, reader] : so_readers)
+  {
+    for (u32 so_ov = 0; so_ov < 4; so_ov++)
+    {
+      Case c = Targeted(std::string("mcrxr then ") + name,
+                        {Mtcrf(0xff, R_CR), Mcrxr(5), reader, Mfcr(9)}, BACKGROUND, 0);
+      c.gprs.emplace_back(6, 0x1234);
+      c.gprs.emplace_back(8, 0x1234);
+      c.preset_xer = true;
+      c.xer_so_ov = so_ov;
+      cases.push_back(std::move(c));
+    }
+  }
   return cases;
 }
 

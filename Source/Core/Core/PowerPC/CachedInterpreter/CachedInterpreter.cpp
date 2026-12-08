@@ -15,13 +15,8 @@
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
 
-namespace
-{
-constexpr size_t CODE_SIZE = 1024 * 1024 * 32;
-}  // namespace
-
-CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context)
-    : JitBase(context), m_block_cache(*this)
+CachedInterpreter::CachedInterpreter(PowerPC::CPUContext& context, size_t code_size)
+    : JitBase(context), m_code_size(code_size), m_block_cache(*this)
 {
 }
 
@@ -31,7 +26,7 @@ bool CachedInterpreter::Init()
 {
   RefreshConfig();
 
-  AllocCodeSpace(CODE_SIZE);
+  AllocCodeSpace(m_code_size);
   ResetFreeMemoryRanges();
 
   jo.enableBlocklink = false;
@@ -53,6 +48,10 @@ void CachedInterpreter::Shutdown()
 
 void CachedInterpreter::ExecuteOneBlock()
 {
+  // The dispatcher's poll for the other threads' invalidations (plan section 3). Every block ends
+  // here, so isync (which ends its block) and the downcount refill are covered too.
+  if (HasPendingInvalidations())
+    DrainInvalidations(*this);
   const u8* normal_entry = m_block_cache.Dispatch();
   if (!normal_entry)
   {
@@ -162,6 +161,19 @@ s32 CachedInterpreter::Icbi(PowerPC::PowerPCState& ppc_state, const IcbiOperands
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
+s32 CachedInterpreter::VerifyCode(PowerPC::PowerPCState& ppc_state, const VerifyOperands& operands)
+{
+  if (operands.jit.CodeUnchanged(operands.block))
+    return sizeof(AnyCallback) + sizeof(operands);
+  // pc is still the start of the block, so the loop translates it again from the words as they are
+  // now. Like icbi, this erases the block that is running: its code space is reused only by the
+  // next compile.
+  operands.jit.EraseSingleBlock(operands.block);
+  // A thread that keeps rewriting the words could make this repeat for ever, outside the budget
+  ppc_state.downcount -= 1;
+  return 0;
+}
+
 s32 CachedInterpreter::WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
                                            const WriteBrokenBlockNPCOperands& operands)
 {
@@ -238,6 +250,7 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
         m_free_ranges.erase(b->near_begin, b->near_end);
 
       m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block);
+      CountTranslatedBlock(*b);
 
       return;
     }
@@ -267,6 +280,9 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.curBlock = b;
 
   auto& interpreter = m_context.GetInterpreter();
+
+  if (RecordVerifiedWords(*b))
+    Write(VerifyCode, VerifyOperands{*this, *b});
 
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
   {
@@ -324,6 +340,7 @@ std::vector<JitBase::MemoryStats> CachedInterpreter::GetMemoryStats() const
 void CachedInterpreter::ClearCache()
 {
   AbortIfInBlock("ClearCache was called");
+  CountCacheClear();
   m_block_cache.Clear();
   m_block_cache.ClearRangesToFree();
   ClearCodeSpace();

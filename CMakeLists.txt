@@ -19,6 +19,8 @@ set(DOLPHIN_PPC_SOURCES
 	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
 	Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
+	Source/Core/Core/PowerPC/CodeInvalidation.cpp
+	Source/Core/Core/PowerPC/CodeProtection.cpp
 	Source/Core/Core/PowerPC/ConditionRegister.cpp
 	Source/Core/Core/PowerPC/CoreType.cpp
 	Source/Core/Core/PowerPC/CPUContext.cpp
@@ -39,7 +41,27 @@ set(DOLPHIN_PPC_SOURCES
 )
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
-	list(APPEND DOLPHIN_PPC_SOURCES Source/Core/Common/x64FPURoundMode.cpp)
+	list(APPEND DOLPHIN_PPC_SOURCES
+		Source/Core/Common/x64ABI.cpp
+		Source/Core/Common/x64CPUDetect.cpp
+		Source/Core/Common/x64Emitter.cpp
+		Source/Core/Common/x64FPURoundMode.cpp
+		Source/Core/Core/PowerPC/Jit64/Jit.cpp
+		Source/Core/Core/PowerPC/Jit64/Jit64_Tables.cpp
+		Source/Core/Core/PowerPC/Jit64/Jit_Integer.cpp
+		Source/Core/Core/PowerPC/Jit64/JitAsm.cpp
+		Source/Core/Core/PowerPC/Jit64/RegCache/FPURegCache.cpp
+		Source/Core/Core/PowerPC/Jit64/RegCache/GPRRegCache.cpp
+		Source/Core/Core/PowerPC/Jit64/RegCache/JitRegCache.cpp
+		Source/Core/Core/PowerPC/Jit64Common/BlockCache.cpp
+		Source/Core/Core/PowerPC/Jit64Common/ConstantPool.cpp
+		Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.cpp
+		Source/Core/Core/PowerPC/Jit64Common/FarCodeCache.cpp
+		Source/Core/Core/PowerPC/Jit64Common/Jit64AsmCommon.cpp
+		Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.cpp
+		Source/Core/Core/PowerPC/JitCommon/ConstantPropagation.cpp
+		Source/Core/Core/PowerPC/JitCommon/DivUtils.cpp
+	)
 elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
 	list(APPEND DOLPHIN_PPC_SOURCES
 		Source/Core/Common/Arm64Emitter.cpp

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <utility>
 
 #include "Common/Align.h"
@@ -16,6 +17,8 @@
 #include "Common/Thread.h"
 
 #include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/CodeProtection.h"
+#include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -248,4 +251,52 @@ bool JitBase::ShouldHandleFPExceptionForInstruction(const PPCAnalyst::CodeOp* op
     return (op->opinfo->flags & FL_FLOAT_DIV) != 0;
   else
     return false;
+}
+
+void JitBase::InvalidateCode(u32 address, u32 length)
+{
+  GetBlockCache()->InvalidateICache(address, length);
+  m_invalidations.QueueForOthers(address, length);
+}
+
+void JitBase::DrainInvalidations(JitBase& jit)
+{
+  for (const PowerPC::CodeRange& range : jit.m_invalidations.Take())
+    jit.GetBlockCache()->InvalidateICache(range.address, range.length);
+}
+
+bool JitBase::RecordVerifiedWords(JitBlock& block)
+{
+  const std::span<const PPCAnalyst::CodeOp> ops(m_code_buffer.data(), code_block.m_num_instructions);
+  const bool verified = std::ranges::any_of(
+      ops, [](const PPCAnalyst::CodeOp& op) { return !PowerPC::IsCodeReadOnly(op.address); });
+  if (verified)
+  {
+    for (const PPCAnalyst::CodeOp& op : ops)
+      block.verified_words.push_back({op.address, op.inst.hex});
+  }
+  return verified;
+}
+
+void JitBase::CountTranslatedBlock(const JitBlock& block)
+{
+  m_translation_counts.blocks++;
+  m_translation_counts.verified_blocks += !block.verified_words.empty();
+}
+
+bool JitBase::CodeUnchanged(const JitBlock& block) const
+{
+  // The page may have been unmapped since: reading it must not be the guest's DSI
+  bool unchanged = true;
+  const bool read = PowerPC::Guarded(m_mmu.GetBase(), [&] {
+    for (const JitBlock::VerifiedWord& word : block.verified_words)
+    {
+      if (m_mmu.Read_Opcode(word.address) != word.hex)
+      {
+        unchanged = false;
+        return;
+      }
+    }
+  });
+  return read && unchanged;
 }
