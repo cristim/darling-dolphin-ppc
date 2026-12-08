@@ -12,6 +12,9 @@
 
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
+#ifdef _M_X86_64
+#include "Common/x64Emitter.h"
+#endif
 #include "Core/MachineContext.h"
 #include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/CodeInvalidation.h"
@@ -99,6 +102,9 @@ protected:
     // If this is set, a load or store already prepared a jump to the exception handler for us,
     // so just fixup that branch instead of testing for a DSI again.
     bool fixupExceptionHandler;
+#ifdef _M_X86_64
+    Gen::FixupBranch exceptionHandler;
+#endif
 
     bool firstFPInstructionFound;
     bool isLastInstruction;

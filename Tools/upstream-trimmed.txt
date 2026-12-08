@@ -7,14 +7,9 @@ Source/Core/Core/PowerPC/JitArm64/JitArm64_SystemRegisters.cpp e0685664691e5752b
 Source/Core/Core/PowerPC/JitArm64/Jit_Util.cpp 19274d2793d362f4988bb39b8883692423f7541e
 Source/Core/Core/PowerPC/JitArm64/Jit_Util.h 80ffb9f2e9bb957f7c44da268e68727342974651
 Source/Core/Core/PowerPC/Jit64/Jit_Branch.cpp 9975aca5e85ed7e886cb06b138a9b261ce942910
-Source/Core/Core/PowerPC/Jit64/Jit_LoadStore.cpp 8500081804e51f6b57e0513798cd280a4b274a9b
 Source/Core/Core/PowerPC/Jit64/Jit_LoadStoreFloating.cpp 4d64010838f741fe806c4be4c3a5f06c90607e14
 Source/Core/Core/PowerPC/Jit64/Jit_SystemRegisters.cpp b6baf2fb51f2ce5d7639f07154b8bb990b782e60
-Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.cpp a8a9300ffd69cc94b6f1d8b5adb550a67bbf7132
-Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.h 12805de98f73a67a2664e64abb2024022a3101f2
 Source/Core/Core/PowerPC/Jit64Common/Jit64AsmCommon.cpp 4e7e6fe0762e5cfc3ac19c32189fe3121ebe118e
-Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.cpp df16c177a231f57cd24abe667c2d970cd595528e
 Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.cpp 5d9fe4ed1811dbca8165f16d60ac963d376fc17f
 Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.h 88132bdd6ab5a11fd1fb77d5dd8c99240a279a9a
-Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.h 0caf134eb061f113dd3302a270d4c40ad523db12
 Source/Core/Core/PowerPC/Jit64/JitAsm.h 4db3c8f47724470a29825e331e342ddb70da6cfe

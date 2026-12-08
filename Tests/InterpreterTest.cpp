@@ -27,6 +27,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/FPURoundMode.h"
 #include "Common/MsgHandler.h"
+#include "Core/MachineContext.h"
 #include "Core/PowerPC/CodeInvalidation.h"
 #include "Core/PowerPC/CoreType.h"
 #include "Core/PowerPC/CPUContext.h"
@@ -35,6 +36,9 @@
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#ifdef _M_X86_64
+#include "Core/PowerPC/Jit64/Jit.h"
+#endif
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "PPCEncoding.h"
@@ -1013,6 +1017,240 @@ void TestEffectiveAddressWrap()
   CHECK_EQ(state.gpr[7], 0x77u);
   munmap(memory, 3 * BLOCK);
 }
+
+// dcbz in the middle of a block, at an address in a page that the host will not let it store to: a
+// protected page, a read-only page and an unmapped one. Each is a precise DSI with DAR in the line
+// and no register changed. Each kind runs three times on a context of its own: the JIT's fault is
+// patched to the slow path, the patched slow path faults again, and then a good line is cleared.
+void TestDcbzFault()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  // Blocks: 0 good, 1 PROT_NONE, 2 read-only, 3 unmapped
+  for (int kind = 1; kind <= 3; kind++)
+  {
+    u8* memory = static_cast<u8*>(
+        mmap(nullptr, 4 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK_EQ(memory != MAP_FAILED, true);
+    CHECK_EQ(kind == 1 ? mprotect(memory + BLOCK, BLOCK, PROT_NONE) :
+             kind == 2 ? mprotect(memory + 2 * BLOCK, BLOCK, PROT_READ) :
+                         munmap(memory + 3 * BLOCK, BLOCK),
+             0);
+
+    PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+    PowerPC::PowerPCState& state = context.GetPPCState();
+    PowerPC::MMU& mmu = context.GetMMU();
+    SnapshotHost host;
+    host.context = &context;
+    const std::vector<u32> code = {li(3, 0x11), addi(3, 3, 1), dcbz(10, 9), li(4, 0x22), SC};
+    for (size_t i = 0; i < code.size(); i++)
+      mmu.Write<u32>(code[i], u32(i) * 4);
+    for (u32 i = 0; i < 96; i += 4)
+      mmu.Write<u32>(0xffffffff, 0x100 + i);
+
+    for (int run = 0; run < 3; run++)
+    {
+      const u32 line = kind * BLOCK;
+      const u32 ea = run < 2 ? line + 8 : 0x128;
+      host = SnapshotHost();
+      host.context = &context;
+      state.gpr[3] = state.gpr[4] = 0;
+      state.gpr[9] = ea;
+      state.gpr[10] = 0;
+      state.gpr[11] = 0x77;
+      state.pc = 0;
+      context.Run(host);
+
+      if (run < 2)
+      {
+        CHECK_EQ(host.exceptions.size(), size_t(1));
+        if (host.exceptions.size() == 1)
+        {
+          CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
+          CHECK_EQ(host.pcs[0], 8u);
+          // The host's access may fault anywhere in the line
+          CHECK_EQ(host.dars[0] >= line && host.dars[0] < line + 32, true);
+          CHECK_EQ(host.gprs[0][3], 0x12u);
+          CHECK_EQ(host.gprs[0][4], 0u);
+          CHECK_EQ(host.gprs[0][9], ea);
+          CHECK_EQ(host.gprs[0][11], 0x77u);
+        }
+      }
+      else
+      {
+        CHECK_EQ(host.exceptions.size(), size_t(0));
+        CHECK_EQ(mmu.Read<u32>(0x11c), 0xffffffffu);
+        CHECK_EQ(mmu.Read<u32>(0x120), 0u);
+        CHECK_EQ(mmu.Read<u32>(0x13c), 0u);
+        CHECK_EQ(mmu.Read<u32>(0x140), 0xffffffffu);
+      }
+      CHECK_EQ(state.gpr[4], 0x22u);
+    }
+    munmap(memory, 4 * BLOCK);
+  }
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+}
+
+// dcbz never stores outside the guest's 4 GiB: the effective address is the 32-bit sum, aligned down
+// to the line. At the top, the last line is cleared and the host page after it is not touched; a sum
+// above 4 GiB wraps to the bottom.
+void TestDcbzBounds()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  // The last block of the guest's memory, with a protected host page right after it
+  constexpr u32 TOP = 0u - BLOCK;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, 2 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+  CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
+  {
+    PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory) - TOP, g_core);
+    PowerPC::MMU& mmu = context.GetMMU();
+    SnapshotHost host;
+    host.context = &context;
+    const std::vector<u32> code = {dcbz(0, 9), SC};
+    for (size_t i = 0; i < code.size(); i++)
+      mmu.Write<u32>(code[i], TOP + u32(i) * 4);
+    for (u32 address = 0xffffff80; address != 0; address += 4)
+      mmu.Write<u32>(0xffffffff, address);
+    context.GetPPCState().gpr[9] = 0xffffffe5;
+    context.GetPPCState().pc = TOP;
+    context.Run(host);
+    CHECK_EQ(host.exceptions.size(), size_t(0));
+    for (u32 address = 0xffffff80; address != 0; address += 4)
+      CHECK_EQ(mmu.Read<u32>(address), address >= 0xffffffe0 ? 0u : 0xffffffffu);
+  }
+  munmap(memory, 2 * BLOCK);
+
+  // The sum wraps: rA + rB = 0x1_0000_0120 is the line at 0x120
+  memory = static_cast<u8*>(
+      mmap(nullptr, 3 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+  {
+    PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+    PowerPC::MMU& mmu = context.GetMMU();
+    SnapshotHost host;
+    host.context = &context;
+    const std::vector<u32> code = {dcbz(10, 11), SC};
+    for (size_t i = 0; i < code.size(); i++)
+      mmu.Write<u32>(code[i], u32(i) * 4);
+    for (u32 i = 0; i < 0x80; i += 4)
+      mmu.Write<u32>(0xffffffff, 0x100 + i);
+    context.GetPPCState().gpr[10] = 0xfffffff0;
+    context.GetPPCState().gpr[11] = 0x130;
+    context.GetPPCState().pc = 0;
+    context.Run(host);
+    CHECK_EQ(host.exceptions.size(), size_t(0));
+    for (u32 address = 0x100; address < 0x180; address += 4)
+      CHECK_EQ(mmu.Read<u32>(address), (address >= 0x120 && address < 0x140) ? 0u : 0xffffffffu);
+  }
+  munmap(memory, 3 * BLOCK);
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+}
+
+// An update form with rA = 0 or rA = rD is invalid, and the interpreter defines it: rD gets the
+// word, then rA gets the address (so rA = rD ends with the address). A JIT leaves it to the
+// interpreter, with or without an offset, and does not abort.
+void TestInvalidUpdateForms()
+{
+  struct Case
+  {
+    u32 inst;
+    u32 reg;  // rA's value (r0 or r3)
+    u32 want_r3;
+    u32 want_r0;
+  };
+  const Case cases[] = {
+      {lwzu(3, 4, 3), 0x200, 0x204, 0},
+      {lwzu(3, 4, 0), 0x200, 0xaabbccdd, 0x204},
+      {lwzu(3, 0, 0), 0x200, 0xaabbccdd, 0x200},
+      {lwzu(3, 0, 3), 0x200, 0x200, 0},
+  };
+  for (const Case& c : cases)
+  {
+    Machine m;
+    const bool ra_is_r0 = ((c.inst >> 16) & 31) == 0;
+    m.state.gpr[ra_is_r0 ? 0 : 3] = c.reg;
+    m.mmu.Write<u32>(0xaabbccdd, c.reg + (c.inst & 0xffff));
+    m.mmu.Write<u32>(0x11111111, 0);
+    m.Run({c.inst});
+    CHECK_EQ(m.state.gpr[3], c.want_r3);
+    CHECK_EQ(m.state.gpr[0], ra_is_r0 ? c.want_r0 : 0u);
+  }
+}
+
+#ifdef _M_X86_64
+// The JIT claims a host fault only inside the guest's 4 GiB. One outside it is the host's, even at
+// a pc in the JIT's code: BackPatch would abort for it.
+class ForeignFaultHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override { context->Stop(); }
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+
+  // Called from inside a block, where the run's JIT is known
+  u64 TimeBase() override
+  {
+    Jit64* const jit = static_cast<Jit64*>(Interpreter::RunningJit());
+    SContext ctx = {};
+    ctx.CTX_PC = reinterpret_cast<u64>(jit->GetCodePtr() - 16);
+    const uintptr_t base = mmu->GetBase();
+    below = jit->HandleFault(base - 1, &ctx);
+    above = jit->HandleFault(base + (uintptr_t(1) << 32), &ctx);
+    return 0;
+  }
+
+  PowerPC::CPUContext* context = nullptr;
+  PowerPC::MMU* mmu = nullptr;
+  bool below = true;
+  bool above = true;
+};
+
+void TestFaultOutsideGuest()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  Machine m;
+  ForeignFaultHost host;
+  host.context = &m.context;
+  host.mmu = &m.mmu;
+  m.mmu.Write<u32>(mftb(3, 268), CODE);
+  m.mmu.Write<u32>(SC, CODE + 4);
+  m.state.pc = CODE;
+  m.context.Run(host);
+  CHECK_EQ(host.below, false);
+  CHECK_EQ(host.above, false);
+}
+#else
+void TestFaultOutsideGuest()
+{
+}
+#endif
 
 // Guest memory with a hole, the way Darling's backend runs a nested guest: the first system call
 // runs a second guest on the same interpreter, on the same state that is saved and restored around
@@ -2319,6 +2557,10 @@ int main()
       {"DsiInBlock", TestDsiInBlock},
       {"StoreToPcIsDsi", TestStoreToPcIsDsi},
       {"EffectiveAddressWrap", TestEffectiveAddressWrap},
+      {"DcbzFault", TestDcbzFault},
+      {"DcbzBounds", TestDcbzBounds},
+      {"InvalidUpdateForms", TestInvalidUpdateForms},
+      {"FaultOutsideGuest", TestFaultOutsideGuest},
       {"NestedRun", TestNestedRun},
       {"NestedSharedBlock", TestNestedSharedBlock},
       {"NestedRunStack", TestNestedRunStack},

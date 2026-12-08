@@ -53,6 +53,7 @@ public:
   void Shutdown() override;
 
   bool HandleFault(uintptr_t access_address, SContext* ctx) override;
+  bool BackPatch(SContext* ctx);
 
   void EnableOptimization();
   void EnableBlockLink();
@@ -238,8 +239,6 @@ public:
 
   void lmw(UGeckoInstruction inst);
   void stmw(UGeckoInstruction inst);
-
-  void dcbx(UGeckoInstruction inst);
 
   void eieio(UGeckoInstruction inst);
 

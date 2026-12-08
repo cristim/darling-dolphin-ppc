@@ -33,6 +33,9 @@ struct TrampolineInfo final
   // Set to true if we added the offset to the address and need to undo it
   bool offsetAddedToAddress : 1 = false;
 
+  // true if this is a dcbz: the line address is in RSCRATCH and the slow path zeroes the line
+  bool clearDCacheLine : 1 = false;
+
   // The PPC PC for the current load/store block
   u32 pc = 0;
 

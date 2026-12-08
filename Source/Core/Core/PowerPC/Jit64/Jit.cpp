@@ -110,8 +110,107 @@ Jit64::~Jit64() = default;
 
 bool Jit64::HandleFault(uintptr_t access_address, SContext* ctx)
 {
-  // Nothing in a block accesses guest memory yet: X4 backpatches fastmem accesses here.
-  return false;
+  // The guest's accesses are within its 4 GiB; a fault anywhere else is the host's
+  const uintptr_t memory_base = m_mmu.GetBase();
+  if (access_address < memory_base || access_address - memory_base > UINT32_MAX)
+    return false;
+
+  return BackPatch(ctx);
+}
+
+bool Jit64::BackPatch(SContext* ctx)
+{
+  u8* codePtr = reinterpret_cast<u8*>(ctx->CTX_PC);
+
+  if (!IsInSpace(codePtr))
+    return false;  // this will become a regular crash real soon after this
+
+  // Find the block
+  auto block_it = m_back_patch_info.lower_bound(codePtr);
+  if (block_it == m_back_patch_info.end())
+  {
+    PanicAlertFmt("BackPatch: no block returned for address {}", fmt::ptr(codePtr));
+    return false;
+  }
+  // Then find the entry
+  auto entry_it = std::ranges::find_if(block_it->second, [codePtr](auto& entry) {
+    return codePtr < entry.start + entry.len && codePtr >= entry.start;
+  });
+  if (entry_it == block_it->second.end())
+  {
+    PanicAlertFmt("BackPatch: entry for address {} not found in block", fmt::ptr(codePtr));
+    return false;
+  }
+
+  TrampolineInfo& entry = *entry_it;
+
+  // In the trampoline code, we jump back into the block at the beginning
+  // of the next instruction. The next instruction comes immediately
+  // after the backpatched operation, or BACKPATCH_SIZE bytes after the start
+  // of the backpatched operation, whichever comes last. (The JIT inserts NOPs
+  // into the original code if necessary to ensure there is enough space
+  // to insert the backpatch jump.)
+
+  js.generatingTrampoline = true;
+  js.trampolineExceptionHandler = entry.exception_handler_at_loc;
+  js.compilerPC = entry.pc;
+
+  // Generate the trampoline.
+  const u8* trampoline = trampolines.GenerateTrampoline(entry);
+  js.generatingTrampoline = false;
+  js.trampolineExceptionHandler = nullptr;
+
+  // Patch the original memory operation.
+  XEmitter emitter(entry.start, entry.start + entry.len);
+  emitter.JMP(trampoline);
+  // NOPs become dead code
+  const u8* end = entry.start + entry.len;
+  for (const u8* i = emitter.GetCodePtr(); i < end; ++i)
+    emitter.INT3();
+
+  // Rewind time to just before the start of the write block. If we swapped memory
+  // before faulting (eg: the store+swap was not an atomic op like MOVBE), let's
+  // swap it back so that the swap can happen again (this double swap isn't ideal but
+  // only happens the first time we fault).
+  if (entry.nonAtomicSwapStoreSrc != Gen::INVALID_REG)
+  {
+    u64* ptr = ContextRN(ctx, entry.nonAtomicSwapStoreSrc);
+    switch (entry.accessSize << 3)
+    {
+    case 8:
+      // No need to swap a byte
+      break;
+    case 16:
+      *ptr = Common::swap16(static_cast<u16>(*ptr));
+      break;
+    case 32:
+      *ptr = Common::swap32(static_cast<u32>(*ptr));
+      break;
+    case 64:
+      *ptr = Common::swap64(static_cast<u64>(*ptr));
+      break;
+    default:
+      DEBUG_ASSERT(false);
+      break;
+    }
+  }
+
+  // This is special code to undo the LEA in SafeLoadToReg if it clobbered the address
+  // register in the case where reg_value shared the same location as opAddress.
+  if (entry.offsetAddedToAddress)
+  {
+    u64* ptr = ContextRN(ctx, entry.op_arg.GetSimpleReg());
+    *ptr = static_cast<u32>(*ptr - entry.offset);
+  }
+
+  // Delete the entry
+  block_it->second.erase(entry_it);
+  if (block_it->second.empty())
+    m_back_patch_info.erase(block_it);
+
+  ctx->CTX_PC = reinterpret_cast<u64>(trampoline);
+
+  return true;
 }
 
 bool Jit64::Init()
@@ -468,6 +567,13 @@ bool Jit64::Poll(Jit64& jit)
   Interpreter& interpreter = jit.m_context.GetInterpreter();
   PowerPC::RunFrame& frame = interpreter.GetFrame();
   frame.in_block = false;
+  // Every access that faults for good adds a trampoline and leaves its block here, so a guest of
+  // blocks that are all translated could fill the trampolines without a translation to check them
+  if (jit.trampolines.IsAlmostFull())
+  {
+    WARN_LOG_FMT(DYNA_REC, "flushing trampoline code cache, please report if this happens a lot");
+    jit.ClearCache();
+  }
   if (ppc_state.Exceptions != 0)
   {
     // The SYSCALL rule and the host call, which says where to go on (npc)
@@ -719,6 +825,43 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       }
 
       js.fpr_is_store_safe = op.fprIsStoreSafeAfterInst;
+
+      if (jo.memcheck && (opinfo->flags & FL_LOADSTORE))
+      {
+        // If we have a fastmem loadstore, we can omit the exception check and let fastmem handle
+        // it.
+        FixupBranch memException;
+        ASSERT_MSG(DYNA_REC, !(js.fastmemLoadStore && js.fixupExceptionHandler),
+                   "Fastmem loadstores shouldn't have exception handler fixups (PC={:x})!",
+                   op.address);
+        if (!js.fastmemLoadStore && !js.fixupExceptionHandler)
+        {
+          TEST(32, PPCSTATE(Exceptions), Imm32(EXCEPTION_DSI));
+          memException = J_CC(CC_NZ, Jump::Near);
+        }
+
+        SwitchToFarCode();
+        if (!js.fastmemLoadStore)
+        {
+          SetJumpTarget(js.fixupExceptionHandler ? js.exceptionHandler : memException);
+        }
+        else
+        {
+          m_back_patch_info_temp.back().exception_handler_at_loc = GetWritableCodePtr();
+        }
+
+        RCForkGuard gpr_guard = gpr.Fork();
+        RCForkGuard fpr_guard = fpr.Fork();
+
+        BitSet32 gpr_revertable = gpr.RegistersRevertable();
+        BitSet32 fpr_revertable = fpr.RegistersRevertable();
+        gpr.Flush(~gpr_revertable);
+        fpr.Flush(~fpr_revertable);
+
+        MOV(32, PPCSTATE(pc), Imm32(op.address));
+        WriteExceptionExit();
+        SwitchToNearCode();
+      }
 
       gpr.Commit();
       fpr.Commit();
