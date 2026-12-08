@@ -482,8 +482,11 @@ void Jit64::stmw(UGeckoInstruction inst)
   }
 }
 
-void Jit64::eieio(UGeckoInstruction inst)
+// sync, lwsync and eieio are all the interpreter's full fence
+void Jit64::sync(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreOff);
+
+  MFENCE();
 }

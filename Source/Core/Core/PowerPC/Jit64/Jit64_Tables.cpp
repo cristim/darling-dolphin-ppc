@@ -66,7 +66,7 @@ constexpr std::array<Jit64OpTemplate, 40> s_primary_table{{
     {47, &Jit64::stmw},  // stmw
 }};
 
-constexpr std::array<Jit64OpTemplate, 11> s_table19{{
+constexpr std::array<Jit64OpTemplate, 12> s_table19{{
     {528, &Jit64::bcctrx},  // bcctrx
     {16, &Jit64::bclrx},    // bclrx
     {257, &Jit64::crXXX},   // crand
@@ -79,9 +79,11 @@ constexpr std::array<Jit64OpTemplate, 11> s_table19{{
     {193, &Jit64::crXXX},  // crxor
 
     {0, &Jit64::mcrf},  // mcrf
+
+    {150, &Jit64::isync},  // isync
 }};
 
-constexpr std::array<Jit64OpTemplate, 70> s_table31{{
+constexpr std::array<Jit64OpTemplate, 77> s_table31{{
     {266, &Jit64::addx},      // addx
     {778, &Jit64::addx},      // addox
     {10, &Jit64::addx},       // addcx
@@ -155,8 +157,16 @@ constexpr std::array<Jit64OpTemplate, 70> s_table31{{
     {662, &Jit64::stXx},  // stwbrx
     {918, &Jit64::stXx},  // sthbrx
 
-    {982, &Jit64::icbi},  // icbi
-    {1014, &Jit64::dcbz},  // dcbz
+    {982, &Jit64::icbi},       // icbi
+    {1014, &Jit64::dcbz},      // dcbz
+    {54, &Jit64::DoNothing},   // dcbst
+    {86, &Jit64::DoNothing},   // dcbf
+    {246, &Jit64::DoNothing},  // dcbtst
+    {278, &Jit64::DoNothing},  // dcbt
+    {758, &Jit64::DoNothing},  // dcba
+
+    {598, &Jit64::sync},  // sync
+    {854, &Jit64::sync},  // eieio
 }};
 
 constexpr std::array<Jit64OpTemplate, 0> s_table59{};
@@ -273,11 +283,12 @@ void Jit64::CompileInstruction(PPCAnalyst::CodeOp& op)
              "A privileged instruction must run in the interpreter");
   ASSERT_MSG(DYNA_REC, op.inst.OPCD != 17 || !m_fell_back, "sc must not run in the interpreter");
   // The analyzer ends the block at such an op and the closing exit is written only for a broken
-  // block, so a native row has to write its own exit (sc does). A branch writes its exits too, or
-  // the analyzer carried the block on past it (a followed or a conditional branch).
+  // block, so a native row has to write its own exit (sc and isync do). A branch writes its exits
+  // too, or the analyzer carried the block on past it (a followed or a conditional branch).
   ASSERT_MSG(DYNA_REC,
              !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17 ||
-                 op.opinfo->type == ::OpType::Branch,
+                 op.opinfo->type == ::OpType::Branch ||
+                 op.opinfo->type == ::OpType::InstructionCache,
              "A native op that ends the block must write its own exit");
 
   PPCTables::CountInstructionCompile(op.opinfo, js.compilerPC);

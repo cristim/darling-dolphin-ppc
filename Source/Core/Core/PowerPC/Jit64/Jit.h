@@ -175,6 +175,7 @@ public:
   void extsXx(UGeckoInstruction inst);
 
   void sc(UGeckoInstruction inst);
+  void isync(UGeckoInstruction inst);
 
   void bx(UGeckoInstruction inst);
   void bclrx(UGeckoInstruction _inst);
@@ -242,7 +243,7 @@ public:
   void lmw(UGeckoInstruction inst);
   void stmw(UGeckoInstruction inst);
 
-  void eieio(UGeckoInstruction inst);
+  void sync(UGeckoInstruction inst);
 
 private:
   static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
