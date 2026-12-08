@@ -9,6 +9,9 @@
 #include "Common/MathUtil.h"
 #include "Common/x64Emitter.h"
 
+#include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/Jit64/RegCache/JitRegCache.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -312,6 +315,155 @@ void Jit64::mcrxr(UGeckoInstruction inst)
   // Clear XER[0-3]
   static_assert(PPCSTATE_OFF(xer_ca) + 1 == PPCSTATE_OFF(xer_so_ov));
   MOV(16, PPCSTATE(xer_ca), Imm16(0));
+}
+
+constexpr u32 SPR_VRSAVE = 256;
+constexpr u32 SPR_USPRG3 = 259;
+
+static u32 SPRIndex(UGeckoInstruction inst)
+{
+  return (inst.SPRU << 5) | (inst.SPRL & 0x1F);
+}
+
+static u64 ReadTimeBase(PowerPC::CPUContext* context)
+{
+  return context->GetHost().TimeBase();
+}
+
+void Jit64::EmitReadTimeBase(u32 rd, u32 index)
+{
+  FlushCarry();
+  RCX64Reg Rd = gpr.Bind(rd, RCMode::Write);
+  RegCache::Realize(Rd);
+
+  BitSet32 registers_in_use = CallerSavedRegistersInUse();
+  const X64Reg rd_reg = Rd;
+  registers_in_use[rd_reg] = false;
+
+  ABI_PushRegistersAndAdjustStack(registers_in_use, 0);
+  ABI_CallFunctionP(&ReadTimeBase, &m_context);
+  ABI_PopRegistersAndAdjustStack(registers_in_use, 0);
+
+  if (index == SPR_TU)
+    SHR(64, R(ABI_RETURN), Imm8(32));
+  MOV(32, Rd, R(ABI_RETURN));
+}
+
+void Jit64::mftb(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITSystemRegistersOff);
+
+  const u32 index = SPRIndex(inst);
+  FALLBACK_IF(index != SPR_TL && index != SPR_TU);
+  EmitReadTimeBase(inst.RD, index);
+}
+
+void Jit64::mfspr(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITSystemRegistersOff);
+
+  const u32 index = SPRIndex(inst);
+
+  switch (index)
+  {
+  case SPR_XER:
+  {
+    FlushCarry();
+    RCX64Reg Rd = gpr.Bind(inst.RD, RCMode::Write);
+    RegCache::Realize(Rd);
+    MOVZX(32, 16, Rd, PPCSTATE(xer_stringctrl));
+    MOVZX(32, 8, RSCRATCH, PPCSTATE(xer_ca));
+    SHL(32, R(RSCRATCH), Imm8(XER_CA_SHIFT));
+    OR(32, Rd, R(RSCRATCH));
+    MOVZX(32, 8, RSCRATCH, PPCSTATE(xer_so_ov));
+    SHL(32, R(RSCRATCH), Imm8(XER_OV_SHIFT));
+    OR(32, Rd, R(RSCRATCH));
+    break;
+  }
+  case SPR_LR:
+  case SPR_CTR:
+  case SPR_VRSAVE:
+  {
+    RCX64Reg Rd = gpr.Bind(inst.RD, RCMode::Write);
+    RegCache::Realize(Rd);
+    MOV(32, Rd, PPCSTATE_SPR(index));
+    break;
+  }
+  case SPR_USPRG3:
+  {
+    RCX64Reg Rd = gpr.Bind(inst.RD, RCMode::Write);
+    RegCache::Realize(Rd);
+    MOV(32, Rd, PPCSTATE_SPR(SPR_SPRG3));
+    break;
+  }
+  case SPR_TL:
+  case SPR_TU:
+    EmitReadTimeBase(inst.RD, index);
+    break;
+  default:
+    FALLBACK_IF(true);
+  }
+}
+
+void Jit64::mtspr(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITSystemRegistersOff);
+
+  const u32 index = SPRIndex(inst);
+
+  switch (index)
+  {
+  case SPR_LR:
+  case SPR_CTR:
+  case SPR_VRSAVE:
+  {
+    if (gpr.IsImm(inst.RD))
+    {
+      MOV(32, PPCSTATE_SPR(index), Imm32(gpr.Imm32(inst.RD)));
+    }
+    else
+    {
+      RCX64Reg Rd = gpr.Bind(inst.RD, RCMode::Read);
+      RegCache::Realize(Rd);
+      MOV(32, PPCSTATE_SPR(index), Rd);
+    }
+    break;
+  }
+  case SPR_XER:
+  {
+    FlushCarry();
+    if (gpr.IsImm(inst.RD))
+    {
+      const u32 val = gpr.Imm32(inst.RD);
+      MOV(16, PPCSTATE(xer_stringctrl), Imm16(static_cast<u16>(val & 0xFFFFFF7F)));
+      MOV(8, PPCSTATE(xer_ca), Imm8((val >> XER_CA_SHIFT) & 1));
+      MOV(8, PPCSTATE(xer_so_ov), Imm8(val >> XER_OV_SHIFT));
+    }
+    else
+    {
+      RCX64Reg Rd = gpr.Bind(inst.RD, RCMode::Read);
+      RegCache::Realize(Rd);
+      MOV(32, R(RSCRATCH), Rd);
+      AND(32, R(RSCRATCH), Imm32(0xFFFFFF7F));
+      MOV(16, PPCSTATE(xer_stringctrl), R(RSCRATCH));
+
+      MOV(32, R(RSCRATCH), Rd);
+      SHR(32, R(RSCRATCH), Imm8(XER_CA_SHIFT));
+      AND(32, R(RSCRATCH), Imm8(1));
+      MOV(8, PPCSTATE(xer_ca), R(RSCRATCH));
+
+      MOV(32, R(RSCRATCH), Rd);
+      SHR(32, R(RSCRATCH), Imm8(XER_OV_SHIFT));
+      MOV(8, PPCSTATE(xer_so_ov), R(RSCRATCH));
+    }
+    break;
+  }
+  default:
+    FALLBACK_IF(true);
+  }
 }
 
 void Jit64::crXXX(UGeckoInstruction inst)

@@ -2561,6 +2561,7 @@ void Jit64::twX(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITIntegerOff);
+  FlushCarry();
 
   s32 a = inst.RA;
 
