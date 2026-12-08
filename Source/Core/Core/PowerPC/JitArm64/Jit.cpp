@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <utility>
 
@@ -27,16 +28,8 @@
 
 using namespace Arm64Gen;
 
-// Every guest thread has a context, so the four regions are 8 MiB each, not upstream's 64 MiB.
-constexpr size_t NEAR_CODE_SIZE = 1024 * 1024 * 8;
-// We use a bigger farcode size for JitArm64 than Jit64, because JitArm64 always emits farcode
-// for the slow path of each loadstore instruction. Jit64 postpones emitting farcode until the
-// farcode actually is needed, saving it from having to emit farcode for most instructions.
-// TODO: Perhaps implement something similar to Jit64. But using more RAM isn't much of a problem.
-constexpr size_t FAR_CODE_SIZE = 1024 * 1024 * 8;
-constexpr size_t TOTAL_CODE_SIZE = NEAR_CODE_SIZE * 2 + FAR_CODE_SIZE * 2;
-
-JitArm64::JitArm64(PowerPC::CPUContext& context) : JitBase(context), m_float_emit(this)
+JitArm64::JitArm64(PowerPC::CPUContext& context, size_t code_size)
+    : JitBase(context), m_float_emit(this), m_code_size(code_size)
 {
 }
 
@@ -47,6 +40,13 @@ bool JitArm64::Init()
   InitFastmemArena();
 
   RefreshConfig();
+
+  // Every guest thread has a context, so the code space is split into four equal regions (by
+  // default 8 MiB each), not upstream's 64 MiB each. The far regions are as big as the near ones
+  // because JitArm64 always emits farcode for the slow path of each loadstore instruction.
+  const size_t NEAR_CODE_SIZE = (m_code_size / 4) & ~size_t{3};
+  const size_t FAR_CODE_SIZE = NEAR_CODE_SIZE;
+  const size_t TOTAL_CODE_SIZE = NEAR_CODE_SIZE * 2 + FAR_CODE_SIZE * 2;
 
   // We want the regions to be laid out in this order in memory:
   // m_far_code_0, m_near_code_0, m_near_code_1, m_far_code_1.
@@ -113,6 +113,7 @@ bool JitArm64::HandleFault(uintptr_t access_address, SContext* ctx)
 void JitArm64::ClearCache()
 {
   AbortIfInBlock("ClearCache was called");
+  CountCacheClear();
   m_fault_to_handler.clear();
 
   blocks.Clear();
@@ -120,11 +121,24 @@ void JitArm64::ClearCache()
   const Common::ScopedJITPageWriteAndNoExecute enable_jit_page_writes;
   m_far_code_0.ClearCodeSpace();
   m_near_code_0.ClearCodeSpace();
-  m_near_code_1.ClearCodeSpace();
-  m_far_code_1.ClearCodeSpace();
+  // The routines at the start of region 1 stay: a host call from the dispatcher (a nested run) can
+  // clear the cache, and the outer run goes on in them.
+  PoisonAfterRoutines(m_near_code_1, m_routines_near_size);
+  PoisonAfterRoutines(m_far_code_1, m_routines_far_size);
   RefreshConfig();
 
-  GenerateAsmAndResetFreeMemoryRanges();
+  ResetFreeMemoryRanges(m_routines_near_size, m_routines_far_size);
+}
+
+void JitArm64::PoisonAfterRoutines(Arm64Gen::ARM64CodeBlock& region, size_t routines_size)
+{
+  // AArch64: 0xD4200000 = BRK 0, as ARM64CodeBlock::PoisonMemory writes
+  constexpr u32 brk_0 = 0xD4200000;
+  for (u8* p = region.GetWritableCodePtr() + routines_size;
+       p + sizeof(u32) <= region.GetWritableCodeEnd(); p += sizeof(u32))
+  {
+    std::memcpy(p, &brk_0, sizeof(u32));
+  }
 }
 
 void JitArm64::GenerateAsmAndResetFreeMemoryRanges()
@@ -136,12 +150,12 @@ void JitArm64::GenerateAsmAndResetFreeMemoryRanges()
   const u8* routines_far_start = m_far_code.GetCodePtr();
 
   GenerateAsm();
+  ASSERT(!HasWriteFailed() && !m_far_code.HasWriteFailed());
 
-  const u8* routines_near_end = GetCodePtr();
-  const u8* routines_far_end = m_far_code.GetCodePtr();
+  m_routines_near_size = GetCodePtr() - routines_near_start;
+  m_routines_far_size = m_far_code.GetCodePtr() - routines_far_start;
 
-  ResetFreeMemoryRanges(routines_near_end - routines_near_start,
-                        routines_far_end - routines_far_start);
+  ResetFreeMemoryRanges(m_routines_near_size, m_routines_far_size);
 }
 
 void JitArm64::FreeRanges()
@@ -839,6 +853,7 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
       }
 
       blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block);
+      CountTranslatedBlock(*b);
       return;
     }
   }

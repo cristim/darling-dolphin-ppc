@@ -43,7 +43,7 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
   case CoreType::JIT:
 #if defined(_M_ARM_64) || defined(_M_X86_64)
 #ifdef _M_ARM_64
-    m_jit_core = std::make_unique<JitArm64>(*this);
+    m_jit_core = std::make_unique<JitArm64>(*this, code_size);
 #else
     m_jit_core = std::make_unique<Jit64>(*this, code_size);
 #endif
