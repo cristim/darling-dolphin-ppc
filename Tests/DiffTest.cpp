@@ -377,11 +377,15 @@ void InitState(u64 seed, const Case& test_case, PowerPC::PowerPCState& state, Po
     mmu.Write<u64>(rng(), WINDOW + i);
   for (const auto& [reg, value] : test_case.gprs)
     state.gpr[reg] = value;
+  for (const auto& [reg, value] : test_case.fprs)
+    state.ps[reg].SetPS0(value);
   if (test_case.preset_xer)
   {
     state.xer_ca = test_case.xer_ca;
     state.xer_so_ov = test_case.xer_so_ov;
   }
+  if (test_case.preset_fpscr)
+    state.fpscr = test_case.fpscr;
 }
 
 // Placeholder: only enough instruction kinds to exercise the harness
@@ -411,7 +415,7 @@ std::vector<u32> GeneratePlaceholder(std::mt19937_64& rng, u32 length, const Gen
 
 const Group PLACEHOLDER_GROUP = {"placeholder", GeneratePlaceholder, nullptr, true};
 const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP, &BRANCH_GROUP, &LOAD_STORE_GROUP,
-                                 &SYSREG_GROUP};
+                                 &SYSREG_GROUP, &FP_GROUP};
 constexpr const char* DEFAULT_GROUP = "int";
 
 const Group* FindGroup(const std::string& name)
@@ -498,8 +502,12 @@ void Report(const Core& test, const CaseSource& source, u64 seed, const Case& te
   std::printf("\n");
   for (const auto& [reg, value] : test_case.gprs)
     std::printf("  preset: r%u = 0x%08x\n", reg, value);
+  for (const auto& [reg, value] : test_case.fprs)
+    std::printf("  preset: f%u = 0x%016llx\n", reg, ull(value));
   if (test_case.preset_xer)
     std::printf("  preset: xer ca %u so/ov %u\n", test_case.xer_ca, test_case.xer_so_ov);
+  if (test_case.preset_fpscr)
+    std::printf("  preset: fpscr = 0x%08x\n", test_case.fpscr);
   const auto e = Values(expected), a = Values(actual);
   for (size_t i = 0; i < e.size(); i++)
   {
