@@ -88,5 +88,3 @@ Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.h 7f16630acdd9f6cbf11b75d31f
 Source/Core/Core/PowerPC/JitArmCommon/BackPatch.h 0e42d2a9f94ecd1abde8d0ecb6d45d16fc1a406f
 Source/Core/Core/PowerPC/JitCommon/ConstantPropagation.h ffbf543ed6d55956b76f0a1c16b0f95dbd3fd4ef
 Source/Core/Core/PowerPC/JitCommon/DivUtils.h 2cc3f2e494b6c9f77a8f9ab4a791a308a46128c2
-Source/Core/Core/PowerPC/JitCommon/ConstantPropagation.cpp b632cd3fc4e30a7b0cf242f574238ca1e78ca0f0
-Source/Core/Core/PowerPC/JitCommon/DivUtils.cpp 4648407e866aef2968228f4f01f9a17cbb56004b
