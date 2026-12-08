@@ -245,11 +245,6 @@ public:
   void eieio(UGeckoInstruction inst);
 
 private:
-  // Jit64 runs every instruction in the interpreter for now, so it keeps the register cache off:
-  // every instruction is flushed and compiled alone, and constant propagation is off. This hides
-  // the JitBase value, which is for cores whose integer group is native.
-  static constexpr bool bJITRegisterCacheOff = true;
-
   static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
   // Checks, at the entry of a block translated from pages not known to be read-only, that its code
   // is unchanged. If not, erases the block and charges a cycle, so that a thread that keeps
