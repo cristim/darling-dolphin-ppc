@@ -75,6 +75,11 @@ void JitArm64::GenerateAsm()
 
   dispatcher_no_check = GetCodePtr();
 
+  // The invalidations that other threads queued are applied between blocks (plan section 3)
+  MOVP2R(ARM64Reg::X8, &GetPendingInvalidationsFlag());
+  LDRB(IndexType::Unsigned, ARM64Reg::W8, ARM64Reg::X8, 0);
+  FixupBranch drain = CBNZ(ARM64Reg::W8);
+
   bool assembly_dispatcher = true;
 
   if (assembly_dispatcher)
@@ -139,6 +144,10 @@ void JitArm64::GenerateAsm()
   LDR(IndexType::Unsigned, ARM64Reg::W8, PPC_REG, PPCSTATE_OFF(Exceptions));
   FixupBranch exception_pending = CBNZ(ARM64Reg::W8);
 
+  B(dispatcher_no_check);
+
+  SetJumpTarget(drain);
+  ABI_CallFunction(&JitBase::DrainInvalidations, static_cast<JitBase*>(this));
   B(dispatcher_no_check);
 
   SetJumpTarget(bail);
