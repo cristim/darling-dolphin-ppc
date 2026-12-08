@@ -17,7 +17,8 @@ struct JitArm64OpTemplate
   JitArm64::Instruction fn;
 };
 
-constexpr std::array<JitArm64OpTemplate, 40> s_primary_table{{
+constexpr std::array<JitArm64OpTemplate, 41> s_primary_table{{
+    {3, &JitArm64::twx},             // twi
     {19, &JitArm64::DynaRunTable19},  // RunTable19
     {31, &JitArm64::DynaRunTable31},  // RunTable31
     {59, &JitArm64::DynaRunTable59},  // RunTable59
@@ -83,7 +84,8 @@ constexpr std::array<JitArm64OpTemplate, 12> s_table19{{
     {150, &JitArm64::isync},  // isync
 }};
 
-constexpr std::array<JitArm64OpTemplate, 77> s_table31{{
+constexpr std::array<JitArm64OpTemplate, 81> s_table31{{
+    {4, &JitArm64::twx},       // tw
     {266, &JitArm64::addx},     // addx
     {778, &JitArm64::addx},     // addox
     {10, &JitArm64::addcx},     // addcx
@@ -135,6 +137,9 @@ constexpr std::array<JitArm64OpTemplate, 77> s_table31{{
 
     {19, &JitArm64::mfcr},    // mfcr
     {144, &JitArm64::mtcrf},  // mtcrf
+    {339, &JitArm64::mfspr},  // mfspr
+    {371, &JitArm64::mftb},   // mftb
+    {467, &JitArm64::mtspr},  // mtspr
     {512, &JitArm64::mcrxr},  // mcrxr
 
     {23, &JitArm64::lXX},   // lwzx
@@ -287,6 +292,7 @@ void JitArm64::CompileInstruction(PPCAnalyst::CodeOp& op)
   // too, or the analyzer carried the block on past it (a followed or a conditional branch).
   ASSERT_MSG(DYNA_REC,
              !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17 ||
+                 op.inst.OPCD == 3 || (op.inst.OPCD == 31 && op.inst.SUBOP10 == 4) ||
                  op.opinfo->type == ::OpType::Branch ||
                  op.opinfo->type == ::OpType::InstructionCache,
              "A native op that ends the block must write its own exit");
