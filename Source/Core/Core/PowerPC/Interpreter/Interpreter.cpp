@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
+#include <atomic>
 #include <csetjmp>
 #include <cstdint>
 #include <cstdio>
@@ -46,7 +47,11 @@ void Interpreter::SingleStep()
 {
   m_ppc_state.npc = m_ppc_state.pc + sizeof(UGeckoInstruction);
   UGeckoInstruction inst;
+  m_frame->fetching_instruction = true;
+  std::atomic_signal_fence(std::memory_order_acq_rel);
   inst.hex = m_mmu.Read_Opcode(m_ppc_state.pc);
+  std::atomic_signal_fence(std::memory_order_acq_rel);
+  m_frame->fetching_instruction = false;
 
   if (inst.hex != 0)
   {
@@ -105,8 +110,9 @@ JitBase* Interpreter::RunningJit()
 void Interpreter::RaiseHostFault()
 {
   const u32 address = m_frame->fault_address;
-  if (address - m_ppc_state.pc < sizeof(UGeckoInstruction))
+  if (m_frame->fetching_instruction)
   {
+    m_frame->fetching_instruction = false;
     m_ppc_state.Exceptions |= EXCEPTION_ISI;
   }
   else

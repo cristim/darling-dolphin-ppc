@@ -46,6 +46,9 @@ struct RunFrame
   // The core is running the callbacks of a block. Guest code must not run then (plan section 3), so
   // a run entered, or the cache cleared, while this is set aborts.
   bool in_block = false;
+  // Set around the interpreter's instruction fetch so RaiseHostFault distinguishes ISI from DSI
+  // when a data access targets pc itself
+  bool fetching_instruction = false;
 
   // Where Run() goes on after a guest access faulted on the host, and the guest address
   std::jmp_buf fault_return;
