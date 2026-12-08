@@ -343,7 +343,7 @@ std::vector<Case> FPEdgeCases()
       {
           D(54, 1, 3, 0),  // stfd into read-only code -> DSI
       },
-      {{3, CODE_ADDRESS}}, {{1, 0x3ff0000000000000ull}}, true, 0));
+      {{3, CODE_ADDRESS + 0x100}}, {{1, 0x3ff0000000000000ull}}, true, 0));
 
   cases.push_back(MakeCase(
       "fp-dsi-straddle-top",

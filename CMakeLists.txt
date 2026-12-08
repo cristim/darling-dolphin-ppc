@@ -73,6 +73,7 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_Integer.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp
+		Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStoreFloating.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_SystemRegisters.cpp
 		Source/Core/Core/PowerPC/JitArm64/JitArm64_Tables.cpp
