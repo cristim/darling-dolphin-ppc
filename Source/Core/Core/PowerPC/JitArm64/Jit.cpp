@@ -948,6 +948,19 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
   b->normalEntry = GetWritableCodePtr();
 
+  // Linked blocks jump to normalEntry, so the check runs on every entry. If the code changed,
+  // VerifyBlock erased this block and the dispatcher translates pc again from the words as they
+  // are now.
+  if (RecordVerifiedWords(*b))
+  {
+    ABI_CallFunction(&JitBase::VerifyBlock, this, b);
+    // The return value is a bool: only the low bit is defined
+    FixupBranch unchanged = TBNZ(ARM64Reg::W0, 0);
+    MOVI2R(DISPATCHER_PC, js.blockStart);
+    B(do_timing);
+    SetJumpTarget(unchanged);
+  }
+
   gpr.Start(js.gpa);
   fpr.Start(js.fpa);
 
