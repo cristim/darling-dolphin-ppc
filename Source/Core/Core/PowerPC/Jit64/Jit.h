@@ -107,6 +107,8 @@ public:
   void FinalizeCarry(Gen::CCFlags cond);
   void FinalizeCarry(bool ca);
   void FlushCarry();
+  void ComputeCRSO(Gen::X64Reg cr_reg, bool preserve_flags);
+  void StoreImmediateCR(u32 crf, s64 value);
   void ComputeRC(preg_t preg, bool needs_test = true, bool needs_sext = true);
   void FinalizeImmediateRC(s32 value);
 
@@ -243,11 +245,6 @@ public:
   void eieio(UGeckoInstruction inst);
 
 private:
-  // Jit64 runs every instruction in the interpreter for now, so it keeps the register cache off:
-  // every instruction is flushed and compiled alone, and constant propagation is off. This hides
-  // the JitBase value, which is for cores whose integer group is native.
-  static constexpr bool bJITRegisterCacheOff = true;
-
   static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
   // Checks, at the entry of a block translated from pages not known to be read-only, that its code
   // is unchanged. If not, erases the block and charges a cycle, so that a thread that keeps

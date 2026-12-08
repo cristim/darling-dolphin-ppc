@@ -17,12 +17,32 @@ struct Jit64OpTemplate
   Jit64::Instruction fn;
 };
 
-constexpr std::array<Jit64OpTemplate, 8> s_primary_table{{
+constexpr std::array<Jit64OpTemplate, 25> s_primary_table{{
     {19, &Jit64::DynaRunTable19},  // RunTable19
     {31, &Jit64::DynaRunTable31},  // RunTable31
     {59, &Jit64::DynaRunTable59},  // RunTable59
     {63, &Jit64::DynaRunTable63},  // RunTable63
     {17, &Jit64::sc},  // sc
+
+    {7, &Jit64::mulli},     // mulli
+    {8, &Jit64::subfic},    // subfic
+    {10, &Jit64::cmpXX},    // cmpli
+    {11, &Jit64::cmpXX},    // cmpi
+    {12, &Jit64::reg_imm},  // addic
+    {13, &Jit64::reg_imm},  // addic_rc
+    {14, &Jit64::reg_imm},  // addi
+    {15, &Jit64::reg_imm},  // addis
+
+    {20, &Jit64::rlwimix},  // rlwimix
+    {21, &Jit64::rlwinmx},  // rlwinmx
+    {23, &Jit64::rlwnmx},   // rlwnmx
+
+    {24, &Jit64::reg_imm},  // ori
+    {25, &Jit64::reg_imm},  // oris
+    {26, &Jit64::reg_imm},  // xori
+    {27, &Jit64::reg_imm},  // xoris
+    {28, &Jit64::reg_imm},  // andi_rc
+    {29, &Jit64::reg_imm},  // andis_rc
 
     {32, &Jit64::lXXx},  // lwz
     {33, &Jit64::lXXx},  // lwzu
@@ -31,7 +51,56 @@ constexpr std::array<Jit64OpTemplate, 8> s_primary_table{{
 
 constexpr std::array<Jit64OpTemplate, 0> s_table19{};
 
-constexpr std::array<Jit64OpTemplate, 2> s_table31{{
+constexpr std::array<Jit64OpTemplate, 49> s_table31{{
+    {266, &Jit64::addx},      // addx
+    {778, &Jit64::addx},      // addox
+    {10, &Jit64::addx},       // addcx
+    {522, &Jit64::addx},      // addcox
+    {138, &Jit64::arithXex},  // addex
+    {650, &Jit64::arithXex},  // addeox
+    {234, &Jit64::arithXex},  // addmex
+    {746, &Jit64::arithXex},  // addmeox
+    {202, &Jit64::arithXex},  // addzex
+    {714, &Jit64::arithXex},  // addzeox
+    {491, &Jit64::divwx},     // divwx
+    {1003, &Jit64::divwx},    // divwox
+    {459, &Jit64::divwux},    // divwux
+    {971, &Jit64::divwux},    // divwuox
+    {75, &Jit64::mulhwXx},    // mulhwx
+    {11, &Jit64::mulhwXx},    // mulhwux
+    {235, &Jit64::mullwx},    // mullwx
+    {747, &Jit64::mullwx},    // mullwox
+    {104, &Jit64::negx},      // negx
+    {616, &Jit64::negx},      // negox
+    {40, &Jit64::subfx},      // subfx
+    {552, &Jit64::subfx},     // subfox
+    {8, &Jit64::subfx},       // subfcx
+    {520, &Jit64::subfx},     // subfcox
+    {136, &Jit64::arithXex},  // subfex
+    {648, &Jit64::arithXex},  // subfeox
+    {232, &Jit64::arithXex},  // subfmex
+    {744, &Jit64::arithXex},  // subfmeox
+    {200, &Jit64::arithXex},  // subfzex
+    {712, &Jit64::arithXex},  // subfzeox
+
+    {28, &Jit64::boolX},    // andx
+    {60, &Jit64::boolX},    // andcx
+    {444, &Jit64::boolX},   // orx
+    {124, &Jit64::boolX},   // norx
+    {316, &Jit64::boolX},   // xorx
+    {412, &Jit64::boolX},   // orcx
+    {476, &Jit64::boolX},   // nandx
+    {284, &Jit64::boolX},   // eqvx
+    {0, &Jit64::cmpXX},     // cmp
+    {32, &Jit64::cmpXX},    // cmpl
+    {26, &Jit64::cntlzwx},  // cntlzwx
+    {922, &Jit64::extsXx},  // extshx
+    {954, &Jit64::extsXx},  // extsbx
+    {536, &Jit64::srwx},    // srwx
+    {792, &Jit64::srawx},   // srawx
+    {824, &Jit64::srawix},  // srawix
+    {24, &Jit64::slwx},     // slwx
+
     {982, &Jit64::icbi},  // icbi
     {1014, &Jit64::dcbz},  // dcbz
 }};

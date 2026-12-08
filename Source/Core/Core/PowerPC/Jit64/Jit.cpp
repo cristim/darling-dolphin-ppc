@@ -812,11 +812,15 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
         if (constant_propagation_result.instruction_fully_executed)
         {
-          if (constant_propagation_result.carry)
-            FinalizeCarry(*constant_propagation_result.carry);
+          // A previous op may have left CA in host flags for this op; flush before emitting
+          // anything that touches flags or skipping CompileInstruction.
+          FlushCarry();
 
           if (constant_propagation_result.overflow)
             GenerateConstantOverflow(*constant_propagation_result.overflow);
+
+          if (constant_propagation_result.carry)
+            FinalizeCarry(*constant_propagation_result.carry);
 
           // FinalizeImmediateRC is called last, because it may trigger branch merging
           if (constant_propagation_result.compute_rc)

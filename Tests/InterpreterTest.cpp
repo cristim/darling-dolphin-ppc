@@ -368,6 +368,16 @@ void TestMinusOneForms()
   }
 }
 
+void TestNegOverflowMergedBranch()
+{
+  Machine m;
+  m.state.gpr[3] = 0x80000000u;
+  m.state.gpr[4] = 0;
+  m.Run({X(104, 3, 3, 0) | 1, bc(12, 0, 8), li(4, 1), addi(4, 4, 2)});
+  CHECK_EQ(m.state.gpr[3], 0x80000000u);
+  CHECK_EQ(m.state.gpr[4], 2u);
+}
+
 void TestBigEndianMemory()
 {
   Machine m;
@@ -2536,6 +2546,7 @@ int main()
       {"CarryAcrossDivide", TestCarryAcrossDivide},
       {"ConstantDividend", TestConstantDividend},
       {"MinusOneForms", TestMinusOneForms},
+      {"NegOverflowMergedBranch", TestNegOverflowMergedBranch},
       {"BigEndianMemory", TestBigEndianMemory},
       {"Branches", TestBranches},
       {"SystemCall", TestSystemCall},

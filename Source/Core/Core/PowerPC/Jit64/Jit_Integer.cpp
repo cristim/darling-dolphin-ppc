@@ -152,6 +152,63 @@ void Jit64::FlushCarry()
   js.carryFlag = CarryFlag::InPPCState;
 }
 
+// Sets bit 63 when cr_reg is zero (so setting SO in bit 59 does not make it GT) and copies
+// XER[SO] into CR_EMU_SO_BIT (bit 59). Preserves host flags when requested.
+void Jit64::ComputeCRSO(X64Reg cr_reg, bool preserve_flags)
+{
+  const bool was_locked = js.carryFlag != CarryFlag::InPPCState;
+  if (preserve_flags)
+  {
+    if (was_locked)
+      UnlockFlags();
+    PUSHF();
+  }
+
+  // A zero needs bit 63, or SO in bit 59 would make it GT (Interpreter::Helper_UpdateCR0)
+  MOV(64, R(RSCRATCH2), Imm64(1ULL << 63));
+  TEST(64, R(cr_reg), R(cr_reg));
+  CMOVcc(64, cr_reg, R(RSCRATCH2), CC_Z);
+
+  BTR(64, R(cr_reg), Imm8(PowerPC::CR_EMU_SO_BIT));
+  MOVZX(32, 8, RSCRATCH2, PPCSTATE(xer_so_ov));
+  AND(32, R(RSCRATCH2), Imm8(XER_SO_MASK));
+  static_assert(XER_SO_MASK == 2);
+  SHL(64, R(RSCRATCH2), Imm8(PowerPC::CR_EMU_SO_BIT - 1));
+  OR(64, R(cr_reg), R(RSCRATCH2));
+
+  if (preserve_flags)
+  {
+    POPF();
+    if (was_locked)
+      LockFlags();
+  }
+}
+
+void Jit64::StoreImmediateCR(u32 crf, s64 value)
+{
+  const u64 cr_base =
+      (value == 0) ? (1ULL << 63) : (u64(value) & ~(1ULL << PowerPC::CR_EMU_SO_BIT));
+  const bool preserve_flags = js.carryFlag != CarryFlag::InPPCState;
+  if (preserve_flags)
+  {
+    UnlockFlags();
+    PUSHF();
+  }
+
+  MOVZX(32, 8, RSCRATCH, PPCSTATE(xer_so_ov));
+  AND(32, R(RSCRATCH), Imm8(XER_SO_MASK));
+  SHL(64, R(RSCRATCH), Imm8(PowerPC::CR_EMU_SO_BIT - 1));
+  MOV(64, R(RSCRATCH2), Imm64(cr_base));
+  OR(64, R(RSCRATCH), R(RSCRATCH2));
+  MOV(64, PPCSTATE_CR(crf), R(RSCRATCH));
+
+  if (preserve_flags)
+  {
+    POPF();
+    LockFlags();
+  }
+}
+
 // Be careful; only set needs_test to false if we can be absolutely sure flags don't need
 // to be recalculated and haven't been clobbered. Keep in mind not all instructions set
 // sufficient flags -- for example, the flags from SHL/SHR are *not* sufficient for LT/GT
@@ -170,17 +227,17 @@ void Jit64::ComputeRC(preg_t preg, bool needs_test, bool needs_sext)
     FinalizeImmediateRC(value);
     return;
   }
-  else if (needs_sext)
-  {
-    MOVSX(64, 32, RSCRATCH, arg);
-    MOV(64, PPCSTATE_CR(0), R(RSCRATCH));
-  }
-  else
-  {
-    MOV(64, PPCSTATE_CR(0), arg);
-  }
 
-  if (CheckMergedBranch(0))
+  if (needs_sext)
+    MOVSX(64, 32, RSCRATCH, arg);
+  else
+    MOV(64, R(RSCRATCH), arg);
+
+  const bool merge_branch = CheckMergedBranch(0);
+  ComputeCRSO(RSCRATCH, js.carryFlag != CarryFlag::InPPCState || (merge_branch && !needs_test));
+  MOV(64, PPCSTATE_CR(0), R(RSCRATCH));
+
+  if (merge_branch)
   {
     // If the output operand to the cmp/rc op we're merging with the branch isn't used anymore, it'd
     // be better to flush it here so that we don't have to flush it on both sides of the branch.
@@ -196,7 +253,7 @@ void Jit64::ComputeRC(preg_t preg, bool needs_test, bool needs_sext)
 
 void Jit64::FinalizeImmediateRC(s32 value)
 {
-  MOV(64, PPCSTATE_CR(0), Imm32(value));
+  StoreImmediateCR(0, value);
 
   if (CheckMergedBranch(0))
     DoMergedBranchImmediate(value);
@@ -433,8 +490,8 @@ void Jit64::DoMergedBranchCondition()
     pDontBranch = J_CC(condition ? CC_NE : CC_E, Jump::Near);
     break;
   case PowerPC::CR_SO_BIT:
-    // SO bit, do not branch (we don't emulate SO for cmp).
-    pDontBranch = J(Jump::Near);
+    TEST(8, PPCSTATE(xer_so_ov), Imm8(XER_SO_MASK));
+    pDontBranch = J_CC(condition ? CC_Z : CC_NZ, Jump::Near);
     break;
   }
 
@@ -469,6 +526,27 @@ void Jit64::DoMergedBranchImmediate(s64 val)
 
   ASSERT(gpr.IsAllUnlocked());
 
+  if (test_bit == PowerPC::CR_SO_BIT)
+  {
+    TEST(8, PPCSTATE(xer_so_ov), Imm8(XER_SO_MASK));
+    const FixupBranch pDontBranch = J_CC(condition ? CC_Z : CC_NZ, Jump::Near);
+    {
+      RCForkGuard gpr_guard = gpr.Fork();
+      RCForkGuard fpr_guard = fpr.Fork();
+      gpr.Flush();
+      fpr.Flush();
+      DoMergedBranch();
+    }
+    SetJumpTarget(pDontBranch);
+    if (!analyzer.HasOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE))
+    {
+      gpr.Flush();
+      fpr.Flush();
+      WriteExit(nextPC + 4);
+    }
+    return;
+  }
+
   bool branch = false;
   switch (test_bit)
   {
@@ -480,9 +558,6 @@ void Jit64::DoMergedBranchImmediate(s64 val)
     break;
   case PowerPC::CR_EQ_BIT:
     branch = condition ? val == 0 : val != 0;
-    break;
-  case PowerPC::CR_SO_BIT:
-    // SO bit, do not branch (we don't emulate SO for cmp).
     break;
   }
 
@@ -542,15 +617,7 @@ void Jit64::cmpXX(UGeckoInstruction inst)
     // Both registers contain immediate values, so we can pre-compile the compare result
     s64 compareResult = signedCompare ? s64(gpr.SImm32(a)) - s64(s32(imm_comparand.value())) :
                                         u64(gpr.Imm32(a)) - u64(imm_comparand.value());
-    if (compareResult == (s32)compareResult)
-    {
-      MOV(64, PPCSTATE_CR(crf), Imm32((u32)compareResult));
-    }
-    else
-    {
-      MOV(64, R(RSCRATCH), Imm64(compareResult));
-      MOV(64, PPCSTATE_CR(crf), R(RSCRATCH));
-    }
+    StoreImmediateCR(crf, compareResult);
 
     if (merge_branch)
       DoMergedBranchImmediate(compareResult);
@@ -563,7 +630,9 @@ void Jit64::cmpXX(UGeckoInstruction inst)
     RCX64Reg Ra = gpr.Bind(a, RCMode::Read);
     RegCache::Realize(Ra);
 
-    MOV(64, PPCSTATE_CR(crf), Ra);
+    MOVZX(64, 32, RSCRATCH, Ra);
+    ComputeCRSO(RSCRATCH, false);
+    MOV(64, PPCSTATE_CR(crf), R(RSCRATCH));
     if (merge_branch)
     {
       TEST(64, Ra, Ra);
@@ -619,10 +688,11 @@ void Jit64::cmpXX(UGeckoInstruction inst)
 
   if (imm_comparand == u32(0))
   {
-    MOV(64, PPCSTATE_CR(crf), R(input));
     // Place the comparison next to the branch for macro-op fusion
     if (merge_branch)
       TEST(64, R(input), R(input));
+    ComputeCRSO(input, merge_branch);
+    MOV(64, PPCSTATE_CR(crf), R(input));
   }
   else
   {
@@ -645,6 +715,7 @@ void Jit64::cmpXX(UGeckoInstruction inst)
     }
 
     SUB(64, R(input), comparand);
+    ComputeCRSO(input, merge_branch);
     MOV(64, PPCSTATE_CR(crf), R(input));
   }
 
@@ -1083,18 +1154,18 @@ void Jit64::subfx(UGeckoInstruction inst)
     {
       if (d != b)
         MOV(32, Rd, Rb);
-      if (carry)
-        FinalizeCarry(true);
       if (inst.OE)
         GenerateConstantOverflow(false);
+      if (carry)
+        FinalizeCarry(true);
     }
     else if (d == b)
     {
       SUB(32, Rd, Imm32(j));
-      if (carry)
-        FinalizeCarry(CC_NC);
       if (inst.OE)
         GenerateOverflow();
+      if (carry)
+        FinalizeCarry(CC_NC);
     }
     else if (Rb.IsSimpleReg() && !carry && !inst.OE)
     {
@@ -1104,10 +1175,10 @@ void Jit64::subfx(UGeckoInstruction inst)
     {
       MOV(32, Rd, Rb);
       SUB(32, Rd, Imm32(j));
-      if (carry)
-        FinalizeCarry(CC_NC);
       if (inst.OE)
         GenerateOverflow();
+      if (carry)
+        FinalizeCarry(CC_NC);
     }
   }
   else if (gpr.IsImm(b) && gpr.Imm32(b) == 0)
@@ -1119,10 +1190,10 @@ void Jit64::subfx(UGeckoInstruction inst)
     if (d != a)
       MOV(32, Rd, Ra);
     NEG(32, Rd);
-    if (carry)
-      FinalizeCarry(CC_NC);
     if (inst.OE)
       GenerateOverflow();
+    if (carry)
+      FinalizeCarry(CC_NC);
   }
   else
   {
@@ -1144,10 +1215,10 @@ void Jit64::subfx(UGeckoInstruction inst)
         MOV(32, Rd, Rb);
       SUB(32, Rd, Ra);
     }
-    if (carry)
-      FinalizeCarry(CC_NC);
     if (inst.OE)
       GenerateOverflow();
+    if (carry)
+      FinalizeCarry(CC_NC);
   }
   if (inst.Rc)
     ComputeRC(d);
@@ -1641,11 +1712,11 @@ void Jit64::divwx(UGeckoInstruction inst)
       else if (divisor < 0 && m.multiplier > 0)
       {
         IMUL(64, Rd, R(RSCRATCH), Imm32(m.multiplier));
-        SHR(64, R(RSCRATCH), Imm8(32));
-        SUB(32, R(RSCRATCH), Rd);
-        MOV(32, Rd, R(RSCRATCH));
-        SHR(32, Rd, Imm8(31));
-        SAR(32, R(RSCRATCH), Imm8(m.shift));
+        SHR(64, Rd, Imm8(32));
+        SUB(32, Rd, R(RSCRATCH));
+        MOV(32, R(RSCRATCH), Rd);
+        SHR(32, R(RSCRATCH), Imm8(31));
+        SAR(32, Rd, Imm8(m.shift));
       }
       else if (m.multiplier > 0)
       {
@@ -1731,18 +1802,18 @@ void Jit64::addx(UGeckoInstruction inst)
     {
       if (d != j)
         MOV(32, Rd, Rj);
-      if (carry)
-        FinalizeCarry(false);
       if (inst.OE)
         GenerateConstantOverflow(false);
+      if (carry)
+        FinalizeCarry(false);
     }
     else if (d == j)
     {
       ADD(32, Rd, Imm32(imm));
-      if (carry)
-        FinalizeCarry(CC_C);
       if (inst.OE)
         GenerateOverflow();
+      if (carry)
+        FinalizeCarry(CC_C);
     }
     else if (Rj.IsSimpleReg() && !carry && !inst.OE)
     {
@@ -1752,19 +1823,19 @@ void Jit64::addx(UGeckoInstruction inst)
     {
       MOV(32, Rd, Rj);
       ADD(32, Rd, Imm32(imm));
-      if (carry)
-        FinalizeCarry(CC_C);
       if (inst.OE)
         GenerateOverflow();
+      if (carry)
+        FinalizeCarry(CC_C);
     }
     else
     {
       MOV(32, Rd, Imm32(imm));
       ADD(32, Rd, Rj);
-      if (carry)
-        FinalizeCarry(CC_C);
       if (inst.OE)
         GenerateOverflow();
+      if (carry)
+        FinalizeCarry(CC_C);
     }
   }
   else
@@ -1788,10 +1859,10 @@ void Jit64::addx(UGeckoInstruction inst)
       MOV(32, Rd, Ra);
       ADD(32, Rd, Rb);
     }
-    if (carry)
-      FinalizeCarry(CC_C);
     if (inst.OE)
       GenerateOverflow();
+    if (carry)
+      FinalizeCarry(CC_C);
   }
   if (inst.Rc)
     ComputeRC(d);
@@ -1962,7 +2033,7 @@ void Jit64::rlwinmx(UGeckoInstruction inst)
           AND(32, Ra, Imm32(mask));
         else
           AndWithMask(Ra, mask);
-        needs_sext = inst.MB == 0;
+        needs_sext = (mask & 0x80000000) != 0;
         needs_test = false;
       }
     }
@@ -2159,7 +2230,7 @@ void Jit64::negx(UGeckoInstruction inst)
       GenerateOverflow();
   }
   if (inst.Rc)
-    ComputeRC(d, false);
+    ComputeRC(d);
 }
 
 void Jit64::srwx(UGeckoInstruction inst)
