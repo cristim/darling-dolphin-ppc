@@ -299,7 +299,205 @@ Case MakeCase(std::string name, std::vector<u32> stream, std::vector<std::pair<u
 
 std::vector<Case> FPEdgeCases()
 {
-  return {};
+  std::vector<Case> cases;
+
+  // Single-precision load/store bit-exactness: denormal, QNaN, SNaN, Inf, -0.0
+  {
+    const u32 f32_patterns[] = {0x80000000u, 0x00000001u, 0x807fffffu, 0x7f800000u, 0x7fc00001u,
+                                0x7f800001u};
+    for (u32 bits : f32_patterns)
+    {
+      cases.push_back(MakeCase(
+          "lfs-stfs-bitexact",
+          {
+              Lis(3, bits >> 16),
+              Ori(3, 3, bits & 0xffff),
+              D(36, 3, 4, 0),   // stw r3, 0(r4)
+              D(48, 1, 4, 0),   // lfs f1, 0(r4)
+              D(52, 1, 4, 8),   // stfs f1, 8(r4)
+              X(63, 2, 0, 1, 72),  // fmr f2, f1
+              D(52, 2, 4, 16),     // stfs f2, 16(r4)
+          },
+          {{4, DATA_ADDRESS + 0x100}}, {}, true, 0));
+    }
+  }
+
+  // Invalid update form rA == 0 and valid update form + page-crossing + DSI
+  cases.push_back(MakeCase(
+      "fp-update-ra0-and-page-cross",
+      {
+          D(49, 1, 0, 0x100),        // lfsu f1, 0x100(0) (fallback)
+          D(53, 2, 0, 0x100),        // stfsu f2, 0x100(0) (fallback)
+          X(31, 3, 0, 5, 567),       // lfsux f3, 0, r5 (fallback)
+          X(31, 4, 0, 5, 759),       // stfdux f4, 0, r5 (fallback)
+          D(54, 1, 6, -4),           // stfd f1, -4(r6) (page boundary)
+          D(50, 5, 6, -4),           // lfd f5, -4(r6)
+          X(31, 5, 7, 0, 983),       // stfiwx f5, 0, r7
+      },
+      {{5, 16}, {6, DATA_ADDRESS + 0x1000}, {7, DATA_ADDRESS + 0x200}},
+      {{1, 0x3ff0000000000000ull}, {2, 0xc000000000000000ull}, {4, 0x4008000000000000ull}}, true,
+      0));
+
+  cases.push_back(MakeCase(
+      "fp-dsi-code-and-top",
+      {
+          D(54, 1, 3, 0),  // stfd into read-only code -> DSI
+      },
+      {{3, CODE_ADDRESS}}, {{1, 0x3ff0000000000000ull}}, true, 0));
+
+  cases.push_back(MakeCase(
+      "fp-dsi-straddle-top",
+      {
+          D(50, 1, 3, 0),  // lfd straddling top of window -> DSI
+      },
+      {{3, TOP_OF_DATA - 4}}, {}, true, 0));
+
+  // Misaligned EAs ((ea & 3) != 0) with dirty FPR before fault
+  for (u32 opcd : {48u, 50u, 52u, 54u})
+  {
+    cases.push_back(MakeCase(
+        "fp-misaligned-op" + std::to_string(opcd),
+        {
+            X(63, 1, 0, 2, 72),  // fmr f1, f2 (dirty FPR before fault)
+            D(opcd, 1, 3, 1),    // EA = DATA_ADDRESS + 0x101 -> alignment exception
+        },
+        {{3, DATA_ADDRESS + 0x100}},
+        {{1, 0x3ff0000000000000ull}, {2, 0xfff8000012345678ull}}, true, 0));
+  }
+  cases.push_back(MakeCase(
+      "fp-misaligned-stfiwx",
+      {
+          X(63, 1, 0, 2, 72),   // fmr f1, f2
+          X(31, 1, 3, 4, 983),  // stfiwx f1, r3, r4 -> alignment exception
+      },
+      {{3, DATA_ADDRESS + 0x100}, {4, 2}},
+      {{1, 0x3ff0000000000000ull}, {2, 0xfff8000012345678ull}}, true, 0));
+
+  // fD dirtied in-block before a faulting lfXX (scoped temp_reg DSI preservation)
+  cases.push_back(MakeCase(
+      "fp-dirty-fd-before-dsi-lfs",
+      {
+          X(63, 1, 0, 2, 72),  // fmr f1, f2
+          D(48, 1, 3, 0),      // lfs f1, 0(r3) on unmapped address -> DSI
+      },
+      {{3, WINDOW_ADDRESS - 4}},
+      {{1, 0x3ff0000000000000ull}, {2, 0xfff80000ffe825abull}}, true, 0));
+
+  // lfd (SNaN/denormal) -> stfs and frsp (SNaN, VE=1) -> stfs (ConvertDoubleToSingleLower)
+  cases.push_back(MakeCase(
+      "fp-snan-denorm-stfs",
+      {
+          D(50, 1, 3, 0),      // lfd f1, 0(r3) (from preset memory or f2/f4)
+          D(54, 2, 3, 0),      // stfd f2 (SNaN) -> 0(r3)
+          D(50, 1, 3, 0),      // lfd f1, 0(r3) (SNaN)
+          D(52, 1, 3, 8),      // stfs f1, 8(r3) (must not quiet SNaN)
+          D(54, 4, 3, 16),     // stfd f4 (denormal) -> 16(r3)
+          D(50, 5, 3, 16),     // lfd f5, 16(r3)
+          D(52, 5, 3, 24),     // stfs f5, 24(r3)
+          X(63, 6, 0, 2, 12),  // frsp f6, f2 (SNaN, VE=1 -> f6 untouched)
+          D(52, 6, 3, 32),     // stfs f6, 32(r3)
+      },
+      {{3, DATA_ADDRESS + 0x100}},
+      {{2, 0x7ff0000000000001ull}, {4, 0x0000000000000001ull}, {6, 0x7ff0000000000002ull}},
+      true, 0x80u));  // FPSCR.VE = 1
+
+  // NI=1 fcmp of a denormal single (plan section 11 A1)
+  cases.push_back(MakeCase(
+      "fcmp-ni1-denormal-single",
+      {
+          Lis(3, 0x0040),
+          D(36, 3, 4, 0),      // stw r3, 0(r4) -> 0x00400000 (denormal f32)
+          D(48, 1, 4, 0),      // lfs f1, 0(r4)
+          X(63, 0, 1, 2, 0),   // fcmpu cr0, f1, f2 (f2 = +0.0)
+          X(63, 4, 1, 1, 32),  // fcmpo cr1, f1, f1
+      },
+      {{4, DATA_ADDRESS + 0x100}}, {{2, 0ull}}, true, 4u));  // FPSCR.NI = 1
+
+  // fcmpu / fcmpo with NaNs, SNaNs, +-0, +-Inf, aliasing
+  cases.push_back(MakeCase(
+      "fcmp-nan-inf-zero",
+      {
+          X(63, 0, 1, 2, 0),   // fcmpu cr0, +0.0, -0.0
+          X(63, 4, 3, 4, 0),   // fcmpu cr1, QNaN, 1.0
+          X(63, 8, 3, 4, 32),  // fcmpo cr2, QNaN, 1.0 (VXVC)
+          X(63, 12, 5, 4, 0),  // fcmpu cr3, SNaN, 1.0 (VXSNAN)
+          X(63, 16, 5, 4, 32), // fcmpo cr4, SNaN, 1.0 (VXSNAN)
+          X(63, 20, 6, 7, 32), // fcmpo cr5, +Inf, -Inf
+      },
+      {},
+      {{1, 0ull},
+       {2, 0x8000000000000000ull},
+       {3, 0x7ff8000000000001ull},
+       {4, 0x3ff0000000000000ull},
+       {5, 0x7ff0000000000001ull},
+       {6, 0x7ff0000000000000ull},
+       {7, 0xfff0000000000000ull}},
+      true, 0));
+
+  // fsel, fmr, fneg, fabs, fnabs with -0.0, NaNs, aliasing
+  cases.push_back(MakeCase(
+      "fp-logic-fsel-edges",
+      {
+          A(63, 10, 1, 4, 5, 23),     // fsel f10, -0.0, f4, f5 -> f5
+          A(63, 11, 2, 4, 5, 23),     // fsel f11, QNaN, f4, f5 -> f4
+          A(63, 12, 3, 4, 5, 23),     // fsel f12, -denorm, f4, f5 -> f4
+          X(63, 13, 0, 2, 264, 0),    // fabs f13, -QNaN
+          X(63, 14, 0, 1, 136, 0),    // fnabs f14, -0.0
+          X(63, 15, 0, 1, 40, 0),     // fneg f15, -0.0
+          X(63, 16, 0, 2, 72, 1),     // fmr. f16, f2 (Rc=1)
+      },
+      {},
+      {{1, 0x8000000000000000ull},
+       {2, 0xfff8000000000001ull},
+       {3, 0x8000000000000001ull},
+       {4, 0x3ff0000000000000ull},
+       {5, 0xc000000000000000ull}},
+      true, 0));
+
+  // frsp, fctiw, fctiwz across rounding modes and special values (-0.0 -> 0xfff80001)
+  for (u32 rm = 0; rm < 4; rm++)
+  {
+    cases.push_back(MakeCase(
+        "frsp-fctiw-rm" + std::to_string(rm),
+        {
+            X(63, 10, 0, 1, 12),   // frsp f10, f1 (inexact)
+            X(63, 11, 0, 2, 12),   // frsp f11, f2 (overflow)
+            X(63, 12, 0, 3, 12),   // frsp f12, f3 (underflow)
+            X(63, 13, 0, 4, 14),   // fctiw f13, f4 (-0.0 -> 0xfff80001...)
+            X(63, 14, 0, 5, 14),   // fctiw f14, f5 (1.5)
+            X(63, 15, 0, 6, 15),   // fctiwz f15, f6 (-1.5)
+            X(63, 16, 0, 7, 14),   // fctiw f16, f7 (SNaN)
+            X(63, 17, 0, 8, 15),   // fctiwz f17, f8 (overflow +1e20)
+        },
+        {},
+        {{1, 0x3ff0000010000001ull},
+         {2, 0x47f0000000000000ull},
+         {3, 0x3800000000000001ull},
+         {4, 0x8000000000000000ull},
+         {5, 0x3ff8000000000000ull},
+         {6, 0xbff8000000000000ull},
+         {7, 0x7ff0000000000001ull},
+         {8, 0x4415af1d78b58c40ull}},
+        true, rm));
+  }
+
+  // FPSCR instructions: mffs, mtfsf, mtfsfi, mtfsb0, mtfsb1, mcrfs
+  cases.push_back(MakeCase(
+      "fpscr-ops",
+      {
+          X(63, 1, 0, 0, 583),   // mffs f1
+          Mtfsfi(7, 0x7),        // mtfsfi 7, 7 (NI=1, RM=3)
+          Mtfsfi(1, 0x4),        // mtfsfi 1, 4 (OX=1 -> FX/FEX/VX)
+          X(63, 0, 0, 0, 70),    // mtfsb0 0 (clear FX)
+          X(63, 3, 0, 0, 38),    // mtfsb1 3 (set OX, updates FX)
+          X(63, 0, 0, 0, 64),    // mcrfs cr0, 0
+          X(63, 4, 4, 0, 64),    // mcrfs cr1, 1
+          Mtfsf(0x55, 2),        // mtfsf 0x55, f2
+          X(63, 3, 0, 0, 583),   // mffs f3
+      },
+      {}, {{2, 0xfff8000012345673ull}}, true, 0x80000000u));
+
+  return cases;
 }
 }  // namespace
 
