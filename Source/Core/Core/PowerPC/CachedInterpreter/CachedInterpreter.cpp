@@ -161,16 +161,12 @@ s32 CachedInterpreter::Icbi(PowerPC::PowerPCState& ppc_state, const IcbiOperands
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
-s32 CachedInterpreter::VerifyCode(PowerPC::PowerPCState& ppc_state, const VerifyOperands& operands)
+s32 CachedInterpreter::VerifyCode(PowerPC::PowerPCState&, const VerifyOperands& operands)
 {
-  if (operands.jit.CodeUnchanged(operands.block))
+  // When the block is erased, pc is still its start, so the loop translates it again from the words
+  // as they are now
+  if (VerifyBlock(operands.jit, operands.block))
     return sizeof(AnyCallback) + sizeof(operands);
-  // pc is still the start of the block, so the loop translates it again from the words as they are
-  // now. Like icbi, this erases the block that is running: its code space is reused only by the
-  // next compile.
-  operands.jit.EraseSingleBlock(operands.block);
-  // A thread that keeps rewriting the words could make this repeat for ever, outside the budget
-  ppc_state.downcount -= 1;
   return 0;
 }
 

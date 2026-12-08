@@ -250,10 +250,6 @@ private:
   static constexpr bool bJITRegisterCacheOff = true;
 
   static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
-  // Checks, at the entry of a block translated from pages not known to be read-only, that its code
-  // is unchanged. If not, erases the block and charges a cycle, so that a thread that keeps
-  // rewriting the words cannot repeat this outside the budget.
-  static bool VerifyBlock(Jit64& jit, JitBlock& block);
 
   void CompileInstruction(PPCAnalyst::CodeOp& op);
 

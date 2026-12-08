@@ -618,7 +618,7 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   if (RecordVerifiedWords(*b))
   {
     ABI_PushRegistersAndAdjustStack({}, 0);
-    ABI_CallFunctionPP(&Jit64::VerifyBlock, this, b);
+    ABI_CallFunctionPP(&JitBase::VerifyBlock, this, b);
     ABI_PopRegistersAndAdjustStack({}, 0);
     TEST(8, R(ABI_RETURN), R(ABI_RETURN));
     J_CC(CC_Z, asm_routines.do_timing);
@@ -763,17 +763,6 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   }
 
   return true;
-}
-
-bool Jit64::VerifyBlock(Jit64& jit, JitBlock& block)
-{
-  if (jit.CodeUnchanged(block))
-    return true;
-  // Like icbi, this erases the block that is running: its code space is reused only by the next
-  // compile.
-  jit.EraseSingleBlock(block);
-  jit.m_ppc_state.downcount -= 1;
-  return false;
 }
 
 void Jit64::EraseSingleBlock(const JitBlock& block)
