@@ -293,6 +293,14 @@ void JitArm64::isync(UGeckoInstruction inst)
   gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
   fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
   DMB(BarrierType::ISHLD);
+  // A linked exit skips dispatcher_no_check, so isync drains pending invalidations before the next
+  // block (plan section 3).
+  MOVP2R(ARM64Reg::X8, &GetPendingInvalidationsFlag());
+  LDRB(IndexType::Unsigned, ARM64Reg::W8, ARM64Reg::X8, 0);
+  FixupBranch no_pending = CBZ(ARM64Reg::W8);
+  MOVI2R(DISPATCHER_PC, js.compilerPC + 4);
+  WriteExit(DISPATCHER_PC);
+  SetJumpTarget(no_pending);
   WriteExit(js.compilerPC + 4);
 }
 
