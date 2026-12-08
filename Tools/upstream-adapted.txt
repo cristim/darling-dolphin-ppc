@@ -22,6 +22,7 @@ Source/Core/Core/PowerPC/JitArm64/JitArm64_Integer.cpp d60a499594c31197bd8bc8a7d
 Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp d5406b2355cbdd64ca337da0e422aeef99a62111
 Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp e2f6afa31bd987dfa9d4b32b7230551be683601c
 Source/Core/Core/PowerPC/Jit64/Jit64_Tables.cpp fa5e723c2532578c199ccf82c6da0fd251526338
+Source/Core/Core/PowerPC/Jit64/Jit_Branch.cpp 9975aca5e85ed7e886cb06b138a9b261ce942910
 Source/Core/Core/PowerPC/Jit64/JitAsm.cpp 7594d0e90e38b89d946eddcc5fe3d67ebb37a14b
 Source/Core/Core/PowerPC/Jit64/Jit.cpp 2e880a0fb3703752f1c847c92c7355a1025a9202
 Source/Core/Core/PowerPC/Jit64/Jit.h c0626059080bc0769716544ec9b9b8f4af27c6cd

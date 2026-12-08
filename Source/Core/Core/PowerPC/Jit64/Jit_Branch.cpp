@@ -11,7 +11,6 @@
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/System.h"
 
 // The branches are known good, or at least reasonably good.
 // No need for a disable-mechanism.
@@ -57,7 +56,7 @@ void Jit64::bx(UGeckoInstruction inst)
   if (inst.LK)
     AND(32, PPCSTATE(cr), Imm32(~(0xFF000000)));
 #endif
-    WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4);
+  WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4);
 }
 
 // TODO - optimize to hell and beyond
@@ -110,7 +109,7 @@ void Jit64::bcx(UGeckoInstruction inst)
     gpr.Flush();
     fpr.Flush();
 
-      WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4);
+    WriteExit(js.op->branchTo, inst.LK, js.compilerPC + 4);
   }
 
   if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
@@ -131,9 +130,9 @@ void Jit64::bcctrx(UGeckoInstruction inst)
   INSTRUCTION_START
   JITDISABLE(bJITBranchOff);
 
-  // bcctrx doesn't decrement and/or test CTR
-  DEBUG_ASSERT_MSG(POWERPC, inst.BO_2 & BO_DONT_DECREMENT_FLAG,
-                   "bcctrx with decrement and test CTR option is invalid!");
+  // bcctrx doesn't decrement and/or test CTR: BO_2 == 1z0zz is an invalid form, which the
+  // interpreter runs as a branch that always happens and leaves CTR alone
+  FALLBACK_IF(!(inst.BO_2 & BO_DONT_DECREMENT_FLAG));
 
   if (inst.BO_2 & BO_DONT_CHECK_CONDITION)
   {
@@ -226,7 +225,7 @@ void Jit64::bclrx(UGeckoInstruction inst)
     gpr.Flush();
     fpr.Flush();
 
-      WriteBLRExit();
+    WriteBLRExit();
   }
 
   if ((inst.BO & BO_DONT_CHECK_CONDITION) == 0)
