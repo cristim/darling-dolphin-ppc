@@ -1859,6 +1859,49 @@ void TestVerifyRaceBudget()
   CHECK_EQ(m.context.GetTranslationCounts().blocks <= BUDGET + 2, true);
 }
 
+// Each system call rewrites the first word of the loop, which the core translated from the old one
+class RewriteHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (rewrite)
+      context->GetMMU().Write<u32>(li(5, ++calls), CODE);
+  }
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  bool rewrite = false;
+  int calls = 0;
+};
+
+// A verify that fails charges a cycle. The loop's first word is rewritten, with no invalidation, by
+// every system call, so every entry of its block fails and is charged; the same loop that is not
+// rewritten gets more iterations out of the same budget. Timing-free, unlike VerifyRaceBudget.
+void TestVerifyMismatchCharge()
+{
+  if (!BlockBased())
+    return;
+  u32 iterations[2];
+  for (const bool rewrite : {false, true})
+  {
+    Machine m;
+    RewriteHost host;
+    host.context = &m.context;
+    host.rewrite = rewrite;
+    m.mmu.Write<u32>(li(5, 0), CODE);
+    m.mmu.Write<u32>(addi(7, 7, 1), CODE + 4);
+    m.mmu.Write<u32>(SC, CODE + 8);
+    m.mmu.Write<u32>(b(-12), CODE + 12);
+    m.state.pc = CODE;
+    CHECK_EQ(m.context.Run(host, 3000) == PowerPC::RunEnd::Budget, true);
+    iterations[rewrite] = m.state.gpr[7];
+    CHECK_EQ(host.calls > 0, rewrite);
+  }
+  CHECK_EQ(iterations[1] < iterations[0], true);
+}
+
 // A block of code that is unmapped, with no invalidation, is verified: the read of its words
 // faults, which is not the guest's DSI, and the block is translated again. It runs the words that are
 // still mapped and takes the ISI at the first that is not. The interpreter does the same on fetch.
@@ -2300,6 +2343,7 @@ int main()
       {"UnverifiedCode", TestUnverifiedCode},
       {"UnmappedCode", TestUnmappedCode},
       {"VerifyRaceBudget", TestVerifyRaceBudget},
+      {"VerifyMismatchCharge", TestVerifyMismatchCharge},
   };
   const std::pair<PowerPC::CoreType, const char*> cores[] = {
       {PowerPC::CoreType::Interpreter, "interpreter"},
