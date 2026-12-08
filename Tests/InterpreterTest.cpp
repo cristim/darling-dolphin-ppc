@@ -2152,6 +2152,49 @@ void TestVerifyRaceBudget()
   CHECK_EQ(m.context.GetTranslationCounts().blocks <= BUDGET + 2, true);
 }
 
+// Each system call rewrites the first word of the loop, which the core translated from the old one
+class RewriteHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (rewrite)
+      context->GetMMU().Write<u32>(li(5, ++calls), CODE);
+  }
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  bool rewrite = false;
+  int calls = 0;
+};
+
+// A verify that fails charges a cycle. The loop's first word is rewritten, with no invalidation, by
+// every system call, so every entry of its block fails and is charged; the same loop that is not
+// rewritten gets more iterations out of the same budget. Timing-free, unlike VerifyRaceBudget.
+void TestVerifyMismatchCharge()
+{
+  if (!BlockBased())
+    return;
+  u32 iterations[2];
+  for (const bool rewrite : {false, true})
+  {
+    Machine m;
+    RewriteHost host;
+    host.context = &m.context;
+    host.rewrite = rewrite;
+    m.mmu.Write<u32>(li(5, 0), CODE);
+    m.mmu.Write<u32>(addi(7, 7, 1), CODE + 4);
+    m.mmu.Write<u32>(SC, CODE + 8);
+    m.mmu.Write<u32>(b(-12), CODE + 12);
+    m.state.pc = CODE;
+    CHECK_EQ(m.context.Run(host, 3000) == PowerPC::RunEnd::Budget, true);
+    iterations[rewrite] = m.state.gpr[7];
+    CHECK_EQ(host.calls > 0, rewrite);
+  }
+  CHECK_EQ(iterations[1] < iterations[0], true);
+}
+
 // A block of code that is unmapped, with no invalidation, is verified: the read of its words
 // faults, which is not the guest's DSI, and the block is translated again. It runs the words that are
 // still mapped and takes the ISI at the first that is not. The interpreter does the same on fetch.
@@ -2439,6 +2482,71 @@ void TestInvalidationOverflow()
   PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
 }
 
+// TimeBase runs from inside the mftb block, without returning to the dispatcher: on the third call
+// another context rewrites and invalidates target, while the links into isync and target are live.
+class LinkedIsyncHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    ppc_state.npc = ppc_state.pc;
+    runner->Stop();
+  }
+  void Exception(PowerPC::PowerPCState& ppc_state) override { runner->Stop(); }
+  u64 TimeBase() override
+  {
+    if (++calls != 3)
+      return 0;
+    invalidator->GetMMU().Write<u32>(li(3, 2), target);
+    invalidator->InvalidateCode(target, 4);
+    return 1;
+  }
+
+  PowerPC::CPUContext* runner = nullptr;
+  PowerPC::CPUContext* invalidator = nullptr;
+  u32 target = 0;
+  int calls = 0;
+};
+
+// A linked mftb -> isync -> target loop runs twice within one slice so every block is translated
+// unverified and linked, then TimeBase queues another context's invalidation of target; isync must
+// drain it before jumping to target. Conditional branches keep the analyzer from merging the blocks.
+void TestLinkedIsyncDrain()
+{
+  constexpr u32 TARGET = CODE + 0x100;
+  constexpr u32 ISYNC = TARGET - 4;
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_READ | PROT_EXEC);
+  Machine invalidator;
+  Machine m(invalidator);
+  LinkedIsyncHost host;
+  host.runner = &m.context;
+  host.invalidator = &invalidator.context;
+  host.target = TARGET;
+
+  m.mmu.Write<u32>(mftb(5, 268), CODE);
+  m.mmu.Write<u32>(cmpwi(0, 5, 2), CODE + 4);
+  m.mmu.Write<u32>(bne(ISYNC - (CODE + 8)), CODE + 8);
+  m.mmu.Write<u32>(SC, CODE + 12);
+
+  m.mmu.Write<u32>(isync(), ISYNC);
+
+  m.mmu.Write<u32>(li(3, 1), TARGET);
+  m.mmu.Write<u32>(cmpwi(0, 5, 0), TARGET + 4);
+  m.mmu.Write<u32>(bne(12), TARGET + 8);
+  m.mmu.Write<u32>(addi(10, 3, 0), TARGET + 12);
+  m.mmu.Write<u32>(beq(CODE - (TARGET + 16)), TARGET + 16);
+  m.mmu.Write<u32>(SC, TARGET + 20);
+
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 1000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(m.context.GetTranslationCounts().verified_blocks, 0u);
+  CHECK_EQ(host.calls, 3);
+  CHECK_EQ(m.state.pc, TARGET + 20);
+  CHECK_EQ(m.state.gpr[10], 1u);
+  CHECK_EQ(m.state.gpr[3], 2u);
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+}
+
 // Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
 // last page (the commpage is at 0xffff8000) and a block whose last word is 0xfffffffc.
 void TestTopOfAddressSpace()
@@ -2595,10 +2703,12 @@ int main()
       {"ContextsComeAndGo", TestContextsComeAndGo},
       {"ForkInvalidate", TestForkInvalidate},
       {"InvalidationOverflow", TestInvalidationOverflow},
+      {"LinkedIsyncDrain", TestLinkedIsyncDrain},
       {"VerifiedCode", TestVerifiedCode},
       {"UnverifiedCode", TestUnverifiedCode},
       {"UnmappedCode", TestUnmappedCode},
       {"VerifyRaceBudget", TestVerifyRaceBudget},
+      {"VerifyMismatchCharge", TestVerifyMismatchCharge},
   };
   const std::pair<PowerPC::CoreType, const char*> cores[] = {
       {PowerPC::CoreType::Interpreter, "interpreter"},

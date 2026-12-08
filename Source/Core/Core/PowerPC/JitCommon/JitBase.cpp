@@ -300,3 +300,12 @@ bool JitBase::CodeUnchanged(const JitBlock& block) const
   });
   return read && unchanged;
 }
+
+bool JitBase::VerifyBlock(JitBase& jit, JitBlock& block)
+{
+  if (jit.CodeUnchanged(block))
+    return true;
+  jit.EraseSingleBlock(block);
+  jit.m_ppc_state.downcount -= 1;
+  return false;
+}

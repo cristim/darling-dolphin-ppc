@@ -22,7 +22,7 @@
 class JitArm64 : public JitBase, public Arm64Gen::ARM64CodeBlock, public CommonAsmRoutinesBase
 {
 public:
-  explicit JitArm64(PowerPC::CPUContext& context);
+  JitArm64(PowerPC::CPUContext& context, size_t code_size);
   JitArm64(const JitArm64&) = delete;
   JitArm64(JitArm64&&) = delete;
   JitArm64& operator=(const JitArm64&) = delete;
@@ -280,6 +280,7 @@ protected:
 
   void FreeRanges();
   void GenerateAsmAndResetFreeMemoryRanges();
+  void PoisonAfterRoutines(Arm64Gen::ARM64CodeBlock& region, size_t routines_size);
   void ResetFreeMemoryRanges(size_t routines_near_size, size_t routines_far_size);
 
   // AsmRoutines
@@ -398,6 +399,12 @@ protected:
   u8* m_near_code = nullptr;
   u8* m_near_code_end = nullptr;
   bool m_near_code_write_failed = false;
+
+  // The code space, split into four regions (the near code space is half of it)
+  const size_t m_code_size;
+  // What the asm routines take at the start of m_near_code_1 and m_far_code_1
+  size_t m_routines_near_size = 0;
+  size_t m_routines_far_size = 0;
 
   Common::RangeSizeSet<u8*> m_free_ranges_near_0;
   Common::RangeSizeSet<u8*> m_free_ranges_near_1;

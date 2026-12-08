@@ -240,12 +240,16 @@ public:
 
   // For a block just analyzed (code_block and m_code_buffer): if any of its instructions is on a page
   // not known to be read-only, records the words of all of them in `block` and returns true. The
-  // block must then begin by calling CodeUnchanged and, if that is false, erase itself and leave
-  // without moving pc.
+  // block must then begin by calling VerifyBlock and, if that is false, leave without moving pc.
   bool RecordVerifiedWords(JitBlock& block);
   // True if the guest's memory still holds the words of block.verified_words. A word that cannot be
   // read counts as changed.
   bool CodeUnchanged(const JitBlock& block) const;
+  // Checks, at the entry of a block translated from pages not known to be read-only, that its code
+  // is unchanged. If not, erases the block (like icbi, its code space is reused only by the next
+  // compile) and charges a cycle, so that a thread that keeps rewriting the words cannot repeat
+  // this outside the budget.
+  static bool VerifyBlock(JitBase& jit, JitBlock& block);
   // Counts a block that was finalized, once, for GetTranslationCounts
   void CountTranslatedBlock(const JitBlock& block);
   void CountCacheClear() { m_translation_counts.cache_clears++; }
