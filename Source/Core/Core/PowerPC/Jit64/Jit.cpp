@@ -894,7 +894,7 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       if (!bJITRegisterCacheOff)
       {
         gpr.Discard(op.gprDiscardable);
-        fpr.Discard(op.fprDiscardable);
+        // FP conversions/arithmetic leave fD untouched on SNaN/enabled-exception when VE=1.
       }
       gpr.Flush(~(op.gprWillBeRead | op.gprWillBeWritten), RegCache::FlushMode::Full);
       fpr.Flush(~(op.fprWillBeRead | op.fprWillBeWritten), RegCache::FlushMode::Full);

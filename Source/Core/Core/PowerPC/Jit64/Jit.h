@@ -255,6 +255,7 @@ private:
 
   void CompileInstruction(PPCAnalyst::CodeOp& op);
   void ExitIfMisalignedMultiple(Gen::X64Reg addr_reg);
+  void EmitAlignedFPEA(int a, int b, s32 imm, bool indexed);
 
   void FreeRanges();
   void ResetFreeMemoryRanges();
