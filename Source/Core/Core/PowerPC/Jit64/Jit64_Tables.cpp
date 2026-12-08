@@ -17,7 +17,7 @@ struct Jit64OpTemplate
   Jit64::Instruction fn;
 };
 
-constexpr std::array<Jit64OpTemplate, 38> s_primary_table{{
+constexpr std::array<Jit64OpTemplate, 40> s_primary_table{{
     {19, &Jit64::DynaRunTable19},  // RunTable19
     {31, &Jit64::DynaRunTable31},  // RunTable31
     {59, &Jit64::DynaRunTable59},  // RunTable59
@@ -61,6 +61,9 @@ constexpr std::array<Jit64OpTemplate, 38> s_primary_table{{
     {37, &Jit64::stX},  // stwu
     {38, &Jit64::stX},  // stb
     {39, &Jit64::stX},  // stbu
+
+    {46, &Jit64::lmw},   // lmw
+    {47, &Jit64::stmw},  // stmw
 }};
 
 constexpr std::array<Jit64OpTemplate, 11> s_table19{{

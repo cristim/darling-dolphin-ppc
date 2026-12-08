@@ -401,6 +401,27 @@ void Jit64::stXx(UGeckoInstruction inst)
     MOV(32, Ra, R(RSCRATCH2));
 }
 
+// lmw and stmw raise an alignment exception, and move nothing, when addr_reg is not a multiple of
+// 4. The state is flushed under a fork so the aligned path keeps its register cache.
+void Jit64::ExitIfMisalignedMultiple(Gen::X64Reg addr_reg)
+{
+  TEST(32, R(addr_reg), Imm32(3));
+  FixupBranch handle_exception = J_CC(CC_NZ, Jump::Near);
+  SwitchToFarCode();
+  SetJumpTarget(handle_exception);
+
+  RCForkGuard gpr_guard = gpr.Fork();
+  RCForkGuard fpr_guard = fpr.Fork();
+  MOV(32, PPCSTATE_SPR(SPR_DAR), R(addr_reg));
+  OR(32, PPCSTATE(Exceptions), Imm32(EXCEPTION_ALIGNMENT));
+  gpr.Flush();
+  fpr.Flush();
+  MOV(32, PPCSTATE(pc), Imm32(js.compilerPC));
+  WriteExceptionExit();
+
+  SwitchToNearCode();
+}
+
 // A few games use these heavily in video codecs.
 void Jit64::lmw(UGeckoInstruction inst)
 {
@@ -409,19 +430,20 @@ void Jit64::lmw(UGeckoInstruction inst)
 
   int a = inst.RA, d = inst.RD;
 
-  // TODO: This doesn't handle rollback on DSI correctly
   {
     RCOpArg Ra = a ? gpr.Use(a, RCMode::Read) : RCOpArg::Imm32(0);
     RegCache::Realize(Ra);
     MOV_sum(32, RSCRATCH2, Ra, Imm32((u32)(s32)inst.SIMM_16));
   }
+  ExitIfMisalignedMultiple(RSCRATCH2);
+  // Flush GPRs before the loop so a DSI on word k leaves r[k..31] in PPCSTATE untouched.
+  gpr.Flush();
   for (int i = d; i < 32; i++)
   {
     SafeLoadToReg(RSCRATCH, R(RSCRATCH2), 32, (i - d) * 4,
                   CallerSavedRegistersInUse() | BitSet32{RSCRATCH2}, false);
-    RCOpArg Ri = gpr.Bind(i, RCMode::Write);
-    RegCache::Realize(Ri);
-    MOV(32, Ri, R(RSCRATCH));
+    MOV(32, PPCSTATE_GPR(i), R(RSCRATCH));
+    m_constant_propagation.ClearGPR(i);
   }
 }
 
@@ -432,24 +454,31 @@ void Jit64::stmw(UGeckoInstruction inst)
 
   int a = inst.RA, d = inst.RD;
 
-  // TODO: This doesn't handle rollback on DSI correctly
-  for (int i = d; i < 32; i++)
   {
     RCOpArg Ra = a ? gpr.Use(a, RCMode::Read) : RCOpArg::Imm32(0);
-    RCOpArg Ri = gpr.Use(i, RCMode::Read);
-    RegCache::Realize(Ra, Ri);
-
-    if (Ra.IsZero())
-      XOR(32, R(RSCRATCH), R(RSCRATCH));
-    else
-      MOV(32, R(RSCRATCH), Ra);
-    if (!Ri.IsImm())
+    RegCache::Realize(Ra);
+    MOV_sum(32, RSCRATCH2, Ra, Imm32((u32)(s32)inst.SIMM_16));
+  }
+  ExitIfMisalignedMultiple(RSCRATCH2);
+  for (int i = d; i < 32; i++)
+  {
     {
-      MOV(32, R(RSCRATCH2), Ri);
-      Ri = RCOpArg::R(RSCRATCH2);
+      RCOpArg Ri = gpr.Use(i, RCMode::Read);
+      RegCache::Realize(Ri);
+      if (Ri.IsImm())
+      {
+        SafeWriteRegToReg(Ri, RSCRATCH2, 32, 0,
+                          CallerSavedRegistersInUse() | BitSet32{RSCRATCH2});
+      }
+      else
+      {
+        MOV(32, R(RSCRATCH), Ri);
+        SafeWriteRegToReg(R(RSCRATCH), RSCRATCH2, 32, 0,
+                          CallerSavedRegistersInUse() | BitSet32{RSCRATCH2});
+      }
     }
-    SafeWriteRegToReg(Ri, RSCRATCH, 32, (i - d) * 4 + (u32)(s32)inst.SIMM_16,
-                      CallerSavedRegistersInUse());
+    if (i + 1 < 32)
+      ADD(32, R(RSCRATCH2), Imm32(4));
   }
 }
 

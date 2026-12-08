@@ -761,6 +761,7 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     js.downcountAmount += std::max(1u, opinfo->num_cycles);
     js.fastmemLoadStore = false;
     js.fixupExceptionHandler = false;
+    const size_t backpatch_start_idx = m_back_patch_info_temp.size();
 
     if (i == (code_block.m_num_instructions - 1))
     {
@@ -851,7 +852,8 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
         }
         else
         {
-          m_back_patch_info_temp.back().exception_handler_at_loc = GetWritableCodePtr();
+          for (size_t j = backpatch_start_idx; j < m_back_patch_info_temp.size(); j++)
+            m_back_patch_info_temp[j].exception_handler_at_loc = GetWritableCodePtr();
         }
 
         RCForkGuard gpr_guard = gpr.Fork();
