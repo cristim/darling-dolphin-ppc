@@ -919,6 +919,51 @@ void TestDsiInBlock()
   munmap(memory, 3 * BLOCK);
 }
 
+// A data store to the instruction's own read-only address raises a DSI, not an ISI
+void TestStoreToPcIsDsi()
+{
+  constexpr u32 BLOCK = 0x4000;
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > BLOCK)
+    return;
+  u8* memory = static_cast<u8*>(
+      mmap(nullptr, BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK_EQ(memory != MAP_FAILED, true);
+
+  struct sigaction action = {}, old_segv, old_bus;
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, &old_segv);
+  sigaction(SIGBUS, &action, &old_bus);
+
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory), g_core);
+  PowerPC::PowerPCState& state = context.GetPPCState();
+  PowerPC::MMU& mmu = context.GetMMU();
+  mmu.Write<u32>(stw(5, 0, 9), 0);
+  mmu.Write<u32>(SC, 4);
+  CHECK_EQ(mprotect(memory, BLOCK, PROT_READ), 0);
+
+  SnapshotHost host;
+  host.context = &context;
+  state.gpr[5] = 0x12345678;
+  state.gpr[9] = 0;
+  state.pc = 0;
+  context.Run(host);
+
+  CHECK_EQ(host.exceptions.size(), size_t(1));
+  if (host.exceptions.size() == 1)
+  {
+    CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
+    CHECK_EQ(host.pcs[0], 0u);
+    CHECK_EQ(host.dars[0], 0u);
+  }
+
+  sigaction(SIGSEGV, &old_segv, nullptr);
+  sigaction(SIGBUS, &old_bus, nullptr);
+  munmap(memory, BLOCK);
+}
+
 // The effective address wraps at 4 GiB: a base near the top plus a displacement reaches the bottom,
 // and a negative displacement from rA = 0 is the top (a 64-bit sum would leave the guest's memory)
 void TestEffectiveAddressWrap()
@@ -2380,6 +2425,7 @@ int main()
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
       {"DsiInBlock", TestDsiInBlock},
+      {"StoreToPcIsDsi", TestStoreToPcIsDsi},
       {"EffectiveAddressWrap", TestEffectiveAddressWrap},
       {"NestedRun", TestNestedRun},
       {"NestedSharedBlock", TestNestedSharedBlock},
