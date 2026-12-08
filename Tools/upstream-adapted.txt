@@ -20,6 +20,7 @@ Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp 6e8c7e31f15331539f4
 Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp c4d3c887365af82cc6d2c3ae989a36e6293d6adb
 Source/Core/Core/PowerPC/JitArm64/JitArm64_Integer.cpp d60a499594c31197bd8bc8a7da468a767361bf8c
 Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp d5406b2355cbdd64ca337da0e422aeef99a62111
+Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp e2f6afa31bd987dfa9d4b32b7230551be683601c
 Source/Core/Core/PowerPC/Jit64/Jit64_Tables.cpp fa5e723c2532578c199ccf82c6da0fd251526338
 Source/Core/Core/PowerPC/Jit64/JitAsm.cpp 7594d0e90e38b89d946eddcc5fe3d67ebb37a14b
 Source/Core/Core/PowerPC/Jit64/Jit.cpp 2e880a0fb3703752f1c847c92c7355a1025a9202
