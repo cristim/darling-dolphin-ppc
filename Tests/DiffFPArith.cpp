@@ -7,8 +7,9 @@
 
 #include "DiffGroups.h"
 
-#include <array>
 #include <iterator>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -57,6 +58,18 @@ constexpr u32 A(u32 opcd, u32 fd, u32 fa, u32 fb, u32 fc, u32 xo, u32 rc = 0)
   return (opcd << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (xo << 1) | rc;
 }
 
+constexpr u32 EmitOp(const Op& op, u32 fd, u32 fa, u32 fb, u32 fc, u32 rc)
+{
+  switch (op.args)
+  {
+  case ArgKind::AB: return A(op.opcd, fd, fa, fb, 0, op.xo, rc);
+  case ArgKind::AC: return A(op.opcd, fd, fa, 0, fc, op.xo, rc);
+  case ArgKind::B: return A(op.opcd, fd, 0, fb, 0, op.xo, rc);
+  case ArgKind::ABC: return A(op.opcd, fd, fa, fb, fc, op.xo, rc);
+  }
+  return 0;
+}
+
 constexpr u32 Mtfsfi(u32 crfd, u32 imm, u32 rc = 0)
 {
   return (63u << 26) | (crfd << 23) | ((imm & 0xf) << 12) | (134u << 1) | rc;
@@ -91,29 +104,7 @@ std::vector<u32> GenerateFPArith(std::mt19937_64& rng, u32 length, const GenOpti
     const Op& op = OPS[rng() % std::size(OPS)];
     const u32 rc = rng() % 4 == 0 ? 1 : 0;
     const u32 fd = u32(rng() % 32);
-    u32 fa = 0, fb = 0, fc = 0;
-
-    switch (op.args)
-    {
-    case ArgKind::AB:
-      fa = pick_fpr();
-      fb = pick_fpr();
-      break;
-    case ArgKind::AC:
-      fa = pick_fpr();
-      fc = pick_fpr();
-      break;
-    case ArgKind::B:
-      fb = pick_fpr();
-      break;
-    case ArgKind::ABC:
-      fa = pick_fpr();
-      fb = pick_fpr();
-      fc = pick_fpr();
-      break;
-    }
-
-    words.push_back(A(op.opcd, fd, fa, fb, fc, op.xo, rc));
+    words.push_back(EmitOp(op, fd, pick_fpr(), pick_fpr(), pick_fpr(), rc));
     record_fpr(fd);
   }
   return words;
@@ -135,7 +126,6 @@ std::vector<Case> FPArithEdgeCases()
 {
   std::vector<Case> cases;
 
-  // Special values loaded into f1..f11 for edge-case testing
   const std::vector<std::pair<u32, u64>> specials = {
       {1, 0x0000000000000000ull},   // +0.0
       {2, 0x8000000000000000ull},   // -0.0
@@ -151,77 +141,133 @@ std::vector<Case> FPArithEdgeCases()
       {12, 0x47effffff0000000ull},  // +FLT_MAX
       {13, 0x3810000000000000ull},  // +FLT_MIN
       {14, 0x3800000000000000ull},  // +single denormal (2^-127)
-      {15, 0x3ff0000000000001ull},  // 1.0 + eps (inexact in single and double)
+      {15, 0x3ff0000000000001ull},  // 1.0 + eps
       {16, 0x4000000000000000ull},  // 2.0
       {17, 0x4008000000000000ull},  // 3.0
+      {18, 0x7ff8000000000002ull},  // QNaN (payload 2)
+      {19, 0x7ff8000000000003ull},  // QNaN (payload 3)
   };
 
-  // All 20 ops across RN=0..3 and NI=0/1 on IEEE-754 specials, Rc=0 and Rc=1
-  for (u32 ni : {0u, 4u})
+  auto add_single = [&](std::string name, u32 inst, u32 fpscr,
+                        std::vector<std::pair<u32, u64>> extra = {}) {
+    auto fprs = specials;
+    fprs.insert(fprs.end(), extra.begin(), extra.end());
+    cases.push_back(MakeCase(std::move(name), {inst}, std::move(fprs), fpscr));
+  };
+
+  // All 20 ops across RN=0..3, NI=0/1, Rc=0/1 on normal/inexact, Inf, and denormal tuples (isolated)
+  struct Tuple
   {
-    for (u32 rm = 0; rm < 4; rm++)
+    const char* tag;
+    u32 fa, fb, fc;
+  };
+  constexpr Tuple tuples[] = {
+      {"inexact", 15, 17, 16},
+      {"inf", 5, 6, 1},
+      {"denorm", 9, 10, 14},
+  };
+  for (const Op& op : OPS)
+  {
+    for (u32 ni : {0u, 4u})
     {
-      std::vector<u32> stream;
-      u32 fd = 20;
-      for (const Op& op : OPS)
+      for (u32 rm = 0; rm < 4; rm++)
       {
-        for (u32 rc : {0u, 1u})
+        for (const Tuple& t : tuples)
         {
-          // Normal/inexact inputs + special inputs
-          stream.push_back(A(op.opcd, fd, 15, 17, 16, op.xo, rc));
-          fd = 20 + ((fd - 20 + 1) % 12);
-          stream.push_back(A(op.opcd, fd, 5, 6, 1, op.xo, rc));  // +Inf, -Inf, +0.0
-          fd = 20 + ((fd - 20 + 1) % 12);
-          stream.push_back(A(op.opcd, fd, 9, 10, 14, op.xo, rc));  // denormals
-          fd = 20 + ((fd - 20 + 1) % 12);
+          for (u32 rc : {0u, 1u})
+          {
+            add_single(std::string(op.name) + "-" + t.tag + "-rm" + std::to_string(rm) + "-ni" +
+                           std::to_string(ni >> 2) + "-rc" + std::to_string(rc),
+                       EmitOp(op, 20, t.fa, t.fb, t.fc, rc), ni | rm);
+          }
         }
       }
-      cases.push_back(MakeCase("fparith-rm" + std::to_string(rm) + "-ni" + std::to_string(ni >> 2),
-                               std::move(stream), specials, ni | rm));
     }
   }
 
-  // Overflow, underflow, divide-by-zero, invalid ops, and FMA cancellation/EFT cases
-  cases.push_back(MakeCase(
-      "fparith-exceptions-and-fma",
-      {
-          A(63, 20, 11, 11, 0, 21, 1),   // fadd. f20, DBL_MAX, DBL_MAX (OX, XX, FI)
-          A(59, 21, 12, 12, 0, 21, 1),   // fadds. f21, FLT_MAX, FLT_MAX (OX, XX, FI)
-          A(63, 22, 9, 16, 0, 18, 1),    // fdiv. f22, denorm, 2.0 (UX, XX)
-          A(59, 23, 14, 16, 0, 18, 1),   // fdivs. f23, single-denorm, 2.0 (UX, XX)
-          A(63, 24, 3, 1, 0, 18, 1),     // fdiv. f24, 1.0, +0.0 (ZX)
-          A(59, 25, 4, 2, 0, 18, 1),     // fdivs. f25, -1.0, -0.0 (ZX)
-          A(63, 26, 0, 4, 0, 22, 1),     // fsqrt. f26, -1.0 (VXSQRT)
-          A(59, 27, 0, 4, 0, 22, 1),     // fsqrts. f27, -1.0 (VXSQRT)
-          A(59, 28, 0, 1, 0, 24, 1),     // fres. f28, +0.0 (ZX)
-          A(63, 29, 0, 2, 0, 26, 1),     // frsqrte. f29, -0.0 (ZX)
-          A(63, 30, 0, 4, 0, 26, 1),     // frsqrte. f30, -1.0 (VXSQRT)
-          // FMA cancellation: 1.0 * 1.0 + (-1.0) and (1.0 + 2^-52) * (1.0 + 2^-52) - 1.0
-          A(63, 20, 15, 4, 15, 29, 1),   // fmadd. f20, 1+eps, -1.0, 1+eps
-          A(59, 21, 15, 4, 15, 29, 1),   // fmadds. f21, 1+eps, -1.0, 1+eps
-          A(63, 22, 11, 13, 11, 28, 1),  // fmsub. f22, DBL_MAX, FLT_MIN, DBL_MAX
-          A(63, 23, 11, 11, 6, 29, 1),   // fmadd. f23, DBL_MAX, -Inf, DBL_MAX (overflow + Inf)
-          A(63, 24, 3, 7, 1, 31, 1),     // fnmadd. f24, 1.0, QNaN, +0.0
-          A(63, 25, 1, 3, 5, 30, 1),     // fnmsub. f25, +0.0, 1.0, +Inf (0 * Inf -> VXIMZ)
-      },
-      specials, 0));
+  // Isolated overflow, underflow, divide-by-zero, invalid ops, and ClearFIFR (FI=1, FR=1 = 0x60000)
+  add_single("fadd-ox", A(63, 20, 11, 11, 0, 21, 1), 0);          // DBL_MAX + DBL_MAX
+  add_single("fadds-ox", A(59, 20, 12, 12, 0, 21, 1), 0);         // FLT_MAX + FLT_MAX
+  add_single("fdiv-ux", A(63, 20, 9, 16, 0, 18, 1), 0);           // +denorm / 2.0
+  add_single("fdivs-ux", A(59, 20, 14, 16, 0, 18, 1), 0);         // +single_denorm / 2.0
+  add_single("fdiv-zx-pos0", A(63, 20, 3, 1, 0, 18, 1), 0);       // 1.0 / +0.0
+  add_single("fdivs-zx-neg0", A(59, 20, 4, 2, 0, 18, 1), 0);      // -1.0 / -0.0
+  add_single("fdiv-vxzdz", A(63, 20, 1, 1, 0, 18, 1), 0);         // +0.0 / +0.0
+  add_single("fdivs-vxzdz", A(59, 20, 2, 1, 0, 18, 1), 0);        // -0.0 / +0.0
+  add_single("fdiv-vxidi", A(63, 20, 5, 6, 0, 18, 1), 0);         // +Inf / -Inf
+  add_single("fsub-vxisi-pos", A(63, 20, 5, 5, 0, 20, 1), 0);     // +Inf - +Inf
+  add_single("fsubs-vxisi-neg", A(59, 20, 6, 6, 0, 20, 1), 0);    // -Inf - -Inf
+  add_single("fsqrt-vxsqrt", A(63, 20, 0, 4, 0, 22, 1), 0);       // sqrt(-1.0)
+  add_single("fsqrts-vxsqrt", A(59, 20, 0, 4, 0, 22, 1), 0);      // sqrts(-1.0)
+  add_single("fres-zx-pos0", A(59, 20, 0, 1, 0, 24, 1), 0);       // fres(+0.0)
+  add_single("fres-zx-neg0", A(59, 20, 0, 2, 0, 24, 1), 0);       // fres(-0.0)
+  add_single("fres-inf", A(59, 20, 0, 5, 0, 24, 1), 0);           // fres(+Inf)
+  add_single("fres-dblmax", A(59, 20, 0, 11, 0, 24, 1), 0);       // fres(DBL_MAX) -> 0.0
+  add_single("fres-qnan", A(59, 20, 0, 7, 0, 24, 1), 0);          // fres(QNaN)
+  add_single("frsqrte-zx-pos0", A(63, 20, 0, 1, 0, 26, 1), 0);    // frsqrte(+0.0)
+  add_single("frsqrte-zx-neg0", A(63, 20, 0, 2, 0, 26, 1), 0);    // frsqrte(-0.0)
+  add_single("frsqrte-vxsqrt", A(63, 20, 0, 4, 0, 26, 1), 0);     // frsqrte(-1.0)
+  add_single("frsqrte-denorm", A(63, 20, 0, 9, 0, 26, 1), 0);     // frsqrte(+denorm)
+  add_single("frsqrte-inf", A(63, 20, 0, 5, 0, 26, 1), 0);        // frsqrte(+Inf)
+  add_single("frsqrte-qnan", A(63, 20, 0, 7, 0, 26, 1), 0);       // frsqrte(QNaN)
+  add_single("fsqrt-pos0", A(63, 20, 0, 1, 0, 22, 1), 0);         // fsqrt(+0.0)
+  add_single("fsqrt-neg0", A(63, 20, 0, 2, 0, 22, 1), 0);         // fsqrt(-0.0)
+  add_single("fsqrt-inf", A(63, 20, 0, 5, 0, 22, 1), 0);          // fsqrt(+Inf)
+  add_single("fsqrt-denorm", A(63, 20, 0, 9, 0, 22, 1), 0);       // fsqrt(+denorm)
+  add_single("fsqrt-qnan", A(63, 20, 0, 7, 0, 22, 1), 0);         // fsqrt(QNaN)
+  add_single("fsqrts-neg0", A(59, 20, 0, 2, 0, 22, 1), 0);        // fsqrts(-0.0)
+  add_single("fsqrts-denorm", A(59, 20, 0, 14, 0, 22, 1), 0);     // fsqrts(+single_denorm)
 
-  // SNaN / VE=1 preservation (fD untouched when VE=1 and SNaN/invalid occurs)
-  for (u32 ve : {0u, 0x80u})
+  // FMA cancellation, overflow+Inf, VXIMZ, EFT double-rounding tie, and Force25Bit
+  add_single("fmadd-cancel-exact", A(63, 20, 3, 4, 3, 29, 1), 0);       // 1.0 * 1.0 + (-1.0)
+  add_single("fmadd-cancel-eps", A(63, 20, 15, 4, 15, 29, 1), 0);       // (1+2^-52)*(1+2^-52)-1.0
+  add_single("fmsub-dblmax-fltmin", A(63, 20, 11, 13, 11, 28, 1), 0);   // DBL_MAX * FLT_MIN - DBL_MAX
+  add_single("fmadd-ovf-neginf", A(63, 20, 11, 6, 11, 29, 1), 0);       // DBL_MAX * DBL_MAX + (-Inf)
+  add_single("fnmadd-qnan", A(63, 20, 3, 1, 7, 31, 1), 0);              // -(1.0 * QNaN + 0.0)
+  add_single("fnmsub-vximz", A(63, 20, 1, 3, 5, 30, 1), 0);             // -(0.0 * +Inf - 1.0)
+  // fmadds EFT double-rounding tie: (1+2^-23)*1.0 + (2^-24 - 2^-77)
+  add_single("fmadds-eft-tie", A(59, 20, 21, 22, 3, 29, 1), 0,
+             {{21, 0x3ff0000020000000ull}, {22, 0x3e6fffffffffffffull}});
+  // Force25Bit rounding-up (bit 27 == 1) and double-subnormal Force25Bit
+  add_single("fmuls-force25-roundup", A(59, 20, 3, 0, 21, 25, 1), 0, {{21, 0x3ff0000008000000ull}});
+  add_single("fmuls-force25-subnorm", A(59, 20, 3, 0, 21, 25, 1), 0, {{21, 0x0000000008000001ull}});
+  // Distinct-payload NaN precedence: fA vs fB vs fC
+  add_single("fmadd-nan-order-abc", A(63, 20, 7, 18, 19, 29, 1), 0);
+  add_single("fmadd-nan-order-bc", A(63, 20, 3, 18, 19, 29, 1), 0);
+
+  // Exception-enable preservation: VE=1 (0x80), ZE=1 (0x10), OE=1 (0x40), UE=1 (0x20), XE=1 (0x08),
+  // plus preset FI=1, FR=1 (0x60000) and non-zero FPRF (0x4000) to verify ClearFIFR and FPRF preservation.
+  const u32 clear_fif_base = 0x00064000u;
+  add_single("fdiv-ze1", A(63, 20, 3, 1, 0, 18, 1), clear_fif_base | 0x10u, {{20, 0x400921fb54442d18ull}});
+  add_single("fdivs-ze1", A(59, 20, 4, 2, 0, 18, 1), clear_fif_base | 0x10u, {{20, 0x400921fb54442d18ull}});
+  add_single("fres-ze1", A(59, 20, 0, 1, 0, 24, 1), clear_fif_base | 0x10u, {{20, 0x400921fb54442d18ull}});
+  add_single("frsqrte-ze1", A(63, 20, 0, 2, 0, 26, 1), clear_fif_base | 0x10u, {{20, 0x400921fb54442d18ull}});
+  add_single("fadd-oe1", A(63, 20, 11, 11, 0, 21, 1), 0x40u);
+  add_single("fdiv-ue1", A(63, 20, 9, 16, 0, 18, 1), 0x20u);
+  add_single("fadd-xe1", A(63, 20, 15, 3, 0, 21, 1), 0x08u);
+
+  for (const Op& op : OPS)
   {
-    std::vector<u32> stream;
-    for (const Op& op : OPS)
+    for (u32 ve : {0u, 0x80u})
     {
-      // Distinct fD (20) vs SNaN input (8)
-      stream.push_back(A(op.opcd, 20, 8, 8, 8, op.xo, 1));
-      // Aliased fD == fA/fB/fC (8)
-      stream.push_back(A(op.opcd, 21, 7, 8, 3, op.xo, 0));
+      const u32 fpscr = clear_fif_base | ve;
+      // Distinct fD (f20 = sentinel pi) with SNaN on active operand(s)
+      const u32 fa = (op.args == ArgKind::B) ? 0 : 8;
+      const u32 fb = (op.args == ArgKind::AC) ? 0 : 8;
+      const u32 fc = (op.args == ArgKind::AC || op.args == ArgKind::ABC) ? 8 : 0;
+      add_single(std::string(op.name) + "-snan-distinct-ve" + std::to_string(ve != 0),
+                 EmitOp(op, 20, fa, fb, fc, 1), fpscr, {{20, 0x400921fb54442d18ull}});
+      // Aliased fD == f8 (SNaN)
+      add_single(std::string(op.name) + "-snan-alias-ve" + std::to_string(ve != 0),
+                 EmitOp(op, 8, (op.args == ArgKind::B) ? 0 : 8, (op.args == ArgKind::AC) ? 0 : 8,
+                        (op.args == ArgKind::AC || op.args == ArgKind::ABC) ? 3 : 0, 0),
+                 fpscr);
+      if (op.args == ArgKind::AC)
+      {
+        add_single(std::string(op.name) + "-snan-fc-alias-ve" + std::to_string(ve != 0),
+                   EmitOp(op, 8, 3, 0, 8, 0), fpscr);
+      }
     }
-    auto fprs = specials;
-    fprs.push_back({20, 0x400921fb54442d18ull});  // sentinel pi in f20
-    fprs.push_back({21, 0x4005bf0a8b145769ull});  // sentinel e in f21
-    cases.push_back(MakeCase("fparith-snan-ve" + std::to_string(ve != 0 ? 1 : 0), std::move(stream),
-                             std::move(fprs), ve));
   }
 
   return cases;
