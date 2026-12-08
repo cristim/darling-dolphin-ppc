@@ -31,9 +31,12 @@ struct Case
   std::string name;  // for the report; empty for a random stream
   std::vector<u32> stream;
   std::vector<std::pair<u32, u32>> gprs;  // register number, value
+  std::vector<std::pair<u32, u64>> fprs;  // register number, raw IEEE-754 bits
   bool preset_xer = false;
   u32 xer_ca = 0;
   u32 xer_so_ov = 0;
+  bool preset_fpscr = false;
+  u32 fpscr = 0;
 };
 
 using Generator = std::vector<u32> (*)(std::mt19937_64& rng, u32 length, const GenOptions& options);
@@ -51,3 +54,4 @@ extern const Group INT_GROUP;  // G1: integer ALU, compare, XER, rotate and shif
 extern const Group BRANCH_GROUP;  // G2: branches, CR logical operations, mfcr, mtcrf, mcrf, mcrxr
 extern const Group LOAD_STORE_GROUP;  // G3: loads, stores, lmw, stmw, dcbz and the fences
 extern const Group SYSREG_GROUP;  // G4: system registers, trap instructions and privileged ops
+extern const Group FP_GROUP;  // G5: scalar FP loads/stores, moves, compares, conversions, FPSCR
