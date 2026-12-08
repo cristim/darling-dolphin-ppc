@@ -17,12 +17,14 @@ struct Jit64OpTemplate
   Jit64::Instruction fn;
 };
 
-constexpr std::array<Jit64OpTemplate, 25> s_primary_table{{
+constexpr std::array<Jit64OpTemplate, 27> s_primary_table{{
     {19, &Jit64::DynaRunTable19},  // RunTable19
     {31, &Jit64::DynaRunTable31},  // RunTable31
     {59, &Jit64::DynaRunTable59},  // RunTable59
     {63, &Jit64::DynaRunTable63},  // RunTable63
-    {17, &Jit64::sc},  // sc
+    {16, &Jit64::bcx},             // bcx
+    {18, &Jit64::bx},              // bx
+    {17, &Jit64::sc},              // sc
 
     {7, &Jit64::mulli},     // mulli
     {8, &Jit64::subfic},    // subfic
@@ -49,8 +51,10 @@ constexpr std::array<Jit64OpTemplate, 25> s_primary_table{{
     {36, &Jit64::stX},   // stw
 }};
 
-constexpr std::array<Jit64OpTemplate, 9> s_table19{{
-    {257, &Jit64::crXXX},  // crand
+constexpr std::array<Jit64OpTemplate, 11> s_table19{{
+    {528, &Jit64::bcctrx},  // bcctrx
+    {16, &Jit64::bclrx},    // bclrx
+    {257, &Jit64::crXXX},   // crand
     {129, &Jit64::crXXX},  // crandc
     {289, &Jit64::crXXX},  // creqv
     {225, &Jit64::crXXX},  // crnand
@@ -234,8 +238,11 @@ void Jit64::CompileInstruction(PPCAnalyst::CodeOp& op)
              "A privileged instruction must run in the interpreter");
   ASSERT_MSG(DYNA_REC, op.inst.OPCD != 17 || !m_fell_back, "sc must not run in the interpreter");
   // The analyzer ends the block at such an op and the closing exit is written only for a broken
-  // block, so a native row has to write its own exit (sc does)
-  ASSERT_MSG(DYNA_REC, !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17,
+  // block, so a native row has to write its own exit (sc does). A branch writes its exits too, or
+  // the analyzer carried the block on past it (a followed or a conditional branch).
+  ASSERT_MSG(DYNA_REC,
+             !(op.opinfo->flags & FL_ENDBLOCK) || m_fell_back || op.inst.OPCD == 17 ||
+                 op.opinfo->type == ::OpType::Branch,
              "A native op that ends the block must write its own exit");
 
   PPCTables::CountInstructionCompile(op.opinfo, js.compilerPC);
