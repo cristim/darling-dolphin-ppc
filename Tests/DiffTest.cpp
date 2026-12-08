@@ -410,7 +410,8 @@ std::vector<u32> GeneratePlaceholder(std::mt19937_64& rng, u32 length, const Gen
 }
 
 const Group PLACEHOLDER_GROUP = {"placeholder", GeneratePlaceholder, nullptr, true};
-const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP, &BRANCH_GROUP, &LOAD_STORE_GROUP};
+const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP, &BRANCH_GROUP, &LOAD_STORE_GROUP,
+                                 &SYSREG_GROUP};
 constexpr const char* DEFAULT_GROUP = "int";
 
 const Group* FindGroup(const std::string& name)

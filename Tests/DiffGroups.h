@@ -50,3 +50,4 @@ struct Group
 extern const Group INT_GROUP;  // G1: integer ALU, compare, XER, rotate and shift
 extern const Group BRANCH_GROUP;  // G2: branches, CR logical operations, mfcr, mtcrf, mcrf, mcrxr
 extern const Group LOAD_STORE_GROUP;  // G3: loads, stores, lmw, stmw, dcbz and the fences
+extern const Group SYSREG_GROUP;  // G4: system registers, trap instructions and privileged ops
