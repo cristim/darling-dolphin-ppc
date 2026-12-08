@@ -208,7 +208,9 @@ constexpr std::array<GekkoOPTemplate, 107> s_table31{{
     {20, "lwarx", OpType::Load, 1, FL_OUT_D | FL_IN_A0B | FL_SET_CR0 | FL_LOADSTORE},
 
     // load string (Inst these)
-    {533, "lswx", OpType::Load, 1, FL_IN_A0B | FL_OUT_D | FL_LOADSTORE},
+    // The count is in XER, so the registers it writes are not known: it ends the block, and writes
+    // none that the analysis counts on (it leaves rD alone for a count of 0)
+    {533, "lswx", OpType::Load, 1, FL_IN_A0B | FL_LOADSTORE | FL_ENDBLOCK},
     {597, "lswi", OpType::Load, 1, FL_IN_A0 | FL_OUT_D | FL_LOADSTORE},
 
     // store word

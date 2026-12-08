@@ -409,6 +409,30 @@ void JitArm64::stX(UGeckoInstruction inst)
   SafeStoreFromReg(update ? a : (a ? a : -1), s, regOffset, flags, offset, update);
 }
 
+// lmw and stmw raise an alignment exception, and move nothing, when the address in addr_reg is not a
+// multiple of 4. The state is flushed in the far code that leaves the block, so the registers the
+// instruction has not touched yet are in ppcState.
+void JitArm64::ExitIfMisalignedMultiple(ARM64Reg addr_reg)
+{
+  TST(addr_reg, LogicalImm(3, GPRSize::B32));
+  FixupBranch aligned = B(CC_EQ);
+  FixupBranch handle_exception = B();
+  SwitchToFarCode();
+  SetJumpTarget(handle_exception);
+
+  constexpr ARM64Reg temp_reg = ARM64Reg::W30;
+  STR(IndexType::Unsigned, addr_reg, PPC_REG, PPCSTATE_OFF_SPR(SPR_DAR));
+  LDR(IndexType::Unsigned, temp_reg, PPC_REG, PPCSTATE_OFF(Exceptions));
+  ORR(temp_reg, temp_reg, LogicalImm(EXCEPTION_ALIGNMENT, GPRSize::B32));
+  STR(IndexType::Unsigned, temp_reg, PPC_REG, PPCSTATE_OFF(Exceptions));
+  gpr.Flush(FlushMode::MaintainState, temp_reg);
+  fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
+  WriteExceptionExit(js.compilerPC);
+
+  SwitchToNearCode();
+  SetJumpTarget(aligned);
+}
+
 void JitArm64::lmw(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -429,10 +453,10 @@ void JitArm64::lmw(UGeckoInstruction inst)
     MOVI2R(addr_reg, offset);
   else if (gpr.IsImm(a))
     MOVI2R(addr_reg, gpr.GetImm(a) + offset);
-  else if (a < d && offset + (31 - d) * 4 < 0x1000)
-    a_is_addr_base_reg = true;
   else
     ADDI2R(addr_reg, gpr.R(a), offset, addr_reg);
+  a_is_addr_base_reg = a && !gpr.IsImm(a) && a < d && offset + (31 - d) * 4 < 0x1000;
+  ExitIfMisalignedMultiple(addr_reg);
 
   Arm64RegCache::ScopedARM64Reg addr_base_reg;
   if (!a_is_addr_base_reg)
@@ -534,10 +558,10 @@ void JitArm64::stmw(UGeckoInstruction inst)
     MOVI2R(addr_reg, offset);
   else if (gpr.IsImm(a))
     MOVI2R(addr_reg, gpr.GetImm(a) + offset);
-  else if (offset + (31 - s) * 4 < 0x1000)
-    a_is_addr_base_reg = true;
   else
     ADDI2R(addr_reg, gpr.R(a), offset, addr_reg);
+  a_is_addr_base_reg = a && !gpr.IsImm(a) && offset + (31 - s) * 4 < 0x1000;
+  ExitIfMisalignedMultiple(addr_reg);
 
   Arm64GPRCache::ScopedARM64Reg addr_base_reg;
   if (!a_is_addr_base_reg)
@@ -687,8 +711,11 @@ void JitArm64::dcbz(UGeckoInstruction inst)
     SetJumpTarget(end_dcbz_hack);
 }
 
-void JitArm64::eieio(UGeckoInstruction inst)
+// sync, lwsync and eieio are all the interpreter's full fence
+void JitArm64::sync(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreOff);
+
+  DMB(BarrierType::ISH);
 }

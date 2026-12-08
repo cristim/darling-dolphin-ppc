@@ -7,6 +7,7 @@
 
 #include <csignal>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string_view>
@@ -230,6 +231,39 @@ void TestFirstWordUnmapped()
   CHECK_EQ(analysis->block.m_memory_exception, true);
 }
 
+// The registers that lswi and stswi move: from RD or RS on, wrapping from r31 to r0, as many as NB
+// bytes need. stswx may read them all, and lswx, which may write any, ends its block.
+void TestStringInstructionRegisters()
+{
+  GuestMemory memory;
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
+  constexpr u32 START = 0x100;
+  constexpr u32 BLR = 0x4e800020;
+  const auto string_op = [](u32 xo, u32 rt, u32 nb) {
+    return 31u << 26 | rt << 21 | 3u << 16 | nb << 11 | xo << 1;
+  };
+  const u32 words[] = {string_op(597, 30, 7), string_op(597, 30, 9), string_op(597, 5, 0),
+                       string_op(725, 31, 5), string_op(661, 10, 4), BLR};
+  for (u32 i = 0; i < std::size(words); i++)
+    mmu.Write<u32>(words[i], START + 4 * i);
+
+  const auto analysis = Analyze(mmu, START);
+  CHECK_EQ(analysis->block.m_num_instructions, u32(std::size(words)));
+  CHECK_EQ(analysis->code[0].regsOut == (BitSet32{30, 31}), true);  // 7 bytes: 2 registers
+  CHECK_EQ(analysis->code[1].regsOut == (BitSet32{30, 31, 0}), true);  // 9 bytes: 3 registers
+  CHECK_EQ(analysis->code[2].regsOut == BitSet32(0xff << 5), true);  // NB = 0 is 32 bytes
+  CHECK_EQ(analysis->code[3].regsIn == (BitSet32{31, 0, 3}), true);  // 5 bytes from r31, rA r3
+  CHECK_EQ(analysis->code[4].regsIn == BitSet32(0xffffffffu), true);
+
+  // lswx writes registers the analysis cannot name, and the block ends after it
+  mmu.Write<u32>(string_op(533, 10, 4), START);
+  mmu.Write<u32>(addi(3, 3, 1), START + 4);
+  const auto lswx = Analyze(mmu, START);
+  CHECK_EQ(lswx->block.m_num_instructions, 1u);
+  CHECK_EQ(lswx->code[0].regsOut == BitSet32{}, true);
+}
+
 constexpr u32 MCRXR_CR5 = 31u << 26 | 5u << 23 | 512u << 1;
 
 // Moving compares next to their branch (Jit64's branch merging) keeps the order of a compare and an
@@ -357,6 +391,7 @@ int main()
   TestBlockEndsBeforeUnmappedPage();
   TestBranchesIntoUnmappedPage();
   TestFirstWordUnmapped();
+  TestStringInstructionRegisters();
   TestCompareStaysAfterMcrxr();
   if (s_failures != 0)
   {

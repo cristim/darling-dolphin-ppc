@@ -330,6 +330,20 @@ void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
       code->regsIn[iReg] = true;
     }
   }
+  else if (code->inst.OPCD == 31)
+  {
+    // lswi and stswi move NB bytes (0 is 32), through the registers from RD (RS) on, wrapping from
+    // r31 to r0. stswx reads as many as XER says, so it may read all of them. lswx, which may write
+    // any, ends the block (PPCTables).
+    const u32 xo = code->inst.SUBOP10;
+    if (xo == 597 || xo == 725 || xo == 661)
+    {
+      const u32 bytes = xo == 661 ? 128 : code->inst.NB == 0 ? 32 : code->inst.NB;
+      BitSet32& regs = xo == 597 ? code->regsOut : code->regsIn;
+      for (u32 i = 0; i < (bytes + 3) / 4; ++i)
+        regs[(code->inst.RD + i) & 31] = true;
+    }
+  }
 
   code->fregOut = -1;
   if (opinfo->flags & FL_OUT_FLOAT_D)

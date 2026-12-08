@@ -13,8 +13,12 @@
 
 #include "Common/CommonTypes.h"
 
-// Where DiffTest puts the first instruction of a stream
-constexpr u32 CODE_ADDRESS = 0x10001000;
+// Guest memory: a 64 KiB window at a fixed low address, the code of a stream at its second page and
+// the data a stream may use from its fifth. Anything outside the window faults.
+constexpr u32 WINDOW_ADDRESS = 0x10000000;
+constexpr u32 WINDOW_SIZE = 0x10000;
+constexpr u32 CODE_ADDRESS = WINDOW_ADDRESS + 0x1000;
+constexpr u32 DATA_ADDRESS = WINDOW_ADDRESS + 0x4000;
 
 struct GenOptions
 {
@@ -45,3 +49,4 @@ struct Group
 
 extern const Group INT_GROUP;  // G1: integer ALU, compare, XER, rotate and shift
 extern const Group BRANCH_GROUP;  // G2: branches, CR logical operations, mfcr, mtcrf, mcrf, mcrxr
+extern const Group LOAD_STORE_GROUP;  // G3: loads, stores, lmw, stmw, dcbz and the fences
