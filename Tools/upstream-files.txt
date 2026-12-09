@@ -64,7 +64,6 @@ Source/Core/Core/PowerPC/ConditionRegister.h 82d078ee1aa40bba4c24050242f95c34976
 Source/Core/Core/PowerPC/CPUCoreBase.h 029e3927beaa73e2c563be146a4dcca312c78e59
 Source/Core/Core/PowerPC/Gekko.h c90bb26a1a979c6babb8d59795cbf698751108b1
 Source/Core/Core/PowerPC/Interpreter/ExceptionUtils.h fd19c0dae67ec8a5550b19ff023c258193a7f900
-Source/Core/Core/PowerPC/Jit64/Jit_FloatingPoint.cpp 86f9e4917877a644123558f58a46a136b8d68838
 Source/Core/Core/PowerPC/Jit64/RegCache/FPURegCache.cpp b89bf31a32e09a01419c693157cfe09430e22eb1
 Source/Core/Core/PowerPC/Jit64/RegCache/FPURegCache.h 1aa0c0a1a745f1030f157aa94a396be683b817d0
 Source/Core/Core/PowerPC/Jit64/RegCache/GPRRegCache.cpp 88d4b6163fdf7374f88c32a8207c0b3fc267424f

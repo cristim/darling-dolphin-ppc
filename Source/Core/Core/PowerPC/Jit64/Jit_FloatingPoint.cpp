@@ -10,10 +10,9 @@
 #include "Common/Assert.h"
 #include "Common/CPUDetect.h"
 #include "Common/CommonTypes.h"
-#include "Common/Config/Config.h"
+#include "Common/MsgHandler.h"
 #include "Common/SmallVector.h"
 #include "Common/x64Emitter.h"
-#include "Core/Config/SessionSettings.h"
 #include "Core/PowerPC/Jit64/RegCache/JitRegCache.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -366,7 +365,7 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
   // There is one circumstance where the software FMA path does get used: when an input recording
   // is created on a CPU that has FMA instructions and then gets played back on a CPU that doesn't.
   // (Or if the user just really wants to override the setting and knows how to do so.)
-  const bool use_fma = Config::Get(Config::SESSION_USE_FMA);
+  const bool use_fma = m_use_fma;
   const bool software_fma = use_fma && !cpu_info.bFMA;
 
   const int a = inst.FA;
@@ -755,7 +754,7 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
       else
         avx_op(&XEmitter::VSUBPD, &XEmitter::SUBPD, XMM2, R(XMM2), Rb);
 
-      CALL(GetAsmRoutines()->ps_madd_eft);
+      ASSERT_MSG(DYNA_REC, false, "ps_madd_eft is not supported");
     }
     else
     {

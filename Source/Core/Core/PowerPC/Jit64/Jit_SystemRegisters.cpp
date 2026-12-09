@@ -552,18 +552,9 @@ void Jit64::mcrfs(UGeckoInstruction inst)
   // Only clear exception bits (but not FEX/VX).
   mask &= FPSCR_FX | FPSCR_ANY_X;
 
-  RCX64Reg scratch_guard;
-  X64Reg scratch;
-  if (mask != 0)
-  {
-    scratch_guard = gpr.Scratch();
-    RegCache::Realize(scratch_guard);
-    scratch = scratch_guard;
-  }
-  else
-  {
-    scratch = RSCRATCH;
-  }
+  RCX64Reg scratch_guard = gpr.Scratch();
+  RegCache::Realize(scratch_guard);
+  X64Reg scratch = scratch_guard;
 
   if (cpu_info.bBMI1)
   {
@@ -574,8 +565,7 @@ void Jit64::mcrfs(UGeckoInstruction inst)
   else
   {
     MOV(32, R(RSCRATCH2), PPCSTATE(fpscr));
-    if (mask != 0)
-      MOV(32, R(RSCRATCH), R(RSCRATCH2));
+    MOV(32, R(RSCRATCH), R(RSCRATCH2));
 
     SHR(32, R(RSCRATCH2), Imm8(shift));
     AND(32, R(RSCRATCH2), Imm32(0xF));
@@ -586,11 +576,9 @@ void Jit64::mcrfs(UGeckoInstruction inst)
   MOV(64, CROffset(inst.CRFD), R(scratch));
 
   if (mask != 0)
-  {
     AND(32, R(RSCRATCH), Imm32(~mask));
-    UpdateFPExceptionSummary(RSCRATCH, RSCRATCH2, scratch);
-    MOV(32, PPCSTATE(fpscr), R(RSCRATCH));
-  }
+  UpdateFPExceptionSummary(RSCRATCH, RSCRATCH2, scratch);
+  MOV(32, PPCSTATE(fpscr), R(RSCRATCH));
 }
 
 void Jit64::mffsx(UGeckoInstruction inst)
@@ -632,30 +620,19 @@ void Jit64::mtfsb0x(UGeckoInstruction inst)
   const u32 mask = 0x80000000 >> inst.CRBD;
   const u32 inverted_mask = ~mask;
 
-  if (mask == FPSCR_FEX || mask == FPSCR_VX)
-    return;
-
-  if (inst.CRBD < 29 && (mask & (FPSCR_ANY_X | FPSCR_ANY_E)) == 0)
-  {
-    AND(32, PPCSTATE(fpscr), Imm32(inverted_mask));
-  }
-  else
-  {
-    MOV(32, R(RSCRATCH), PPCSTATE(fpscr));
+  MOV(32, R(RSCRATCH), PPCSTATE(fpscr));
+  if (mask != FPSCR_FEX && mask != FPSCR_VX)
     AND(32, R(RSCRATCH), Imm32(inverted_mask));
 
-    if ((mask & (FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
-    {
-      RCX64Reg scratch = gpr.Scratch();
-      RegCache::Realize(scratch);
-
-      UpdateFPExceptionSummary(RSCRATCH, RSCRATCH2, scratch);
-    }
-
-    MOV(32, PPCSTATE(fpscr), R(RSCRATCH));
-    if (inst.CRBD >= 29)
-      UpdateMXCSR();
+  {
+    RCX64Reg scratch = gpr.Scratch();
+    RegCache::Realize(scratch);
+    UpdateFPExceptionSummary(RSCRATCH, RSCRATCH2, scratch);
   }
+
+  MOV(32, PPCSTATE(fpscr), R(RSCRATCH));
+  if (inst.CRBD >= 29)
+    UpdateMXCSR();
 }
 
 void Jit64::mtfsb1x(UGeckoInstruction inst)
@@ -667,27 +644,25 @@ void Jit64::mtfsb1x(UGeckoInstruction inst)
 
   const u32 mask = 0x80000000 >> inst.CRBD;
 
-  if (mask == FPSCR_FEX || mask == FPSCR_VX)
-    return;
-
   MOV(32, R(RSCRATCH), PPCSTATE(fpscr));
-  if ((mask & FPSCR_ANY_X) != 0)
+  if (mask != FPSCR_FEX && mask != FPSCR_VX && (mask & UReg_FPSCR::mask))
   {
-    BTS(32, R(RSCRATCH), Imm32(31 - inst.CRBD));
-    FixupBranch dont_set_fx = J_CC(CC_C);
-    OR(32, R(RSCRATCH), Imm32(1u << 31));
-    SetJumpTarget(dont_set_fx);
-  }
-  else
-  {
-    OR(32, R(RSCRATCH), Imm32(mask));
+    if ((mask & FPSCR_ANY_X) != 0)
+    {
+      BTS(32, R(RSCRATCH), Imm8(31 - inst.CRBD));
+      FixupBranch dont_set_fx = J_CC(CC_C);
+      OR(32, R(RSCRATCH), Imm32(1u << 31));
+      SetJumpTarget(dont_set_fx);
+    }
+    else
+    {
+      OR(32, R(RSCRATCH), Imm32(mask));
+    }
   }
 
-  if ((mask & (FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
   {
     RCX64Reg scratch = gpr.Scratch();
     RegCache::Realize(scratch);
-
     UpdateFPExceptionSummary(RSCRATCH, RSCRATCH2, scratch);
   }
 
@@ -705,18 +680,16 @@ void Jit64::mtfsfix(UGeckoInstruction inst)
 
   u8 imm = (inst.hex >> (31 - 19)) & 0xF;
   u32 mask = 0xF0000000 >> (4 * inst.CRFD);
-  u32 or_mask = imm << (28 - 4 * inst.CRFD);
+  u32 or_mask = (imm << (28 - 4 * inst.CRFD)) & UReg_FPSCR::mask;
   u32 and_mask = ~mask;
 
   MOV(32, R(RSCRATCH), PPCSTATE(fpscr));
   AND(32, R(RSCRATCH), Imm32(and_mask));
   OR(32, R(RSCRATCH), Imm32(or_mask));
 
-  if ((mask & (FPSCR_FEX | FPSCR_VX | FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
   {
     RCX64Reg scratch = gpr.Scratch();
     RegCache::Realize(scratch);
-
     UpdateFPExceptionSummary(RSCRATCH, RSCRATCH2, scratch);
   }
 
@@ -740,16 +713,19 @@ void Jit64::mtfsfx(UGeckoInstruction inst)
     if (inst.FM & (1 << i))
       mask |= 0xF << (4 * i);
   }
+  mask &= UReg_FPSCR::mask;
 
   int b = inst.FB;
 
-  RCOpArg Rb = fpr.Use(b, RCMode::Read);
-  RegCache::Realize(Rb);
+  {
+    RCOpArg Rb = fpr.Use(b, RCMode::Read);
+    RegCache::Realize(Rb);
 
-  if (Rb.IsSimpleReg())
-    MOVQ_xmm(R(RSCRATCH), Rb.GetSimpleReg());
-  else
-    MOV(32, R(RSCRATCH), Rb);
+    if (Rb.IsSimpleReg())
+      MOVQ_xmm(R(RSCRATCH), Rb.GetSimpleReg());
+    else
+      MOV(32, R(RSCRATCH), Rb);
+  }
 
   if (mask != 0xFFFFFFFF)
   {
@@ -759,11 +735,9 @@ void Jit64::mtfsfx(UGeckoInstruction inst)
     OR(32, R(RSCRATCH), R(RSCRATCH2));
   }
 
-  if ((mask & (FPSCR_FEX | FPSCR_VX | FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
   {
     RCX64Reg scratch = gpr.Scratch();
     RegCache::Realize(scratch);
-
     UpdateFPExceptionSummary(RSCRATCH, RSCRATCH2, scratch);
   }
 

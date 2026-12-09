@@ -15,59 +15,52 @@ using namespace Gen;
 // common,
 // and pshufb could help a lot.
 
+void Jit64::EmitAlignedFPEA(int a, int b, s32 imm, bool indexed)
+{
+  {
+    RCOpArg Ra = a ? gpr.Use(a, RCMode::Read) : RCOpArg::Imm32(0);
+    if (indexed)
+    {
+      RCOpArg Rb = gpr.Use(b, RCMode::Read);
+      RegCache::Realize(Ra, Rb);
+      MOV_sum(32, RSCRATCH2, Ra, Rb);
+    }
+    else
+    {
+      RegCache::Realize(Ra);
+      MOV_sum(32, RSCRATCH2, Ra, Imm32(static_cast<u32>(imm)));
+    }
+  }
+  ExitIfMisalignedMultiple(RSCRATCH2);
+}
+
 void Jit64::lfXXX(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreFloatingOff);
   bool indexed = inst.OPCD == 31;
-  bool update = indexed ? !!(inst.SUBOP10 & 0x20) : !!(inst.OPCD & 1);
+  bool update_form = indexed ? !!(inst.SUBOP10 & 0x20) : !!(inst.OPCD & 1);
+  bool update = update_form && (indexed || (inst.SIMM_16 != 0));
   bool single = indexed ? !(inst.SUBOP10 & 0x40) : !(inst.OPCD & 2);
-  update &= indexed || (inst.SIMM_16 != 0);
 
   int d = inst.RD;
   int a = inst.RA;
   int b = inst.RB;
 
-  FALLBACK_IF(!indexed && !a);
+  FALLBACK_IF(update_form && !a);
 
-  s32 offset = 0;
-  RCOpArg addr = gpr.Bind(a, update ? RCMode::ReadWrite : RCMode::Read);
-  RegCache::Realize(addr);
+  EmitAlignedFPEA(a, b, inst.SIMM_16, indexed);
 
-  if (update && jo.memcheck)
-  {
-    MOV(32, R(RSCRATCH2), addr);
-    addr = RCOpArg::R(RSCRATCH2);
-  }
-  if (indexed)
-  {
-    RCOpArg Rb = gpr.Use(b, RCMode::Read);
-    RegCache::Realize(Rb);
-    if (update)
-    {
-      ADD(32, addr, Rb);
-    }
-    else
-    {
-      MOV_sum(32, RSCRATCH2, a ? addr.Location() : Imm32(0), Rb);
-      addr = RCOpArg::R(RSCRATCH2);
-    }
-  }
-  else
-  {
-    if (update)
-      ADD(32, addr, Imm32((s32)(s16)inst.SIMM_16));
-    else
-      offset = (s16)inst.SIMM_16;
-  }
-
+  RCX64Reg Ra_update;
+  if (update)
+    Ra_update = jo.memcheck ? gpr.RevertableBind(a, RCMode::Write) : gpr.Bind(a, RCMode::Write);
   RCMode Rd_mode = !single ? RCMode::ReadWrite : RCMode::Write;
   RCX64Reg Rd = jo.memcheck && single ? fpr.RevertableBind(d, Rd_mode) : fpr.Bind(d, Rd_mode);
-  RegCache::Realize(Rd);
+  RegCache::Realize(Ra_update, Rd);
   BitSet32 registersInUse = CallerSavedRegistersInUse();
-  if (update && jo.memcheck)
+  if (update)
     registersInUse[RSCRATCH2] = true;
-  SafeLoadToReg(RSCRATCH, addr, single ? 32 : 64, offset, registersInUse, false);
+  SafeLoadToReg(RSCRATCH, R(RSCRATCH2), single ? 32 : 64, 0, registersInUse, false);
 
   if (single)
   {
@@ -78,12 +71,8 @@ void Jit64::lfXXX(UGeckoInstruction inst)
     MOVQ_xmm(XMM0, R(RSCRATCH));
     MOVSD(Rd, R(XMM0));
   }
-  if (update && jo.memcheck)
-  {
-    RCX64Reg Ra = gpr.Bind(a, RCMode::Write);
-    RegCache::Realize(Ra);
-    MOV(32, Ra, addr);
-  }
+  if (update)
+    MOV(32, Ra_update, R(RSCRATCH2));
 }
 
 void Jit64::stfXXX(UGeckoInstruction inst)
@@ -91,9 +80,9 @@ void Jit64::stfXXX(UGeckoInstruction inst)
   INSTRUCTION_START
   JITDISABLE(bJITLoadStoreFloatingOff);
   bool indexed = inst.OPCD == 31;
-  bool update = indexed ? !!(inst.SUBOP10 & 0x20) : !!(inst.OPCD & 1);
+  bool update_form = indexed ? !!(inst.SUBOP10 & 0x20) : !!(inst.OPCD & 1);
+  bool update = update_form && (indexed || (inst.SIMM_16 != 0));
   bool single = indexed ? !(inst.SUBOP10 & 0x40) : !(inst.OPCD & 2);
-  update &= indexed || (inst.SIMM_16 != 0);
 
   int s = inst.RS;
   int a = inst.RA;
@@ -101,24 +90,14 @@ void Jit64::stfXXX(UGeckoInstruction inst)
   s32 imm = (s16)inst.SIMM_16;
   int accessSize = single ? 32 : 64;
 
-  FALLBACK_IF(update && jo.memcheck && indexed && a == b);
+  FALLBACK_IF(update_form && !a);
 
   if (single)
   {
-    if (js.fpr_is_store_safe[s] && js.op->fprIsSingle[s])
-    {
-      RCOpArg Rs = fpr.Use(s, RCMode::Read);
-      RegCache::Realize(Rs);
-      CVTSD2SS(XMM0, Rs);
-      MOVD_xmm(R(RSCRATCH), XMM0);
-    }
-    else
-    {
-      RCX64Reg Rs = fpr.Bind(s, RCMode::Read);
-      RegCache::Realize(Rs);
-      MOVAPD(XMM0, Rs);
-      CALL(asm_routines.cdts);
-    }
+    RCX64Reg Rs = fpr.Bind(s, RCMode::Read);
+    RegCache::Realize(Rs);
+    MOVAPD(XMM0, Rs);
+    CALL(asm_routines.cdts);
   }
   else
   {
@@ -130,49 +109,13 @@ void Jit64::stfXXX(UGeckoInstruction inst)
       MOV(64, R(RSCRATCH), Rs);
   }
 
-  if (!indexed && (!a || gpr.IsImm(a)))
-  {
-    u32 addr = (a ? gpr.Imm32(a) : 0) + imm;
-    bool exception =
-        WriteToConstAddress(accessSize, R(RSCRATCH), addr, CallerSavedRegistersInUse());
+  EmitAlignedFPEA(a, b, imm, indexed);
 
-    if (update)
-    {
-      if (!jo.memcheck || !exception)
-      {
-        gpr.SetImmediate32(a, addr);
-      }
-      else
-      {
-        RCOpArg Ra = gpr.RevertableBind(a, RCMode::Write);
-        RegCache::Realize(Ra);
-        MemoryExceptionCheck();
-        MOV(32, Ra, Imm32(addr));
-      }
-    }
-    return;
-  }
-
-  s32 offset = 0;
-  RCOpArg Ra = update ? gpr.Bind(a, RCMode::ReadWrite) : gpr.Use(a, RCMode::Read);
-  RegCache::Realize(Ra);
-  if (indexed)
+  RCX64Reg Ra_update;
+  if (update)
   {
-    RCOpArg Rb = gpr.Use(b, RCMode::Read);
-    RegCache::Realize(Rb);
-    MOV_sum(32, RSCRATCH2, a ? Ra.Location() : Imm32(0), Rb);
-  }
-  else
-  {
-    if (update)
-    {
-      MOV_sum(32, RSCRATCH2, Ra, Imm32(imm));
-    }
-    else
-    {
-      offset = imm;
-      MOV(32, R(RSCRATCH2), Ra);
-    }
+    Ra_update = jo.memcheck ? gpr.RevertableBind(a, RCMode::Write) : gpr.Bind(a, RCMode::Write);
+    RegCache::Realize(Ra_update);
   }
 
   BitSet32 registersInUse = CallerSavedRegistersInUse();
@@ -180,10 +123,10 @@ void Jit64::stfXXX(UGeckoInstruction inst)
   if (update)
     registersInUse[RSCRATCH2] = true;
 
-  SafeWriteRegToReg(RSCRATCH, RSCRATCH2, accessSize, offset, registersInUse);
+  SafeWriteRegToReg(RSCRATCH, RSCRATCH2, accessSize, 0, registersInUse);
 
   if (update)
-    MOV(32, Ra, R(RSCRATCH2));
+    MOV(32, Ra_update, R(RSCRATCH2));
 }
 
 // This one is a little bit weird; it stores the low 32 bits of a double without converting it
@@ -196,16 +139,15 @@ void Jit64::stfiwx(UGeckoInstruction inst)
   int a = inst.RA;
   int b = inst.RB;
 
-  RCOpArg Ra = a ? gpr.Use(a, RCMode::Read) : RCOpArg::Imm32(0);
-  RCOpArg Rb = gpr.Use(b, RCMode::Read);
-  RCOpArg Rs = fpr.Use(s, RCMode::Read);
-  RegCache::Realize(Ra, Rb, Rs);
+  EmitAlignedFPEA(a, b, 0, true);
 
-  MOV_sum(32, RSCRATCH2, Ra, Rb);
-
-  if (Rs.IsSimpleReg())
-    MOVD_xmm(R(RSCRATCH), Rs.GetSimpleReg());
-  else
-    MOV(32, R(RSCRATCH), Rs);
+  {
+    RCOpArg Rs = fpr.Use(s, RCMode::Read);
+    RegCache::Realize(Rs);
+    if (Rs.IsSimpleReg())
+      MOVD_xmm(R(RSCRATCH), Rs.GetSimpleReg());
+    else
+      MOV(32, R(RSCRATCH), Rs);
+  }
   SafeWriteRegToReg(RSCRATCH, RSCRATCH2, 32, 0, CallerSavedRegistersInUse());
 }
