@@ -380,6 +380,52 @@ void TestTableFlags()
   CHECK_EQ(std::string_view(Info(UGeckoInstruction{59u << PRIMARY_SHIFT | 22 << 1}).opname),
            std::string_view("fsqrtsx"));
 }
+
+void TestIsyncConditionalContinue()
+{
+  GuestMemory memory;
+  FaultHandler handler;
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
+  constexpr u32 START = 0x100;
+
+  mmu.Write<u32>(cmpwi(0, 3, 0), START);
+  mmu.Write<u32>(isync(), START + 4);
+  mmu.Write<u32>(addi(3, 3, 1), START + 8);
+  mmu.Write<u32>(bc(BEQ_BO, CR0_EQ, 8), START + 12);
+  mmu.Write<u32>(BLR, START + 16);
+
+  // With OPTION_CONDITIONAL_CONTINUE: isync continues inline and blocks reordering across it.
+  const auto cont = Analyze(mmu, START, true);
+  CHECK_EQ(cont->block.m_num_instructions, 5u);
+  CHECK_EQ(cont->block.m_broken, false);
+  CHECK_EQ(cont->code[0].inst.hex, cmpwi(0, 3, 0));
+  CHECK_EQ(cont->code[1].inst.hex, isync());
+  CHECK_EQ(cont->code[2].inst.hex, addi(3, 3, 1));
+
+  // If the block hits its size limit right at isync, it is marked broken so DoJit emits the exit.
+  PPCAnalyst::PPCAnalyzer analyzer(mmu);
+  analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  static PPCAnalyst::BlockStats stats;
+  static PPCAnalyst::BlockRegStats gpa, fpa;
+  PPCAnalyst::CodeBlock block;
+  block.m_stats = &stats;
+  block.m_gpa = &gpa;
+  block.m_fpa = &fpa;
+  PPCAnalyst::CodeBuffer buf(2);
+  const u32 next = analyzer.Analyze(START, &block, &buf, 2);
+  CHECK_EQ(block.m_num_instructions, 2u);
+  CHECK_EQ(block.m_broken, true);
+  CHECK_EQ(next, START + 8);
+
+  // Without OPTION_CONDITIONAL_CONTINUE (CachedInterpreter): isync ends the block cleanly.
+  analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  buf.resize(8);
+  const u32 end_next = analyzer.Analyze(START, &block, &buf, 8);
+  CHECK_EQ(block.m_num_instructions, 2u);
+  CHECK_EQ(block.m_broken, false);
+  CHECK_EQ(end_next, START + 8);
+}
 }  // namespace
 
 int main()
@@ -393,6 +439,7 @@ int main()
   TestFirstWordUnmapped();
   TestStringInstructionRegisters();
   TestCompareStaysAfterMcrxr();
+  TestIsyncConditionalContinue();
   if (s_failures != 0)
   {
     std::fprintf(stderr, "%d check(s) failed\n", s_failures);

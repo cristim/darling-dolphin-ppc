@@ -287,21 +287,36 @@ void JitArm64::icbi(UGeckoInstruction inst)
 }
 
 // An acquire fence, as the interpreter's: lwz; cmp; bne; isync orders the loads after it behind the
-// load the branch depends on, which a branch does not do on aarch64. The analyzer ends the block here.
+// load the branch depends on, which a branch does not do on aarch64.
 void JitArm64::isync(UGeckoInstruction inst)
 {
-  gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
-  fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
   DMB(BarrierType::ISHLD);
-  // A linked exit skips dispatcher_no_check, so isync drains pending invalidations before the next
-  // block (plan section 3).
-  MOVP2R(ARM64Reg::X8, &GetPendingInvalidationsFlag());
-  LDRB(IndexType::Unsigned, ARM64Reg::W8, ARM64Reg::X8, 0);
-  FixupBranch no_pending = CBZ(ARM64Reg::W8);
-  MOVI2R(DISPATCHER_PC, js.compilerPC + 4);
-  WriteExit(DISPATCHER_PC);
-  SetJumpTarget(no_pending);
-  WriteExit(js.compilerPC + 4);
+  // A linked exit skips dispatcher_no_check, so isync drains pending invalidations before
+  // continuing (plan section 3).
+  {
+    auto WA = gpr.GetScopedReg();
+    MOVP2R(EncodeRegTo64(WA), &GetPendingInvalidationsFlag());
+    LDRB(IndexType::Unsigned, WA, EncodeRegTo64(WA), 0);
+    FixupBranch no_pending = CBZ(WA);
+    FixupBranch to_far = B();
+
+    SwitchToFarCode();
+    SetJumpTarget(to_far);
+    gpr.Flush(FlushMode::MaintainState, WA);
+    fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
+    MOVI2R(DISPATCHER_PC, js.compilerPC + 4);
+    WriteExit(DISPATCHER_PC);
+    SwitchToNearCode();
+
+    SetJumpTarget(no_pending);
+  }
+
+  if (!analyzer.HasOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE))
+  {
+    gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+    fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+    WriteExit(js.compilerPC + 4);
+  }
 }
 
 void JitArm64::DoNothing(UGeckoInstruction inst)
