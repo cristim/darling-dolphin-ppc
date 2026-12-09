@@ -381,7 +381,7 @@ void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
 }
 
 u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
-                         std::size_t block_size) const
+                         std::size_t max_block_size) const
 {
   // Clear block stats
   *block->m_stats = {};
@@ -398,8 +398,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
   block->m_memory_exception = false;
   block->m_num_instructions = 0;
   block->m_physical_addresses.clear();
-
-  CodeOp* const code = buffer->data();
+  buffer->clear();
 
   bool found_exit = false;
   bool found_call = false;
@@ -409,7 +408,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
 
   const bool enable_follow = m_enable_branch_following;
 
-  for (std::size_t i = 0; i < block_size; ++i)
+  for (std::size_t i = 0; i < max_block_size; ++i)
   {
     auto result = m_mmu.TryReadInstruction(address);
     if (!result.valid)
@@ -419,20 +418,23 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
       break;
     }
 
+    if (buffer->capacity() == 0)
+      buffer->reserve(std::min<std::size_t>(max_block_size, 64));
+
     num_inst++;
 
     const UGeckoInstruction inst = result.hex;
     const GekkoOPInfo* opinfo = PPCTables::GetOpInfo(inst, address);
-    code[i] = {};
-    code[i].opinfo = opinfo;
-    code[i].address = address;
-    code[i].inst = inst;
-    code[i].skip = false;
+    CodeOp& op = buffer->emplace_back(CodeOp{});
+    op.opinfo = opinfo;
+    op.address = address;
+    op.inst = inst;
+    op.skip = false;
     block->m_stats->numCycles += opinfo->num_cycles;
     block->m_physical_addresses.insert(
         result.physical_address, u64{result.physical_address} + sizeof(UGeckoInstruction));
 
-    SetInstructionStats(block, &code[i], opinfo);
+    SetInstructionStats(block, &op, opinfo);
 
     bool follow = false;
 
@@ -444,7 +446,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
     //       cache clearning will happen many times.
     if (enable_follow && HasOption(OPTION_BRANCH_FOLLOW))
     {
-      if (inst.OPCD == 18 && block_size > 1)
+      if (inst.OPCD == 18 && max_block_size > 1)
       {
         // Always follow BX instructions.
         follow = true;
@@ -455,7 +457,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
         }
       }
       else if (inst.OPCD == 16 && (inst.BO & BO_DONT_DECREMENT_FLAG) &&
-               (inst.BO & BO_DONT_CHECK_CONDITION) && block_size > 1)
+               (inst.BO & BO_DONT_CHECK_CONDITION) && max_block_size > 1)
       {
         // Always follow unconditional BCX instructions, but they are very rare.
         follow = true;
@@ -467,7 +469,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
       }
       else if (inst.OPCD == 19 && inst.SUBOP10 == 16 && !inst.LK && found_call)
       {
-        code[i].branchTo = code[caller].address + 4;
+        op.branchTo = (*buffer)[caller].address + 4;
         if ((inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION) &&
             numFollows < BRANCH_FOLLOWING_THRESHOLD)
         {
@@ -479,10 +481,10 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
           // to check all store instructions to not alias with the stack.
           follow = true;
           found_call = false;
-          code[i].skip = true;
+          op.skip = true;
 
           // Skip the RET, so also don't generate the stack entry for the BLR optimization.
-          code[caller].skipLRStack = true;
+          (*buffer)[caller].skipLRStack = true;
         }
       }
       else if (IsMtspr(inst) && GetSPRIndex(inst) == SPR_LR)
@@ -523,15 +525,15 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
     if (follow && numFollows < BRANCH_FOLLOWING_THRESHOLD)
     {
       // Follow the unconditional branch.
-      code[i].branchAction = BranchAction::Follow;
+      op.branchAction = BranchAction::Follow;
       numFollows++;
-      address = code[i].branchTo;
+      address = op.branchTo;
     }
     else
     {
       // Just pick the next instruction
       address += 4;
-      if (!conditional_continue && InstructionCanEndBlock(code[i]))  // right now we stop early
+      if (!conditional_continue && InstructionCanEndBlock(op))  // right now we stop early
       {
         found_exit = true;
         break;
@@ -547,10 +549,12 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
 
   block->m_num_instructions = num_inst;
 
+  CodeOp* const code = buffer->data();
+
   if (block->m_num_instructions > 1)
     ReorderInstructions(block->m_num_instructions, code);
 
-  if ((!found_exit && num_inst > 0) || block_size == 1)
+  if ((!found_exit && num_inst > 0) || max_block_size == 1)
   {
     // We couldn't find an exit
     block->m_broken = true;

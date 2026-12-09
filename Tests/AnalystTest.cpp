@@ -174,7 +174,6 @@ std::unique_ptr<Analysis> Analyze(const PowerPC::MMU& mmu, u32 address, bool bra
   result->block.m_stats = &stats;
   result->block.m_gpa = &gpa;
   result->block.m_fpa = &fpa;
-  result->code.resize(32);
   result->next_address = analyzer.Analyze(address, &result->block, &result->code, 32);
   return result;
 }
@@ -262,6 +261,16 @@ void TestStringInstructionRegisters()
   const auto lswx = Analyze(mmu, START);
   CHECK_EQ(lswx->block.m_num_instructions, 1u);
   CHECK_EQ(lswx->code[0].regsOut == BitSet32{}, true);
+
+  // A buffer starting empty grows on demand up to max_block_size and stops there.
+  constexpr u32 LONG_START = 0x200;
+  for (u32 i = 0; i < 40; i++)
+    mmu.Write<u32>(addi(3, 3, 1), LONG_START + 4 * i);
+  mmu.Write<u32>(BLR, LONG_START + 40 * 4);
+  const auto capped = Analyze(mmu, LONG_START);
+  CHECK_EQ(capped->block.m_num_instructions, 32u);
+  CHECK_EQ(capped->code.size(), size_t{32});
+  CHECK_EQ(capped->block.m_broken, true);
 }
 
 constexpr u32 MCRXR_CR5 = 31u << 26 | 5u << 23 | 512u << 1;
