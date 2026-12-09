@@ -91,6 +91,13 @@ void CachedInterpreter::ExecuteOneBlock()
 void CachedInterpreter::SingleStep()
 {
   AbortIfInBlock("SingleStep was called");
+  Interpreter& interpreter = m_context.GetInterpreter();
+  if (interpreter.InterruptRequested())
+  {
+    // The host sets where to go on (pc); the next block is that one
+    interpreter.TakeInterrupt();
+    return;
+  }
   ExecuteOneBlock();
   if (m_ppc_state.Exceptions != 0)
   {

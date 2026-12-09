@@ -130,6 +130,15 @@ public:
     ppc_state.npc = ppc_state.pc + 4;
   }
 
+  void Interrupt(PowerPC::PowerPCState& ppc_state) override
+  {
+    interrupts++;
+    interrupt_pc = ppc_state.pc;
+    interrupt_npc = ppc_state.npc;
+    if (interrupt_target != 0)
+      ppc_state.npc = interrupt_target;
+  }
+
   u64 TimeBase() override { return 0x0000000123456789ull; }
 
   void InvalidateInstructionCache(u32 address) override
@@ -139,6 +148,10 @@ public:
   }
 
   PowerPC::CPUContext* context = nullptr;
+  int interrupts = 0;
+  u32 interrupt_pc = 0;
+  u32 interrupt_npc = 0;
+  u32 interrupt_target = 0;
   u32 stop_pc = 0;
   int icbis = 0;
   u32 icbi_address = 0;
@@ -432,6 +445,54 @@ void TestSystemCallState()
   CHECK_EQ(m.state.Exceptions, 0u);
   CHECK_EQ(m.host.exceptions, 0);
   CHECK_EQ(m.state.gpr[4], 2u);
+}
+
+// RequestInterrupt, from another thread as a signal handler would, ends a loop that never leaves
+// its block at the next safe point, with pc at the instruction that comes next; the host's
+// Interrupt moves execution on (here to code that ends the run) with the registers kept.
+void TestInterrupt()
+{
+  constexpr u32 HANDLER = CODE + 0x100;
+  Machine m;
+  m.Load({addi(3, 3, 1), b(-4)});
+  m.context.InvalidateCode(HANDLER, 8);
+  m.mmu.Write<u32>(li(4, 7), HANDLER);
+  m.mmu.Write<u32>(SC, HANDLER + 4);
+  m.host.interrupt_target = HANDLER;
+  m.host.stop_pc = HANDLER + 4;
+  m.state.pc = CODE;
+  std::thread requester([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    m.context.GetInterpreter().RequestInterrupt();
+  });
+  CHECK_EQ(m.context.Run(m.host, 0) == PowerPC::RunEnd::Stop, true);
+  requester.join();
+  CHECK_EQ(m.host.interrupts, 1);
+  CHECK_EQ(m.host.interrupt_pc >= CODE && m.host.interrupt_pc <= CODE + 4, true);
+  CHECK_EQ(m.host.interrupt_npc, m.host.interrupt_pc);
+  CHECK_EQ(m.state.gpr[4], 7u);
+  CHECK_EQ(m.state.gpr[3] > 0, true);
+  CHECK_EQ(m.state.pc, HANDLER + 4);
+}
+
+// A request made before the run is served first, at the start pc, and the guest's registers are the
+// ones it started with
+void TestInterruptBeforeRun()
+{
+  Machine m;
+  m.Load({li(3, 5)});
+  m.state.pc = CODE;
+  m.context.GetInterpreter().RequestInterrupt();
+  m.host.stop_pc = CODE + 4;
+  CHECK_EQ(m.context.Run(m.host, 0) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(m.host.interrupts, 1);
+  CHECK_EQ(m.host.interrupt_pc, CODE);
+  CHECK_EQ(m.state.gpr[3], 5u);
+  // and only once
+  m.host.interrupts = 0;
+  m.Load({li(3, 6)});
+  CHECK_EQ(m.RunLoaded(1, 100), CODE + 4);
+  CHECK_EQ(m.host.interrupts, 0);
 }
 
 void TestUnknownInstruction()
@@ -2660,6 +2721,8 @@ int main()
       {"SystemCall", TestSystemCall},
       {"SystemCallLevel", TestSystemCallLevel},
       {"SystemCallState", TestSystemCallState},
+      {"Interrupt", TestInterrupt},
+      {"InterruptBeforeRun", TestInterruptBeforeRun},
       {"UnknownInstruction", TestUnknownInstruction},
       {"PrivilegedInstructions", TestPrivilegedInstructions},
       {"Trap", TestTrap},

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <csetjmp>
 
 #include "Common/CommonTypes.h"
@@ -39,6 +40,9 @@ struct RunFrame
   // triggers invalidation drains.
   bool budget_exhausted = false;
   bool has_budget = false;
+  // Interpreter::RequestInterrupt: the host asked for a call of Host::Interrupt. Only the interpreter's
+  // base frame (which lives as long as it) holds it, so a nested run sees a request made before it.
+  std::atomic<bool> interrupt_requested{false};
   // What is left of the budget, as of the last refill, and what that refill put in downcount
   s64 budget_left = 0;
   int downcount_granted = 0;

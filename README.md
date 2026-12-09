@@ -24,6 +24,11 @@ The interpreter runs a PowerPC in user mode on a flat, big-endian 4 GiB memory (
 system calls, exceptions and the time base. CMake builds the static library `dolphin-ppc`; built on its own,
 it also builds the tests in `Tests/` (`ctest`).
 
+`Interpreter::RequestInterrupt()` asks the run of the thread to call `Host::Interrupt` at its next safe point (between
+instructions on the interpreter, at a block boundary on the other cores). It only stores a flag, so a signal handler or
+another thread may call it. The host can then change the registers and where execution goes on, for example to run a
+signal handler of the guest.
+
 The host's SIGSEGV and SIGBUS handler, installed with `SA_NODEFER`, calls `PowerPC::HandleHostFault(si_addr,
 ucontext)` (`Core/PowerPC/HostFault.h`). A fault in the guest's memory then becomes the guest's DSI or ISI
 exception, or fails a guarded read (`MMU::TryReadInstruction`); any other fault is the host's, and it returns false.
