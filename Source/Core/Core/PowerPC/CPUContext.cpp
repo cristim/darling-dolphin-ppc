@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <mutex>
 
+#include <sys/mman.h>
+
 #include "Common/MsgHandler.h"
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 #ifdef _M_ARM_64
@@ -17,6 +19,31 @@
 
 namespace PowerPC
 {
+namespace
+{
+// Whether the host will give a translating core its code space. The cores abort inside the common
+// allocation code when a mapping fails, so the address space is probed first with a mapping that
+// is at least as large as every region a core asks for (the near code, far code, routines and
+// constants together stay below 1.5 times the code size plus a few MiB). A host that has none to
+// spare (a low address space limit, or a policy that forbids executable memory) runs the
+// interpreter instead of ending the guest.
+bool CodeSpaceAvailable(size_t code_size)
+{
+  const size_t size = code_size + code_size / 2 + 8 * 1024 * 1024;
+  void* const probe = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+  if (probe == MAP_FAILED)
+    return false;
+  munmap(probe, size);
+  return true;
+}
+
+void ReportFallback(const char* what)
+{
+  std::fprintf(stderr, "CPUContext: the %s failed to start, running the interpreter\n", what);
+}
+}  // namespace
+
 CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
     : m_mmu(mmu_base, m_ppc_state), m_interpreter(m_ppc_state, m_mmu), m_core(core)
 {
@@ -33,24 +60,30 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
   case CoreType::Interpreter:
     break;
   case CoreType::CachedInterpreter:
-    m_jit_core = std::make_unique<CachedInterpreter>(*this, code_size);
-    if (!m_jit_core->Init())
+    if (CodeSpaceAvailable(code_size))
+      m_jit_core = std::make_unique<CachedInterpreter>(*this, code_size);
+    if (!m_jit_core || !m_jit_core->Init())
     {
-      std::fprintf(stderr, "CPUContext: the cached interpreter failed to start\n");
-      std::abort();
+      m_jit_core.reset();
+      m_core = CoreType::Interpreter;
+      ReportFallback("cached interpreter");
     }
     break;
   case CoreType::JIT:
 #if defined(_M_ARM_64) || defined(_M_X86_64)
-#ifdef _M_ARM_64
-    m_jit_core = std::make_unique<JitArm64>(*this, code_size);
-#else
-    m_jit_core = std::make_unique<Jit64>(*this, code_size);
-#endif
-    if (!m_jit_core->Init())
+    if (CodeSpaceAvailable(code_size))
     {
-      std::fprintf(stderr, "CPUContext: the JIT failed to start\n");
-      std::abort();
+#ifdef _M_ARM_64
+      m_jit_core = std::make_unique<JitArm64>(*this, code_size);
+#else
+      m_jit_core = std::make_unique<Jit64>(*this, code_size);
+#endif
+    }
+    if (!m_jit_core || !m_jit_core->Init())
+    {
+      m_jit_core.reset();
+      m_core = CoreType::Interpreter;
+      ReportFallback("JIT");
     }
     break;
 #else
