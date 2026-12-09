@@ -186,6 +186,7 @@ public:
   void mfspr(UGeckoInstruction inst);
   void mfmsr(UGeckoInstruction inst);
   void mftb(UGeckoInstruction inst);
+  void EmitReadTimeBase(u32 rd, u32 index);
   void mtcrf(UGeckoInstruction inst);
   void mfcr(UGeckoInstruction inst);
   void mcrf(UGeckoInstruction inst);
