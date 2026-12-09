@@ -295,6 +295,12 @@ bool JitArm64::HandleFastmemFault(SContext* ctx)
   if (entry_it == block_it->second.end())
     return false;
 
+  if (entry_it->is_verify)
+  {
+    ctx->CTX_PC = reinterpret_cast<std::uintptr_t>(entry_it->slow_access_code);
+    return true;
+  }
+
   u8* fastmem_area_start = entry_it->fast_access_start;
   u8* fastmem_area_end = entry_it->fast_access_end;
 
