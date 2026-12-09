@@ -17,7 +17,7 @@ struct Jit64OpTemplate
   Jit64::Instruction fn;
 };
 
-constexpr std::array<Jit64OpTemplate, 41> s_primary_table{{
+constexpr std::array<Jit64OpTemplate, 49> s_primary_table{{
     {3, &Jit64::twX},              // twi
     {19, &Jit64::DynaRunTable19},  // RunTable19
     {31, &Jit64::DynaRunTable31},  // RunTable31
@@ -65,6 +65,15 @@ constexpr std::array<Jit64OpTemplate, 41> s_primary_table{{
 
     {46, &Jit64::lmw},   // lmw
     {47, &Jit64::stmw},  // stmw
+
+    {48, &Jit64::lfXXX},   // lfs
+    {49, &Jit64::lfXXX},   // lfsu
+    {50, &Jit64::lfXXX},   // lfd
+    {51, &Jit64::lfXXX},   // lfdu
+    {52, &Jit64::stfXXX},  // stfs
+    {53, &Jit64::stfXXX},  // stfsu
+    {54, &Jit64::stfXXX},  // stfd
+    {55, &Jit64::stfXXX},  // stfdu
 }};
 
 constexpr std::array<Jit64OpTemplate, 12> s_table19{{
@@ -84,7 +93,7 @@ constexpr std::array<Jit64OpTemplate, 12> s_table19{{
     {150, &Jit64::isync},  // isync
 }};
 
-constexpr std::array<Jit64OpTemplate, 81> s_table31{{
+constexpr std::array<Jit64OpTemplate, 90> s_table31{{
     {4, &Jit64::twX},         // tw
     {266, &Jit64::addx},      // addx
     {778, &Jit64::addx},      // addox
@@ -172,13 +181,44 @@ constexpr std::array<Jit64OpTemplate, 81> s_table31{{
 
     {598, &Jit64::sync},  // sync
     {854, &Jit64::sync},  // eieio
+
+    {535, &Jit64::lfXXX},   // lfsx
+    {567, &Jit64::lfXXX},   // lfsux
+    {599, &Jit64::lfXXX},   // lfdx
+    {631, &Jit64::lfXXX},   // lfdux
+    {663, &Jit64::stfXXX},  // stfsx
+    {695, &Jit64::stfXXX},  // stfsux
+    {727, &Jit64::stfXXX},  // stfdx
+    {759, &Jit64::stfXXX},  // stfdux
+    {983, &Jit64::stfiwx},  // stfiwx
 }};
 
+// G6-x FP arithmetic (fadds, fsubs, fmuls, fdivs, fmadds, fmsubs, fnmadds, fnmsubs, fres,
+// fsqrts) stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/FI/FR/ClearFIFR, VE=1/ZE=1 fD
+// preservation), -0.0 fres ZX, and Rc=1 parity require interpreter semantics (fsqrts unimplemented).
 constexpr std::array<Jit64OpTemplate, 0> s_table59{};
 
-constexpr std::array<Jit64OpTemplate, 0> s_table63{};
+// fcmpu/fcmpo, frsp, and fctiw/fctiwz stay on fallback: exact FPSCR (VXSNAN/VXVC/VXCVI/
+// FI/FR/XX/OX/UX, FPRF, VE=1 untouched fD) and fctiw -0.0 0xfff80001 parity.
+constexpr std::array<Jit64OpTemplate, 10> s_table63{{
+    {38, &Jit64::mtfsb1x},  // mtfsb1x
+    {40, &Jit64::fsign},    // fnegx
+    {64, &Jit64::mcrfs},    // mcrfs
+    {70, &Jit64::mtfsb0x},  // mtfsb0x
+    {72, &Jit64::fmrx},     // fmrx
+    {134, &Jit64::mtfsfix}, // mtfsfix
+    {136, &Jit64::fsign},   // fnabsx
+    {264, &Jit64::fsign},   // fabsx
+    {583, &Jit64::mffsx},   // mffsx
+    {711, &Jit64::mtfsfx},  // mtfsfx
+}};
 
-constexpr std::array<Jit64OpTemplate, 0> s_table63_2{};
+// G6-x FP arithmetic (fadd, fsub, fmul, fdiv, fmadd, fmsub, fnmadd, fnmsub, frsqrte, fsqrt)
+// stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/FI/FR/ClearFIFR, VE=1/ZE=1 fD preservation)
+// and Rc=1 parity require interpreter semantics (fsqrt unimplemented).
+constexpr std::array<Jit64OpTemplate, 1> s_table63_2{{
+    {23, &Jit64::fselx},  // fselx
+}};
 
 constexpr std::array<Jit64::Instruction, 64> s_dyna_op_table = []() consteval {
   std::array<Jit64::Instruction, 64> table{};
