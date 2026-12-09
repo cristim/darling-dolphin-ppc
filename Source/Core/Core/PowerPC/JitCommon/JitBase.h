@@ -165,6 +165,7 @@ protected:
   u8* m_stack_guard = nullptr;
 
   void RefreshConfig();
+  void TrimCodeBuffer();
 
   // Takes the cycles the blocks since the last refill used off the run's budget, and hands out the
   // next slice of it. Returns false, and stops the run, if the budget is spent.

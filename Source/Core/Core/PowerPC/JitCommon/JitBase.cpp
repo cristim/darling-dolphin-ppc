@@ -69,10 +69,19 @@ void JitTrampoline(JitBase& jit, u32 em_address)
 }
 
 JitBase::JitBase(PowerPC::CPUContext& context)
-    : m_code_buffer(code_buffer_size), analyzer(context.GetMMU()), m_context(context),
-      m_ppc_state(context.GetPPCState()), m_mmu(context.GetMMU())
+    : analyzer(context.GetMMU()), m_context(context), m_ppc_state(context.GetPPCState()),
+      m_mmu(context.GetMMU())
 {
   // The JIT is responsible for calling RefreshConfig on Init and ClearCache
+}
+
+void JitBase::TrimCodeBuffer()
+{
+  constexpr std::size_t max_retained_code_buffer = 256;
+  if (m_code_buffer.capacity() > max_retained_code_buffer)
+    PPCAnalyst::CodeBuffer{}.swap(m_code_buffer);
+  else
+    m_code_buffer.clear();
 }
 
 JitBase::~JitBase() = default;

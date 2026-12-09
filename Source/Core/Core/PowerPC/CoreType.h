@@ -16,6 +16,10 @@ enum class CoreType
 // DEFAULT_CORE if it is not set. Any other value prints a message to stderr and aborts.
 CoreType SelectCore();
 
-// The JIT changes this to the fastest core a host has.
+// Default to the JIT on hosts that have one, matching the JIT guard in CPUContext.cpp.
+#if defined(_M_ARM_64) || defined(_M_X86_64)
+constexpr CoreType DEFAULT_CORE = CoreType::JIT;
+#else
 constexpr CoreType DEFAULT_CORE = CoreType::Interpreter;
+#endif
 }  // namespace PowerPC

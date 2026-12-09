@@ -176,6 +176,7 @@ protected:
     u8* fast_access_start;
     u8* fast_access_end;
     const u8* slow_access_code;
+    bool is_verify = false;
   };
 
   void SetBlockLinkingEnabled(bool enabled);
@@ -266,6 +267,7 @@ protected:
   void SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s32 offset, bool update);
 
   bool DoJit(u32 em_address, JitBlock* b, u32 nextPC);
+  void EmitVerifyBlock(JitBlock* b);
 
   // Finds a free memory region and sets the near and far code emitters to point at that region.
   // On success, returns the index of the memory region (either 0 or 1).

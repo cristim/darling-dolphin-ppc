@@ -29,6 +29,13 @@ public:
   // SystemCall and Exception run in the host's floating-point mode, not the guest's. Only they are
   // called from the run loop, so only they may run guest code (a nested Run) or call ClearCache.
 
+  // An interrupt the host asked for (Interpreter::RequestInterrupt) reached a safe point: between
+  // instructions on the interpreter, at a block boundary on a block-based core. ppc_state.pc and
+  // npc are the next instruction; the host may change the registers and npc, which says where
+  // execution goes on, for example to run a signal handler of the guest. Called like SystemCall,
+  // from the run loop: it may run guest code (a nested Run). The default does nothing.
+  virtual void Interrupt(PowerPCState& ppc_state) {}
+
   // The 64-bit time base (TBU:TBL). Called in the guest's floating-point mode, from inside a block
   // on a cached core (mftb): it must not run guest code or call ClearCache. A cached core aborts
   // if it does.

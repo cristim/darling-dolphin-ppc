@@ -195,6 +195,12 @@ PowerPC::RunEnd Interpreter::RunFrameLoop(PowerPC::Host* host, int max_instructi
         }
         m_ppc_state.downcount--;
       }
+      if (InterruptRequested())
+      {
+        // The host says where to go on; end_block makes the loop look at frame.stop
+        TakeInterrupt();
+        break;
+      }
       SingleStep();
     }
   }
@@ -214,6 +220,17 @@ void Interpreter::Stop()
 void Interpreter::unknown_instruction(Interpreter& interpreter, UGeckoInstruction inst)
 {
   GenerateProgramException(interpreter.m_ppc_state, ProgramExceptionCause::IllegalInstruction);
+}
+
+void Interpreter::TakeInterrupt()
+{
+  // Cleared first: a request that comes in while the host runs is served at the next safe point
+  m_base_frame.interrupt_requested.store(false, std::memory_order_relaxed);
+  m_ppc_state.npc = m_ppc_state.pc;
+  m_ppc_state.reserve = false;
+  CallHost([this] { GetHost().Interrupt(m_ppc_state); });
+  m_ppc_state.pc = m_ppc_state.npc;
+  m_frame->end_block = true;
 }
 
 void Interpreter::CheckExceptions()

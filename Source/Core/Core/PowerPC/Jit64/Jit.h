@@ -17,6 +17,8 @@
 // ----------
 #pragma once
 
+#include <functional>
+#include <map>
 #include <optional>
 #include <span>
 
@@ -56,6 +58,7 @@ public:
 
   bool HandleFault(uintptr_t access_address, SContext* ctx) override;
   bool BackPatch(SContext* ctx);
+  bool HandleFastmemFault(SContext* ctx);
 
   void EnableOptimization();
   void EnableBlockLink();
@@ -252,6 +255,13 @@ public:
 private:
   static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
 
+  struct VerifyFaultRange
+  {
+    const u8* start;
+    const u8* end;
+    const u8* stub;
+  };
+
   void CompileInstruction(PPCAnalyst::CodeOp& op);
   void ExitIfMisalignedMultiple(Gen::X64Reg addr_reg);
   void EmitAlignedFPEA(int a, int b, s32 imm, bool indexed);
@@ -260,6 +270,7 @@ private:
                              bool load_threshold);
   void EmitDoubleColdFallback(UGeckoInstruction inst,
                               std::span<const Gen::FixupBranch> cold_fixups);
+  void EmitVerifyBlock(JitBlock* b);
 
   void FreeRanges();
   void ResetFreeMemoryRanges();
@@ -278,6 +289,9 @@ private:
 
   Common::RangeSizeSet<u8*> m_free_ranges_near;
   Common::RangeSizeSet<u8*> m_free_ranges_far;
+
+  std::map<const u8*, VerifyFaultRange, std::greater<const u8*>> m_verify_fault_to_stub;
+  std::optional<VerifyFaultRange> m_verify_fault_temp;
 
   // The instruction being compiled ran in the interpreter
   bool m_fell_back = false;
