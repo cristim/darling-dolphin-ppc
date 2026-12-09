@@ -775,6 +775,9 @@ bool JitArm64::Poll(JitArm64& jit)
     interpreter.CheckExceptions();
     ppc_state.pc = ppc_state.npc;
   }
+  // A block boundary: the host may take an interrupt it asked for (and moves pc)
+  if (!frame.stop && interpreter.InterruptRequested())
+    interpreter.TakeInterrupt();
   if (!frame.stop && ppc_state.downcount <= 0)
     jit.RefillDowncount(frame);
   frame.in_block = true;

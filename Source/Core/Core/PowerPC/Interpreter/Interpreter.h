@@ -60,6 +60,19 @@ public:
   PowerPC::RunEnd RunFrameLoop(PowerPC::Host* host, int max_instructions, RunLoop loop = nullptr,
                                JitBase* core = nullptr);
 
+  // Asks the run of this interpreter's thread to call Host::Interrupt at its next safe point: before
+  // the next instruction on the interpreter, at the next block boundary on a block-based core (at
+  // most DOWNCOUNT_SLICE cycles away). It only stores a flag, so it may be called from a signal
+  // handler or another thread. A request made outside a run is served at the start of the next one.
+  void RequestInterrupt() { m_base_frame.interrupt_requested.store(true, std::memory_order_relaxed); }
+  bool InterruptRequested() const
+  {
+    return m_base_frame.interrupt_requested.load(std::memory_order_relaxed);
+  }
+  // Hands a requested interrupt to the host, which says where execution goes on. Called from a
+  // core's run loop at a safe point, never from inside a block.
+  void TakeInterrupt();
+
   // The frame of the innermost run (a base frame outside any)
   PowerPC::RunFrame& GetFrame() { return *m_frame; }
 
