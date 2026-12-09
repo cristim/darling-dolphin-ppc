@@ -7,10 +7,13 @@
 
 #include "Common/Arm64Emitter.h"
 #include "Common/CommonTypes.h"
+#include "Common/FloatUtils.h"
 #include "Common/SmallVector.h"
 #include "Common/StringUtil.h"
 
+#include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -19,10 +22,21 @@ using namespace Arm64Gen;
 
 void JitArm64::SetFPRFIfNeeded(bool single, ARM64Reg reg)
 {
-  if (!m_fprf || !js.op->wantsFPRF)
+  if (!m_fprf)
     return;
 
   gpr.Lock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W3, ARM64Reg::W4, ARM64Reg::W30);
+
+  std::optional<FixupBranch> skip_fprf;
+  if (!js.op->wantsFPRF)
+  {
+    // A subsequent FL_SET_FPRF op preserves FPRF when VE=1 or ZE=1 suppresses its write.
+    ASSERT(IsVector(reg) || (DecodeReg(reg) != 1 && DecodeReg(reg) != 2));
+    LDR(IndexType::Unsigned, ARM64Reg::W1, PPC_REG, PPCSTATE_OFF(fpscr));
+    MOVI2R(ARM64Reg::W2, FPSCR_VE | FPSCR_ZE);
+    TST(ARM64Reg::W1, ARM64Reg::W2);
+    skip_fprf = B(CCFlags::CC_EQ);
+  }
 
   const ARM64Reg routine_input_reg = single ? ARM64Reg::W0 : ARM64Reg::X0;
   if (IsVector(reg))
@@ -35,6 +49,9 @@ void JitArm64::SetFPRFIfNeeded(bool single, ARM64Reg reg)
   }
 
   BL(single ? GetAsmRoutines()->fprf_single : GetAsmRoutines()->fprf_double);
+
+  if (skip_fprf)
+    SetJumpTarget(*skip_fprf);
 
   gpr.Unlock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W3, ARM64Reg::W4, ARM64Reg::W30);
 }
@@ -56,12 +73,164 @@ void JitArm64::Force25BitPrecision(ARM64Reg output, ARM64Reg input)
   }
 }
 
+void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
+{
+  const u32 a = inst.FA;
+  const u32 b = inst.FB;
+  const u32 c = inst.FC;
+  const u32 d = inst.FD;
+  const u32 op5 = inst.SUBOP5;
+
+  const bool is_fsqrt = op5 == 22;
+  const bool is_fdiv = op5 == 18;
+  const bool use_a = !is_fsqrt;
+  const bool use_c = op5 >= 25;
+  const bool use_b = op5 != 25;
+
+  FlushCarry();
+
+  const ARM64Reg VA =
+      use_a ? EncodeRegToDouble(fpr.R(a, RegType::LowerPair)) : ARM64Reg::INVALID_REG;
+  const ARM64Reg VB =
+      use_b ? EncodeRegToDouble(fpr.R(b, RegType::LowerPair)) : ARM64Reg::INVALID_REG;
+  const ARM64Reg VC =
+      use_c ? EncodeRegToDouble(fpr.R(c, RegType::LowerPair)) : ARM64Reg::INVALID_REG;
+
+  // Allocate scratch GPRs before branching so far-code flushing never evicts cached GPRs.
+  auto WA = gpr.GetScopedReg();
+  auto WB = gpr.GetScopedReg();
+  const ARM64Reg XA = EncodeRegTo64(WA);
+  const ARM64Reg XB = EncodeRegTo64(WB);
+
+  // Pre-operation guard: fall back before mutating fD or FPSCR on any non-finite input,
+  // fdiv non-normal divisor (+-0.0 or denormal, which flushes to 0.0 under FPSCR.NI=1),
+  // or fsqrt input < 0.0 (and -0.0, which has bit 63 set).
+  if (is_fsqrt)
+  {
+    m_float_emit.FMOV(XA, VB);
+    MOVI2R(XB, Common::DOUBLE_EXP);
+    CMP(XA, XB);
+  }
+  else
+  {
+    constexpr u64 non_finite_shifted_limit = Common::DOUBLE_EXP << 1;
+    MOVI2R(XB, non_finite_shifted_limit);
+
+    const ARM64Reg in0 = use_a ? VA : VB;
+    const ARM64Reg in1 = use_a ? (use_b ? VB : VC) : VC;
+
+    m_float_emit.FMOV(XA, in0);
+    LSL(XA, XA, 1);
+    CMP(XA, XB);
+
+    m_float_emit.FMOV(XA, in1);
+    LSL(XA, XA, 1);
+
+    if (is_fdiv)
+    {
+      // Map normal-finite b to [0, 0xffc0000000000000) so zero/denormal/Inf/NaN all fail CC_LO.
+      ADD(XA, XA, XB);
+      LSL(XB, XB, 1);
+    }
+    CCMP(XA, XB, 0b0010, CCFlags::CC_LO);
+
+    if (use_a && use_b && use_c)
+    {
+      m_float_emit.FMOV(XA, VC);
+      LSL(XA, XA, 1);
+      CCMP(XA, XB, 0b0010, CCFlags::CC_LO);
+    }
+  }
+
+  FixupBranch fast = B(CCFlags::CC_LO);
+  FixupBranch slow = B();
+
+  SwitchToFarCode();
+  SetJumpTarget(slow);
+
+  gpr.Flush(FlushMode::MaintainState, WA, IgnoreDiscardedRegisters::Yes);
+  fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
+
+  MOVI2R(WA, js.compilerPC);
+  STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(pc));
+  ADD(WA, WA, 4);
+  STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(npc));
+
+  ABI_CallFunction(Interpreter::GetInterpreterOp(inst), &m_context.GetInterpreter(), inst.hex);
+
+  LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
+  FixupBranch no_exception = CBZ(WA);
+  WriteExceptionExit(js.compilerPC);
+  SetJumpTarget(no_exception);
+
+  WriteExit(js.compilerPC + 4);
+
+  SwitchToNearCode();
+  SetJumpTarget(fast);
+
+  const ARM64Reg VD = EncodeRegToDouble(fpr.RW(d, RegType::LowerPair));
+
+  switch (op5)
+  {
+  case 18:
+    m_float_emit.FDIV(VD, VA, VB);
+    break;
+  case 20:
+    m_float_emit.FSUB(VD, VA, VB);
+    break;
+  case 21:
+    m_float_emit.FADD(VD, VA, VB);
+    break;
+  case 22:
+    m_float_emit.FSQRT(VD, VB);
+    break;
+  case 25:
+  {
+    m_float_emit.FMUL(VD, VA, VC);
+    // Interpreter::fmulx clears FPSCR.FI and FPSCR.FR unconditionally.
+    constexpr u32 fpscr_fi_fr = (1U << 17) | (1U << 18);
+    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
+    AND(WA, WA, LogicalImm(~fpscr_fi_fr, GPRSize::B32));
+    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
+    break;
+  }
+  case 28:  // fmsub: D = A*C - B
+    m_float_emit.FNMSUB(VD, VA, VC, VB);
+    break;
+  case 29:  // fmadd: D = A*C + B
+    m_float_emit.FMADD(VD, VA, VC, VB);
+    break;
+  case 30:  // fnmsub: D = -(A*C - B), rounded before negation
+    m_float_emit.FNMSUB(VD, VA, VC, VB);
+    m_float_emit.FNEG(VD, VD);
+    break;
+  case 31:  // fnmadd: D = -(A*C + B), rounded before negation
+    m_float_emit.FMADD(VD, VA, VC, VB);
+    m_float_emit.FNEG(VD, VD);
+    break;
+  default:
+    ASSERT_MSG(DYNA_REC, 0, "EmitDoubleFPArith");
+    break;
+  }
+
+  WB.Unlock();
+  WA.Unlock();
+
+  SetFPRFIfNeeded(false, VD);
+}
+
 void JitArm64::fp_arith(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITFloatingPointOff);
   FALLBACK_IF(inst.Rc);
   FALLBACK_IF(jo.fp_exceptions || (jo.div_by_zero_exceptions && inst.SUBOP5 == 18));
+
+  if (inst.OPCD == 63)
+  {
+    EmitDoubleFPArith(inst);
+    return;
+  }
 
   const u32 a = inst.FA;
   const u32 b = inst.FB;
