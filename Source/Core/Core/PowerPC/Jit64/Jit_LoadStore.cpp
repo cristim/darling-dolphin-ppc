@@ -490,3 +490,86 @@ void Jit64::sync(UGeckoInstruction inst)
 
   MFENCE();
 }
+
+void Jit64::lwarx(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITLoadStoreOff);
+  FlushCarry();
+
+  const u32 a = inst.RA, b = inst.RB, d = inst.RD;
+  {
+    RCOpArg Ra = a ? gpr.Use(a, RCMode::Read) : RCOpArg::Imm32(0);
+    RCOpArg Rb = gpr.Use(b, RCMode::Read);
+    RegCache::Realize(Ra, Rb);
+    MOV_sum(32, RSCRATCH2, Ra, Rb);
+  }
+  ExitIfMisalignedMultiple(RSCRATCH2);
+
+  RCX64Reg Rd = jo.memcheck ? gpr.RevertableBind(d, RCMode::Write) : gpr.Bind(d, RCMode::Write);
+  RegCache::Realize(Rd);
+  SafeLoadToReg(Rd, R(RSCRATCH2), 32, 0, CallerSavedRegistersInUse() | BitSet32{RSCRATCH2}, false);
+
+  MOV(32, PPCSTATE(reserve_address), R(RSCRATCH2));
+  MOV(32, R(RSCRATCH), Rd);
+  BSWAP(32, RSCRATCH);
+  MOV(32, PPCSTATE(reserve_value), R(RSCRATCH));
+  MOV(8, PPCSTATE(reserve), Imm8(1));
+}
+
+void Jit64::stwcxd(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITLoadStoreOff);
+  FlushCarry();
+
+  const u32 a = inst.RA, b = inst.RB, s = inst.RS;
+  {
+    RCOpArg Ra = a ? gpr.Use(a, RCMode::Read) : RCOpArg::Imm32(0);
+    RCOpArg Rb = gpr.Use(b, RCMode::Read);
+    RegCache::Realize(Ra, Rb);
+    MOV_sum(32, RSCRATCH, Ra, Rb);
+  }
+  ExitIfMisalignedMultiple(RSCRATCH);
+
+  {
+    RCOpArg Rs = gpr.Use(s, RCMode::Read);
+    RegCache::Realize(Rs);
+    MOV(32, R(RSCRATCH2), Rs);
+    BSWAP(32, RSCRATCH2);
+  }
+
+  CMP(8, PPCSTATE(reserve), Imm8(0));
+  FixupBranch no_reserve = J_CC(CC_Z, Jump::Near);
+  CMP(32, R(RSCRATCH), PPCSTATE(reserve_address));
+  FixupBranch addr_mismatch = J_CC(CC_NE, Jump::Near);
+
+  FlushPCBeforeSlowAccess();
+  const BitSet32 regs = CallerSavedRegistersInUse();
+  ABI_PushRegistersAndAdjustStack(regs, 0);
+  MOV(32, R(ABI_PARAM4), R(RSCRATCH2));
+  MOV(32, R(ABI_PARAM2), R(RSCRATCH));
+  MOV(32, R(ABI_PARAM3), PPCSTATE(reserve_value));
+  MOV(64, R(ABI_PARAM1), ImmPtr(&m_mmu));
+  ABI_CallFunction(PowerPC::CompareAndSwapRaw32FromJit);
+  ABI_PopRegistersAndAdjustStack(regs, 0);
+
+  MemoryExceptionCheck();
+
+  FixupBranch cas_done = J(Jump::Near);
+  SetJumpTarget(no_reserve);
+  SetJumpTarget(addr_mismatch);
+  XOR(32, R(RSCRATCH), R(RSCRATCH));
+  SetJumpTarget(cas_done);
+
+  MOV(8, PPCSTATE(reserve), Imm8(0));
+  MOVZX(32, 8, RSCRATCH2, PPCSTATE(xer_so_ov));
+  SHR(32, R(RSCRATCH2), Imm8(1));
+  AND(32, R(RSCRATCH2), Imm8(1));
+  SHL(64, R(RSCRATCH2), Imm8(PowerPC::CR_EMU_SO_BIT));
+  XOR(32, R(RSCRATCH), Imm8(1));
+  OR(64, R(RSCRATCH2), R(RSCRATCH));
+  MOV(64, R(RSCRATCH), Imm64(0x8000'0001'0000'0000ULL));
+  OR(64, R(RSCRATCH2), R(RSCRATCH));
+  MOV(64, PPCSTATE_CR(0), R(RSCRATCH2));
+}

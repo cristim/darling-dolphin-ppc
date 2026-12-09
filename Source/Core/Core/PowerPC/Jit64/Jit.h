@@ -245,6 +245,8 @@ public:
   void stmw(UGeckoInstruction inst);
 
   void sync(UGeckoInstruction inst);
+  void lwarx(UGeckoInstruction inst);
+  void stwcxd(UGeckoInstruction inst);
 
 private:
   static void RunLoop(JitBase* core, PowerPC::RunFrame& frame, bool after_fault);
