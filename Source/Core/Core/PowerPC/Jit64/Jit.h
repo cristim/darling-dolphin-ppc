@@ -18,9 +18,11 @@
 #pragma once
 
 #include <optional>
+#include <span>
 
 #include "Common/CommonTypes.h"
 #include "Common/RangeSizeSet.h"
+#include "Common/SmallVector.h"
 #include "Common/x64Emitter.h"
 #include "Core/PowerPC/Jit64/JitAsm.h"
 #include "Core/PowerPC/Jit64/RegCache/FPURegCache.h"
@@ -204,6 +206,7 @@ public:
   void reg_imm(UGeckoInstruction inst);
 
   void fp_arith(UGeckoInstruction inst);
+  void fsqrtx(UGeckoInstruction inst);
 
   void fcmpX(UGeckoInstruction inst);
   void fctiwx(UGeckoInstruction inst);
@@ -252,6 +255,11 @@ private:
   void CompileInstruction(PPCAnalyst::CodeOp& op);
   void ExitIfMisalignedMultiple(Gen::X64Reg addr_reg);
   void EmitAlignedFPEA(int a, int b, s32 imm, bool indexed);
+  void EmitDoubleFiniteGuard(const Gen::OpArg& rx, bool nonzero,
+                             Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups,
+                             bool load_threshold);
+  void EmitDoubleColdFallback(UGeckoInstruction inst,
+                              std::span<const Gen::FixupBranch> cold_fixups);
 
   void FreeRanges();
   void ResetFreeMemoryRanges();

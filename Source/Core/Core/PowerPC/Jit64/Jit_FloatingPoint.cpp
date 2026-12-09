@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <span>
 
 #include "Common/Assert.h"
 #include "Common/CPUDetect.h"
@@ -13,6 +14,8 @@
 #include "Common/MsgHandler.h"
 #include "Common/SmallVector.h"
 #include "Common/x64Emitter.h"
+#include "Core/PowerPC/CPUContext.h"
+#include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Jit64/RegCache/JitRegCache.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -34,8 +37,17 @@ void Jit64::SetFPRFIfNeeded(const OpArg& input, bool single)
   // As far as we know, the games that use this flag only need FPRF for fmul and fmadd, but
   // FPRF is fast enough in JIT that we might as well just enable it for every float instruction
   // if the FPRF flag is set.
-  if (!m_fprf || !js.op->wantsFPRF)
+  if (!m_fprf)
     return;
+
+  std::optional<FixupBranch> skip;
+  if (!js.op->wantsFPRF)
+  {
+    // A later FL_SET_FPRF op preserves FPRF when VE=1 or ZE=1 traps an exception.
+    FlushCarry();
+    TEST(32, PPCSTATE(fpscr), Imm32(FPSCR_VE | FPSCR_ZE));
+    skip = J_CC(CC_Z, Jump::Near);
+  }
 
   X64Reg xmm = XMM0;
   if (input.IsSimpleReg())
@@ -44,6 +56,9 @@ void Jit64::SetFPRFIfNeeded(const OpArg& input, bool single)
     MOVSD(xmm, input);
 
   SetFPRF(xmm, single);
+
+  if (skip)
+    SetJumpTarget(*skip);
 }
 
 void Jit64::FinalizeSingleResult(X64Reg output, const OpArg& input, bool packed, bool duplicate)
@@ -214,6 +229,59 @@ FixupBranch Jit64::HandleNaNs(UGeckoInstruction inst, X64Reg xmm, X64Reg clobber
   }
 }
 
+void Jit64::EmitDoubleFiniteGuard(const OpArg& rx, bool nonzero,
+                                  Common::SmallVector<FixupBranch, 4>& cold_fixups,
+                                  bool load_threshold)
+{
+  if (load_threshold)
+    MOV(64, R(RSCRATCH2), Imm64(0xFFE0000000000000ULL));
+
+  if (rx.IsSimpleReg())
+    MOVQ_xmm(R(RSCRATCH), rx.GetSimpleReg());
+  else
+    MOV(64, R(RSCRATCH), rx);
+
+  SHL(64, R(RSCRATCH), Imm8(1));
+  if (nonzero)
+    cold_fixups.push_back(J_CC(CC_Z, Jump::Near));
+  CMP(64, R(RSCRATCH), R(RSCRATCH2));
+  cold_fixups.push_back(J_CC(CC_AE, Jump::Near));
+}
+
+void Jit64::EmitDoubleColdFallback(UGeckoInstruction inst,
+                                   std::span<const FixupBranch> cold_fixups)
+{
+  SwitchToFarCode();
+  for (const FixupBranch& fixup : cold_fixups)
+    SetJumpTarget(fixup);
+
+  RCForkGuard gpr_guard = gpr.Fork();
+  RCForkGuard fpr_guard = fpr.Fork();
+
+  gpr.Flush(BitSet32(0xFFFFFFFF), RegCache::FlushMode::Full,
+            RegCache::IgnoreDiscardedRegisters::Yes);
+  fpr.Flush(BitSet32(0xFFFFFFFF), RegCache::FlushMode::Full,
+            RegCache::IgnoreDiscardedRegisters::Yes);
+
+  MOV(32, PPCSTATE(pc), Imm32(js.compilerPC));
+  MOV(32, PPCSTATE(npc), Imm32(js.compilerPC + 4));
+
+  Interpreter::Instruction instr = Interpreter::GetInterpreterOp(inst);
+  ABI_PushRegistersAndAdjustStack({}, 0);
+  ABI_CallFunctionPC(instr, &m_context.GetInterpreter(), inst.hex);
+  ABI_PopRegistersAndAdjustStack({}, 0);
+
+  CMP(32, PPCSTATE(Exceptions), Imm32(0));
+  FixupBranch no_exception = J_CC(CC_Z);
+  MOV(32, PPCSTATE(pc), Imm32(js.compilerPC));
+  WriteExceptionExit();
+
+  SetJumpTarget(no_exception);
+  WriteExit(js.compilerPC + 4);
+
+  SwitchToNearCode();
+}
+
 void Jit64::fp_arith(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -226,6 +294,23 @@ void Jit64::fp_arith(UGeckoInstruction inst)
   int c = inst.FC;
   int d = inst.FD;
   int arg2 = inst.SUBOP5 == 25 ? c : b;
+
+  const bool guarded_double = inst.OPCD == 63;
+  if (guarded_double)
+  {
+    FlushCarry();
+    Common::SmallVector<FixupBranch, 4> cold_fixups;
+    {
+      RCOpArg Ra_guard = fpr.Use(a, RCMode::Read);
+      RCOpArg Rarg2_guard = fpr.Use(arg2, RCMode::Read);
+      RegCache::Realize(Ra_guard, Rarg2_guard);
+      const bool is_div = inst.SUBOP5 == 18;
+      EmitDoubleFiniteGuard(Ra_guard, is_div && a == arg2, cold_fixups, true);
+      if (a != arg2)
+        EmitDoubleFiniteGuard(Rarg2_guard, is_div, cold_fixups, false);
+    }
+    EmitDoubleColdFallback(inst, cold_fixups);
+  }
 
   bool single = inst.OPCD == 4 || inst.OPCD == 59;
   // If both the inputs are known to have identical top and bottom halves, we can skip the MOVDDUP
@@ -246,7 +331,7 @@ void Jit64::fp_arith(UGeckoInstruction inst)
   switch (inst.SUBOP5)
   {
   case 18:
-    preserve_inputs = m_accurate_nans;
+    preserve_inputs = m_accurate_nans && !guarded_double;
     avxOp = packed ? &XEmitter::VDIVPD : &XEmitter::VDIVSD;
     sseOp = packed ? &XEmitter::DIVPD : &XEmitter::DIVSD;
     break;
@@ -255,14 +340,14 @@ void Jit64::fp_arith(UGeckoInstruction inst)
     sseOp = packed ? &XEmitter::SUBPD : &XEmitter::SUBSD;
     break;
   case 21:
-    reversible = !m_accurate_nans;
+    reversible = !m_accurate_nans || guarded_double;
     avxOp = packed ? &XEmitter::VADDPD : &XEmitter::VADDSD;
     sseOp = packed ? &XEmitter::ADDPD : &XEmitter::ADDSD;
     break;
   case 25:
     reversible = true;
     round_rhs = single && !js.op->fprIsSingle[c];
-    preserve_inputs = m_accurate_nans;
+    preserve_inputs = m_accurate_nans && !guarded_double;
     avxOp = packed ? &XEmitter::VMULPD : &XEmitter::VMULSD;
     sseOp = packed ? &XEmitter::MULPD : &XEmitter::MULSD;
     break;
@@ -303,15 +388,19 @@ void Jit64::fp_arith(UGeckoInstruction inst)
     }
     else if (cpu_info.bAVX && Ra.IsSimpleReg())
     {
+      if (!single)
+        dest = XMM1;
       (this->*avxOp)(dest, Ra.GetSimpleReg(), Rarg2);
     }
     else if (cpu_info.bAVX && reversible && Rarg2.IsSimpleReg())
     {
+      if (!single)
+        dest = XMM1;
       (this->*avxOp)(dest, Rarg2.GetSimpleReg(), Ra);
     }
     else
     {
-      if (Rarg2.IsSimpleReg(dest))
+      if (!single || Rarg2.IsSimpleReg(dest))
         dest = XMM1;
 
       if (packed)
@@ -322,7 +411,7 @@ void Jit64::fp_arith(UGeckoInstruction inst)
     }
   }
 
-  if (m_accurate_nans)
+  if (m_accurate_nans && !guarded_double)
   {
     std::optional<FixupBranch> handled_nans;
     switch (inst.SUBOP5)
@@ -339,10 +428,53 @@ void Jit64::fp_arith(UGeckoInstruction inst)
       SetJumpTarget(*handled_nans);
   }
 
+  if (guarded_double && inst.SUBOP5 == 25)
+    AND(32, PPCSTATE(fpscr), Imm32(~0x00060000u));
+
   if (single)
     FinalizeSingleResult(Rd, R(dest), packed, true);
   else
     FinalizeDoubleResult(Rd, R(dest));
+}
+
+void Jit64::fsqrtx(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITFloatingPointOff);
+  FALLBACK_IF(inst.Rc);
+  FALLBACK_IF(jo.fp_exceptions);
+
+  const int b = inst.FB;
+  const int d = inst.FD;
+
+  FlushCarry();
+  Common::SmallVector<FixupBranch, 1> cold_fixups;
+  {
+    RCOpArg Rb_guard = fpr.Use(b, RCMode::Read);
+    RegCache::Realize(Rb_guard);
+    if (Rb_guard.IsSimpleReg())
+      MOVQ_xmm(R(RSCRATCH), Rb_guard.GetSimpleReg());
+    else
+      MOV(64, R(RSCRATCH), Rb_guard);
+    MOV(64, R(RSCRATCH2), Imm64(0x7FF0000000000000ULL));
+    CMP(64, R(RSCRATCH), R(RSCRATCH2));
+    FixupBranch non_neg_finite = J_CC(CC_B);
+    // -0.0 (0x8000000000000000) stays on the fast path; all other >= +Inf or < 0.0 fall back.
+    SHL(64, R(RSCRATCH), Imm8(1));
+    cold_fixups.push_back(J_CC(CC_NZ, Jump::Near));
+    SetJumpTarget(non_neg_finite);
+  }
+  EmitDoubleColdFallback(inst, cold_fixups);
+
+  RCX64Reg Rd = fpr.Bind(d, RCMode::ReadWrite);
+  RCOpArg Rb = fpr.Use(b, RCMode::Read);
+  RegCache::Realize(Rd, Rb);
+
+  if (cpu_info.bAVX)
+    VSQRTSD(Rd, Rd, Rb);
+  else
+    SQRTSD(Rd, Rb);
+  FinalizeDoubleResult(Rd, Rd);
 }
 
 void Jit64::fmaddXX(UGeckoInstruction inst)
@@ -351,6 +483,7 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
   JITDISABLE(bJITFloatingPointOff);
   FALLBACK_IF(inst.Rc);
   FALLBACK_IF(jo.fp_exceptions);
+  FALLBACK_IF(inst.OPCD == 63 && !cpu_info.bFMA);
 
   // We would like to emulate FMA instructions accurately without rounding error if possible, but
   // unfortunately, emulating FMA in software is just too slow on CPUs that are too old to have FMA
@@ -373,6 +506,26 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
   const int c = inst.FC;
   const int d = inst.FD;
 
+  const bool guarded_double = inst.OPCD == 63;
+  if (guarded_double)
+  {
+    FlushCarry();
+    Common::SmallVector<FixupBranch, 4> cold_fixups;
+    {
+      RCOpArg Ra_guard = fpr.Use(a, RCMode::Read);
+      RCOpArg Rb_guard = fpr.Use(b, RCMode::Read);
+      RCOpArg Rc_guard = fpr.Use(c, RCMode::Read);
+      RegCache::Realize(Ra_guard, Rb_guard, Rc_guard);
+      EmitDoubleFiniteGuard(Ra_guard, false, cold_fixups, true);
+      if (b != a)
+        EmitDoubleFiniteGuard(Rb_guard, false, cold_fixups, false);
+      if (c != a && c != b)
+        EmitDoubleFiniteGuard(Rc_guard, false, cold_fixups, false);
+    }
+    EmitDoubleColdFallback(inst, cold_fixups);
+  }
+
+  const bool accurate_nans = m_accurate_nans && !guarded_double;
   const bool subtract = inst.SUBOP5 == 28 || inst.SUBOP5 == 30;  // msub, nmsub
   const bool negate = inst.SUBOP5 == 30 || inst.SUBOP5 == 31;    // nmsub, nmadd
   const bool madds0 = inst.SUBOP5 == 14;
@@ -390,14 +543,14 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
       (error_free_transformation || (software_fma && packed)) && round_input;
   const bool error_free_transformation_wants_rc_duplicated =
       (error_free_transformation && !want_rc_rounded) && (madds0 || madds1);
-  const bool accurate_nans_wants_rc_duplicated = m_accurate_nans && (madds0 || madds1);
+  const bool accurate_nans_wants_rc_duplicated = accurate_nans && (madds0 || madds1);
   const bool want_rc_duplicated =
       error_free_transformation_wants_rc_duplicated || accurate_nans_wants_rc_duplicated;
 
   const bool preserve_d_due_to_a_or_b =
-      (m_accurate_nans || error_free_transformation) && (a == d || b == d);
+      (accurate_nans || error_free_transformation) && (a == d || b == d);
   const bool preserve_d_due_to_c =
-      c == d && ((m_accurate_nans && (!want_rc_duplicated || software_fma)) ||
+      c == d && ((accurate_nans && (!want_rc_duplicated || software_fma)) ||
                  (error_free_transformation && !want_rc_rounded));
   const bool preserve_d = preserve_d_due_to_a_or_b || preserve_d_due_to_c;
 
@@ -648,7 +801,7 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
     }
   }
 
-  if (m_accurate_nans && result_xmm == XMM0)
+  if (accurate_nans && result_xmm == XMM0)
   {
     // HandleNaNs needs to clobber XMM0
     result_xmm = error_free_transformation ? XMM1 : Rd;
@@ -657,7 +810,7 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
   }
 
   std::optional<FixupBranch> handled_nans;
-  if (!packed && m_accurate_nans)
+  if (!packed && accurate_nans)
   {
     // The clobber register is unused when not packed.
     handled_nans =
@@ -809,7 +962,7 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
   if (negate)
     XORPD(result_xmm, MConst(packed ? psSignBits2 : psSignBits));
 
-  if (packed && m_accurate_nans)
+  if (packed && accurate_nans)
   {
     // If packed, the clobber register must be XMM0.
     handled_nans =
