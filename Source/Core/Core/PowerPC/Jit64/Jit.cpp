@@ -115,7 +115,21 @@ bool Jit64::HandleFault(uintptr_t access_address, SContext* ctx)
   if (access_address < memory_base || access_address - memory_base > UINT32_MAX)
     return false;
 
+  if (HandleFastmemFault(ctx))
+    return true;
   return BackPatch(ctx);
+}
+
+bool Jit64::HandleFastmemFault(SContext* ctx)
+{
+  const u8* pc = reinterpret_cast<const u8*>(ctx->CTX_PC);
+  auto it = m_verify_fault_to_stub.lower_bound(pc);
+  if (it == m_verify_fault_to_stub.end())
+    return false;
+  if (pc < it->second.start || pc >= it->second.end)
+    return false;
+  ctx->CTX_PC = reinterpret_cast<std::uintptr_t>(it->second.stub);
+  return true;
 }
 
 bool Jit64::BackPatch(SContext* ctx)
@@ -264,6 +278,7 @@ void Jit64::ClearCache()
 {
   AbortIfInBlock("ClearCache was called");
   CountCacheClear();
+  m_verify_fault_to_stub.clear();
   blocks.Clear();
   blocks.ClearRangesToFree();
   trampolines.ClearCodeSpace();
@@ -284,6 +299,7 @@ void Jit64::FreeRanges()
     // This erase isn't just a matter of memory usage: because lookups first use lower_bound to get
     // the entries of the currently running block, a destroyed block could interfere if left here.
     m_back_patch_info.erase(from);
+    m_verify_fault_to_stub.erase(from);
     m_free_ranges_near.insert(from, to);
   }
   for (const auto& [from, to] : blocks.GetRangesToFreeFar())
@@ -636,12 +652,10 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
   }
   FreeRanges();
 
-  std::size_t block_size = m_code_buffer.size();
-
   // Analyze the block, collect all instructions it is made of (including inlining,
   // if that is enabled), reorder instructions for optimal performance, and join joinable
   // instructions.
-  const u32 nextPC = analyzer.Analyze(em_address, &code_block, &m_code_buffer, block_size);
+  const u32 nextPC = analyzer.Analyze(em_address, &code_block, &m_code_buffer, code_buffer_size);
 
   if (code_block.m_memory_exception)
   {
@@ -683,9 +697,12 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
         // capacity.
         m_back_patch_info.emplace(near_start, m_back_patch_info_temp);
       }
+      if (m_verify_fault_temp)
+        m_verify_fault_to_stub.emplace(near_start, *m_verify_fault_temp);
 
       blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block);
       CountTranslatedBlock(*b);
+      TrimCodeBuffer();
       return;
     }
   }
@@ -728,6 +745,53 @@ bool Jit64::SetEmitterStateToFreeCodeRegion()
   return true;
 }
 
+void Jit64::EmitVerifyBlock(JitBlock* b)
+{
+  constexpr size_t inline_verify_max_words = 16;
+  if (!jo.fastmem || b->verified_words.size() > inline_verify_max_words)
+  {
+    ABI_PushRegistersAndAdjustStack({}, 0);
+    ABI_CallFunctionPP(&JitBase::VerifyBlock, this, b);
+    ABI_PopRegistersAndAdjustStack({}, 0);
+    TEST(8, R(ABI_RETURN), R(ABI_RETURN));
+    J_CC(CC_Z, asm_routines.do_timing);
+    return;
+  }
+
+  const u8* verify_start = GetCodePtr();
+  std::vector<FixupBranch> mismatches;
+  mismatches.reserve(b->verified_words.size());
+  u32 prev_addr = 0;
+  for (size_t i = 0; i < b->verified_words.size(); ++i)
+  {
+    const JitBlock::VerifiedWord& word = b->verified_words[i];
+    if (i > 0 && word.address >= prev_addr && word.address == prev_addr + 4)
+      ADD(32, R(RSCRATCH), Imm8(4));
+    else
+      MOV(32, R(RSCRATCH), Imm32(word.address));
+    CMP(32, MComplex(RMEM, RSCRATCH, SCALE_1, 0), Imm32(Common::swap32(word.hex)));
+    mismatches.push_back(J_CC(CC_NE, Jump::Near));
+    prev_addr = word.address;
+  }
+  const u8* verify_end = GetCodePtr();
+  const u8* after_verify = verify_end;
+
+  SwitchToFarCode();
+  const u8* verify_fail_stub = GetCodePtr();
+  for (const FixupBranch& mismatch : mismatches)
+    SetJumpTarget(mismatch);
+  ABI_PushRegistersAndAdjustStack({}, 0);
+  ABI_CallFunctionPP(&JitBase::VerifyBlock, this, b);
+  ABI_PopRegistersAndAdjustStack({}, 0);
+  TEST(8, R(ABI_RETURN), R(ABI_RETURN));
+  J_CC(CC_Z, asm_routines.do_timing);
+  JMP(after_verify, true);
+  SwitchToNearCode();
+
+  if (!HasWriteFailed() && !m_far_code.HasWriteFailed())
+    m_verify_fault_temp = {verify_start, verify_end, verify_fail_stub};
+}
+
 bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 {
   js.firstFPInstructionFound = false;
@@ -735,6 +799,7 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.blockStart = em_address;
   js.curBlock = b;
   m_back_patch_info_temp.clear();
+  m_verify_fault_temp.reset();
 
   // TODO: Test if this or AlignCode16 make a difference from GetCodePtr
   b->normalEntry = AlignCode4();
@@ -743,13 +808,7 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   // VerifyBlock erased this block and pc is still its start: the dispatcher translates it again
   // from the words as they are now.
   if (RecordVerifiedWords(*b))
-  {
-    ABI_PushRegistersAndAdjustStack({}, 0);
-    ABI_CallFunctionPP(&JitBase::VerifyBlock, this, b);
-    ABI_PopRegistersAndAdjustStack({}, 0);
-    TEST(8, R(ABI_RETURN), R(ABI_RETURN));
-    J_CC(CC_Z, asm_routines.do_timing);
-  }
+    EmitVerifyBlock(b);
 
 #if defined(_DEBUG) || defined(DEBUGFAST) || defined(NAN_CHECK)
   // should help logged stack-traces become more accurate

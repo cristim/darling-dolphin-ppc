@@ -809,12 +809,10 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 
   const Common::ScopedJITPageWriteAndNoExecute enable_jit_page_writes;
 
-  std::size_t block_size = m_code_buffer.size();
-
   // Analyze the block, collect all instructions it is made of (including inlining,
   // if that is enabled), reorder instructions for optimal performance, and join joinable
   // instructions.
-  const u32 nextPC = analyzer.Analyze(em_address, &code_block, &m_code_buffer, block_size);
+  const u32 nextPC = analyzer.Analyze(em_address, &code_block, &m_code_buffer, code_buffer_size);
 
   if (code_block.m_memory_exception)
   {
@@ -865,6 +863,7 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 
       blocks.FinalizeBlock(*b, jo.enableBlocklink, code_block);
       CountTranslatedBlock(*b);
+      TrimCodeBuffer();
       return;
     }
   }
@@ -946,6 +945,68 @@ std::optional<size_t> JitArm64::SetEmitterStateToFreeCodeRegion()
   }
 }
 
+void JitArm64::EmitVerifyBlock(JitBlock* b)
+{
+  constexpr size_t inline_verify_max_words = 16;
+  if (!jo.fastmem || b->verified_words.size() > inline_verify_max_words)
+  {
+    ABI_CallFunction(&JitBase::VerifyBlock, this, b);
+    // The return value is a bool: only the low bit is defined
+    FixupBranch unchanged = TBNZ(ARM64Reg::W0, 0);
+    MOVI2R(DISPATCHER_PC, js.blockStart);
+    B(do_timing);
+    SetJumpTarget(unchanged);
+    return;
+  }
+
+  u8* verify_start = GetWritableCodePtr();
+  std::vector<FixupBranch> mismatches;
+  mismatches.reserve(b->verified_words.size());
+  u32 base_addr = 0;
+  bool have_base = false;
+  for (const JitBlock::VerifiedWord& word : b->verified_words)
+  {
+    const u32 offset = word.address - base_addr;
+    if (!have_base || word.address < base_addr || offset > 16380 || (offset & 3) != 0)
+    {
+      base_addr = word.address;
+      MOVI2R(ARM64Reg::W8, base_addr);
+      ADD(ARM64Reg::X8, MEM_REG, ARM64Reg::X8);
+      have_base = true;
+    }
+    LDR(IndexType::Unsigned, ARM64Reg::W9, ARM64Reg::X8,
+        static_cast<s32>(word.address - base_addr));
+    MOVI2R(ARM64Reg::W10, Common::swap32(word.hex));
+    CMP(ARM64Reg::W9, ARM64Reg::W10);
+    mismatches.push_back(B(CC_NEQ));
+  }
+  u8* verify_end = GetWritableCodePtr();
+  FixupBranch verified = B();
+  for (const FixupBranch& mismatch : mismatches)
+    SetJumpTarget(mismatch);
+  u8* stub_jump = GetWritableCodePtr();
+  BRK(0);
+  SetJumpTarget(verified);
+  u8* after_verify = GetWritableCodePtr();
+
+  SwitchToFarCode();
+  const u8* verify_fail_stub = GetCodePtr();
+  ABI_CallFunction(&JitBase::VerifyBlock, this, b);
+  FixupBranch unchanged = TBNZ(ARM64Reg::W0, 0);
+  MOVI2R(DISPATCHER_PC, js.blockStart);
+  B(do_timing);
+  SetJumpTarget(unchanged);
+  B(after_verify);
+  SwitchToNearCode();
+
+  if (!HasWriteFailed() && !m_far_code.HasWriteFailed())
+  {
+    ARM64XEmitter patcher(stub_jump, stub_jump + sizeof(u32));
+    patcher.B(verify_fail_stub);
+    m_fault_to_handler_temp.push_back({verify_start, verify_end, verify_fail_stub, true});
+  }
+}
+
 bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 {
   js.isLastInstruction = false;
@@ -963,14 +1024,7 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   // VerifyBlock erased this block and the dispatcher translates pc again from the words as they
   // are now.
   if (RecordVerifiedWords(*b))
-  {
-    ABI_CallFunction(&JitBase::VerifyBlock, this, b);
-    // The return value is a bool: only the low bit is defined
-    FixupBranch unchanged = TBNZ(ARM64Reg::W0, 0);
-    MOVI2R(DISPATCHER_PC, js.blockStart);
-    B(do_timing);
-    SetJumpTarget(unchanged);
-  }
+    EmitVerifyBlock(b);
 
   gpr.Start(js.gpa);
   fpr.Start(js.fpa);
