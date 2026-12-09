@@ -193,6 +193,9 @@ constexpr std::array<JitArm64OpTemplate, 90> s_table31{{
     {983, &JitArm64::stfXX},  // stfiwx
 }};
 
+// G6-a FP arithmetic (fadds, fsubs, fmuls, fdivs, fmadds, fmsubs, fnmadds, fnmsubs, fres,
+// fsqrts) stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/ClearFIFR, VE=1/ZE=1 fD preservation)
+// and Rc=1 parity require interpreter semantics.
 constexpr std::array<JitArm64OpTemplate, 0> s_table59{};
 
 // fcmpu/fcmpo, frsp, fctiw/fctiwz, and mtfs*/mcrfs stay on fallback: exact FPSCR
@@ -205,7 +208,9 @@ constexpr std::array<JitArm64OpTemplate, 5> s_table63{{
     {583, &JitArm64::mffsx},    // mffs
 }};
 
-// fsel stays on fallback: without FPCR.AH, FPCR.FZ (FPSCR.NI=1) flushes negative denormals to -0.0.
+// G6-a FP arithmetic (fadd, fsub, fmul, fdiv, fmadd, fmsub, fnmadd, fnmsub, frsqrte, fsqrt)
+// and fsel stay on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/ClearFIFR, VE=1/ZE=1 fD preservation),
+// Rc=1, and FPCR.AH (fsel with NI=1) require interpreter semantics.
 constexpr std::array<JitArm64OpTemplate, 0> s_table63_2{};
 
 constexpr std::array<JitArm64::Instruction, 64> s_dyna_op_table = []() consteval {
