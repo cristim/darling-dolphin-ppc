@@ -5,6 +5,7 @@
 
 #include <bit>
 
+#include "Common/Align.h"
 #include "Common/Arm64Emitter.h"
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
@@ -718,4 +719,188 @@ void JitArm64::sync(UGeckoInstruction inst)
   JITDISABLE(bJITLoadStoreOff);
 
   DMB(BarrierType::ISH);
+}
+
+void JitArm64::ComputeIndexedAddress(ARM64Reg addr_reg, u32 a, u32 b)
+{
+  if (a == 0)
+  {
+    if (gpr.IsImm(b))
+      MOVI2R(addr_reg, gpr.GetImm(b));
+    else
+      MOV(addr_reg, gpr.R(b));
+  }
+  else if (gpr.IsImm(a) && gpr.IsImm(b))
+  {
+    MOVI2R(addr_reg, gpr.GetImm(a) + gpr.GetImm(b));
+  }
+  else if (gpr.IsImm(a))
+  {
+    ADDI2R(addr_reg, gpr.R(b), gpr.GetImm(a), addr_reg);
+  }
+  else if (gpr.IsImm(b))
+  {
+    ADDI2R(addr_reg, gpr.R(a), gpr.GetImm(b), addr_reg);
+  }
+  else
+  {
+    ADD(addr_reg, gpr.R(a), gpr.R(b));
+  }
+}
+
+void JitArm64::lwarx(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITLoadStoreOff);
+
+  const u32 a = inst.RA, b = inst.RB, d = inst.RD;
+
+  gpr.Lock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W30);
+
+  ComputeIndexedAddress(ARM64Reg::W1, a, b);
+  ExitIfMisalignedMultiple(ARM64Reg::W1);
+
+  gpr.BindToRegister(d, false, false);
+  const ARM64Reg dest_reg = gpr.R(d);
+
+  BitSet32 regs_in_use = gpr.GetCallerSavedUsed();
+  const BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
+  // Keep W1 (EA) preserved across slow-path ReadFromJit; W0 is overwritten by the return value.
+  regs_in_use[DecodeReg(ARM64Reg::W0)] = false;
+  if (!jo.memcheck)
+    regs_in_use[DecodeReg(dest_reg)] = false;
+
+  EmitBackpatchRoutine(BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_SIZE_32, MemAccessMode::Auto,
+                       dest_reg, ARM64Reg::X1, regs_in_use, fprs_in_use);
+
+  gpr.BindToRegister(d, false, true);
+
+  STR(IndexType::Unsigned, ARM64Reg::W1, PPC_REG, PPCSTATE_OFF(reserve_address));
+  REV32(ARM64Reg::W0, dest_reg);
+  STR(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF(reserve_value));
+  MOVI2R(ARM64Reg::W0, 1);
+  STRB(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF(reserve));
+
+  gpr.Unlock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W30);
+}
+
+void JitArm64::stwcxd(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITLoadStoreOff);
+
+  const u32 a = inst.RA, b = inst.RB, s = inst.RS;
+
+  gpr.Lock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W3, ARM64Reg::W4, ARM64Reg::W30);
+
+  ComputeIndexedAddress(ARM64Reg::W1, a, b);
+  ExitIfMisalignedMultiple(ARM64Reg::W1);
+
+  if (gpr.IsImm(s))
+  {
+    const u32 desired = std::byteswap(gpr.GetImm(s));
+    if (desired == 0)
+      MOV(ARM64Reg::W3, ARM64Reg::WZR);
+    else
+      MOVI2R(ARM64Reg::W3, desired);
+  }
+  else
+  {
+    REV32(ARM64Reg::W3, gpr.R(s));
+  }
+
+  LDRB(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF(reserve));
+  FixupBranch no_reserve = CBZ(ARM64Reg::W0);
+  LDR(IndexType::Unsigned, ARM64Reg::W2, PPC_REG, PPCSTATE_OFF(reserve_address));
+  CMP(ARM64Reg::W1, ARM64Reg::W2);
+  FixupBranch addr_mismatch = B(CC_NEQ);
+
+  LDR(IndexType::Unsigned, ARM64Reg::W2, PPC_REG, PPCSTATE_OFF(reserve_value));
+
+  BitSet32 regs_in_use = gpr.GetCallerSavedUsed();
+  const BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
+  regs_in_use[DecodeReg(ARM64Reg::W0)] = false;
+  regs_in_use[DecodeReg(ARM64Reg::W1)] = false;
+  regs_in_use[DecodeReg(ARM64Reg::W2)] = false;
+  regs_in_use[DecodeReg(ARM64Reg::W3)] = false;
+  regs_in_use[DecodeReg(ARM64Reg::W4)] = false;
+
+  const auto emit_slow_cas = [&](bool is_subroutine) {
+    const ARM64Reg temp_fpr = fprs_in_use[0] ? ARM64Reg::INVALID_REG : ARM64Reg::Q0;
+    const BitSet32 early = is_subroutine ? BitSet32{30} : BitSet32{};
+    BitSet32 rest = regs_in_use & ~early;
+    if (!is_subroutine)
+      rest[DecodeReg(ARM64Reg::W30)] = false;
+    ABI_PushRegisters(early);
+    ABI_PushRegisters(rest);
+    m_float_emit.ABI_PushRegisters(fprs_in_use, ARM64Reg::X30);
+
+    FlushPPCStateBeforeSlowAccess(ARM64Reg::W4, temp_fpr);
+    ABI_CallFunction(&PowerPC::CompareAndSwapRaw32FromJit, &m_mmu, ARM64Reg::W1, ARM64Reg::W2,
+                     ARM64Reg::W3);
+
+    m_float_emit.ABI_PopRegisters(fprs_in_use, ARM64Reg::X30);
+    ABI_PopRegisters(rest);
+    if (jo.memcheck)
+    {
+      const u64 early_push_size = Common::AlignUp(early.Count(), 2) * 8;
+      WriteConditionalExceptionExit(EXCEPTION_DSI, ARM64Reg::W1, temp_fpr, early_push_size);
+    }
+    ABI_PopRegisters(early);
+    if (is_subroutine)
+      RET(ARM64Reg::X30);
+  };
+
+  if (jo.fastmem && !m_accurate_cpu_cache_enabled)
+  {
+    u8* const fast_access_start = GetWritableCodePtr();
+    ADD(ARM64Reg::X30, MEM_REG, ARM64Reg::X1);
+    const u8* const cas_loop = GetCodePtr();
+    // Upstream Arm64Emitter swaps Rn and Rt in EncodeLoadStoreExcInst while checking Is64Bit on
+    // the first non-status arg; W30/X4 and W30/X3 encode 32-bit ldaxr w4,[x30] and stlxr w4,w3,[x30].
+    LDAXR(ARM64Reg::W30, ARM64Reg::X4);
+    CMP(ARM64Reg::W4, ARM64Reg::W2);
+    FixupBranch neq = B(CC_NEQ);
+    STLXR(ARM64Reg::W4, ARM64Reg::W30, ARM64Reg::X3);
+    CBNZ(ARM64Reg::W4, cas_loop);
+    MOVI2R(ARM64Reg::W0, 1);
+    FixupBranch cas_done = B();
+    SetJumpTarget(neq);
+    CLREX();
+    MOV(ARM64Reg::W0, ARM64Reg::WZR);
+    SetJumpTarget(cas_done);
+    u8* const fast_access_end = GetWritableCodePtr();
+
+    SwitchToFarCode();
+    m_fault_to_handler_temp.push_back({
+        .fast_access_start = fast_access_start,
+        .fast_access_end = fast_access_end,
+        .slow_access_code = GetCodePtr(),
+    });
+    emit_slow_cas(true);
+    SwitchToNearCode();
+  }
+  else
+  {
+    emit_slow_cas(false);
+  }
+
+  FixupBranch store_done = B();
+  SetJumpTarget(no_reserve);
+  SetJumpTarget(addr_mismatch);
+  MOV(ARM64Reg::W0, ARM64Reg::WZR);
+  SetJumpTarget(store_done);
+
+  STRB(IndexType::Unsigned, ARM64Reg::WZR, PPC_REG, PPCSTATE_OFF(reserve));
+
+  gpr.BindCRToRegister(0, false);
+  const ARM64Reg cr0 = gpr.CR(0);
+  MOVI2R(cr0, 0x8000'0001'0000'0000ULL);
+  EOR(ARM64Reg::W0, ARM64Reg::W0, LogicalImm(1, GPRSize::B32));
+  ORR(cr0, cr0, ARM64Reg::X0);
+  LDRB(IndexType::Unsigned, ARM64Reg::W1, PPC_REG, PPCSTATE_OFF(xer_so_ov));
+  UBFX(ARM64Reg::W1, ARM64Reg::W1, 1, 1);
+  ORR(cr0, cr0, ARM64Reg::X1, ArithOption(ARM64Reg::X1, ShiftType::LSL, PowerPC::CR_EMU_SO_BIT));
+
+  gpr.Unlock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W3, ARM64Reg::W4, ARM64Reg::W30);
 }

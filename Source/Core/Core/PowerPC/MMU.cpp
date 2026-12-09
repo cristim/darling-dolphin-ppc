@@ -68,4 +68,11 @@ void WriteU64SwapFromJit(MMU& mmu, u64 var, u32 address)
 {
   GuardedFromJit(mmu, [&] { mmu.Write_U64_Swap(var, address); });
 }
+
+u32 CompareAndSwapRaw32FromJit(MMU& mmu, u32 address, u32 expected, u32 desired)
+{
+  bool stored = false;
+  GuardedFromJit(mmu, [&] { stored = mmu.CompareAndSwapRaw32(address, expected, desired); });
+  return stored ? 1 : 0;
+}
 }  // namespace PowerPC

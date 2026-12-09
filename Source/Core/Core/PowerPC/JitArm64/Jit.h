@@ -137,7 +137,10 @@ public:
   void stX(UGeckoInstruction inst);
   void lmw(UGeckoInstruction inst);
   void ExitIfMisalignedMultiple(Arm64Gen::ARM64Reg addr_reg);
+  void ComputeIndexedAddress(Arm64Gen::ARM64Reg addr_reg, u32 a, u32 b);
   void stmw(UGeckoInstruction inst);
+  void lwarx(UGeckoInstruction inst);
+  void stwcxd(UGeckoInstruction inst);
   void dcbz(UGeckoInstruction inst);
   void sync(UGeckoInstruction inst);
 
