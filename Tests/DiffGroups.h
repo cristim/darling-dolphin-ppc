@@ -55,3 +55,4 @@ extern const Group BRANCH_GROUP;  // G2: branches, CR logical operations, mfcr, 
 extern const Group LOAD_STORE_GROUP;  // G3: loads, stores, lmw, stmw, dcbz and the fences
 extern const Group SYSREG_GROUP;  // G4: system registers, trap instructions and privileged ops
 extern const Group FP_GROUP;  // G5: scalar FP loads/stores, moves, compares, conversions, FPSCR
+extern const Group FP_ARITH_GROUP;  // G6: scalar FP arithmetic, FMA, fdiv, fsqrt, fres, frsqrte
