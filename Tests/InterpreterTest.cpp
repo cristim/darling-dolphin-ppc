@@ -2688,6 +2688,53 @@ void TestPanicAbortsWithContext()
   CHECK_EQ(with.signal, SIGABRT);
 }
 
+// The core a fallback child asks for
+PowerPC::CoreType g_fallback_core;
+
+// With no address space for a translating core's code space, a context runs the interpreter and
+// says so (the cores abort in the common allocation code when a mapping fails)
+void RunWithoutCodeSpace()
+{
+  // The pages in use now, plus room for a context and its 64 KiB of guest memory, but not for the
+  // 32 MiB of code space
+  size_t pages = 0;
+  if (FILE* statm = std::fopen("/proc/self/statm", "r"))
+  {
+    if (std::fscanf(statm, "%zu", &pages) != 1)
+      pages = 0;
+    std::fclose(statm);
+  }
+  if (pages == 0)
+    std::abort();
+  const rlim_t limit = rlim_t(pages) * size_t(sysconf(_SC_PAGESIZE)) + 16 * 1024 * 1024;
+  const rlimit address_space = {limit, limit};
+  if (setrlimit(RLIMIT_AS, &address_space) != 0)
+    std::abort();
+
+  g_core = g_fallback_core;
+  Machine m;
+  if (m.context.GetCoreType() != PowerPC::CoreType::Interpreter)
+    std::abort();
+  m.Run({li(3, 42)});
+  if (s_failures != 0 || m.state.gpr[3] != 42)
+    std::abort();
+}
+
+void TestCoreFallsBackWithoutCodeSpace()
+{
+  std::vector<PowerPC::CoreType> cores = {PowerPC::CoreType::CachedInterpreter};
+#if defined(_M_ARM_64) || defined(_M_X86_64)
+  cores.push_back(PowerPC::CoreType::JIT);
+#endif
+  for (const PowerPC::CoreType core : cores)
+  {
+    g_fallback_core = core;
+    const ChildResult result = RunInChild(RunWithoutCodeSpace);
+    CHECK_EQ(result.signal, 0);
+    CHECK_EQ(result.output.find("running the interpreter") != std::string::npos, true);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -2699,6 +2746,7 @@ int main()
   const std::pair<const char*, void (*)()> once[] = {
       {"PanicAbortsWithContext", TestPanicAbortsWithContext},
       {"CoreSelection", TestCoreSelection},
+      {"CoreFallsBackWithoutCodeSpace", TestCoreFallsBackWithoutCodeSpace},
   };
   for (const auto& [name, test] : once)
   {
