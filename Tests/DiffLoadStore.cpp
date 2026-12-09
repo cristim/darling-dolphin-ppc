@@ -73,12 +73,15 @@ constexpr Op OPS[] = {
     {"stswx", Form::X, 31, 661, false, false, 1},
     {"lswi", Form::StrImm, 31, 597, true, false, 1},
     {"stswi", Form::StrImm, 31, 725, false, false, 1},
+    {"lwarx", Form::X, 31, 20, true, false, 4},
+    {"stwcx.", Form::X, 31, 150, false, false, 4},
 };
 // Where the table's groups are
 constexpr u32 NUM_LOAD_STORE = 32;  // the D and X forms, up to lmw
 constexpr u32 LMW = 32, DCBZ = 34;
 constexpr u32 FIRST_PLAIN = 35, NUM_PLAIN = 8;
 constexpr u32 FIRST_STRING = 43, NUM_STRING = 4;
+constexpr u32 FIRST_RESERVE = 47, NUM_RESERVE = 2;
 
 // r23 holds a multiple of 4, where lmw and stmw of a clean stream start
 constexpr u32 FIRST_BASE = 20, NUM_BASES = 4, ALIGNED_BASE = 23;
@@ -96,7 +99,7 @@ u32 Encode(const Op& op, u32 rt, u32 ra, u32 rb, s32 imm)
   {
   case Form::D:
   case Form::Multi: return D(op.opcd, rt, ra, imm);
-  default: return X(op.opcd, rt, ra, rb, op.xo);
+  default: return X(op.opcd, rt, ra, rb, op.xo) | (op.opcd == 31 && op.xo == 150 ? 1u : 0u);
   }
 }
 u32 Lis(u32 rd, u32 imm) { return D(15, rd, 0, s32(imm & 0xffff)); }
@@ -130,14 +133,16 @@ public:
   {
     const u32 pick = m_rng() % 100;
     const Op* op;
-    if (pick < 70)
+    if (pick < 66)
       op = &OPS[Below(NUM_LOAD_STORE)];
-    else if (pick < 80)
+    else if (pick < 74)
       op = &OPS[LMW + Below(2)];
-    else if (pick < 86)
+    else if (pick < 80)
       op = &OPS[DCBZ];
-    else if (pick < 96)
+    else if (pick < 88)
       op = &OPS[FIRST_PLAIN + Below(NUM_PLAIN)];
+    else if (pick < 94)
+      op = &OPS[FIRST_RESERVE + Below(NUM_RESERVE)];
     else if (m_clean)
       op = &OPS[FIRST_STRING + 1 + 2 * Below(2)];  // stswx, stswi: lswx and lswi write any register
     else
@@ -435,6 +440,90 @@ void FenceCases(std::vector<Case>& cases)
   }
 }
 
+// lwarx and stwcx.: alignment, DSI, reservation match/mismatch, CAS mismatch, XER.SO, aliasing
+void ReservationCases(std::vector<Case>& cases)
+{
+  const Op& lwarx_op = OPS[FIRST_RESERVE];
+  const Op& stwcx_op = OPS[FIRST_RESERVE + 1];
+  const u32 stw_op = Encode(OPS[12], 6, R_A, 0, 0);
+  const u32 cmpwi_0 = 11u << 26 | 5u << 16;  // cmpwi cr0, r5, 0
+
+  for (const u32 so_ov : {0u, 1u, 2u, 3u})
+  {
+    Case ok = Targeted("lwarx+stwcx ok so_ov=" + std::to_string(so_ov),
+                       {Encode(lwarx_op, 5, R_A, R_B, 0), Addi(5, 5, 1),
+                        Encode(stwcx_op, 5, R_A, R_B, 0)},
+                       DATA_ADDRESS + 0x100, 4);
+    ok.preset_xer = true;
+    ok.xer_so_ov = so_ov;
+    cases.push_back(std::move(ok));
+
+    Case mismatch = Targeted("lwarx+stw+stwcx mismatch so_ov=" + std::to_string(so_ov),
+                             {Encode(lwarx_op, 5, R_A, 0, 0), stw_op, Addi(5, 5, 1),
+                              Encode(stwcx_op, 5, R_A, 0, 0)},
+                             DATA_ADDRESS + 0x104, 0);
+    mismatch.gprs.push_back({R_B, 0});
+    mismatch.preset_xer = true;
+    mismatch.xer_so_ov = so_ov;
+    cases.push_back(std::move(mismatch));
+  }
+
+  // Different address and missing reservation: must not fault on unmapped or read-only addresses
+  for (const u32 target : {DATA_ADDRESS + 0x108, 0u, CODE_ADDRESS})
+  {
+    cases.push_back(Targeted("lwarx+stwcx addr mismatch at " + std::to_string(target),
+                             {Encode(lwarx_op, 5, R_A, 0, 0), Encode(stwcx_op, 6, 0, R_B, 0)},
+                             DATA_ADDRESS + 0x100, target));
+    cases.push_back(Targeted("stwcx no reserve at " + std::to_string(target),
+                             {Encode(lwarx_op, 5, R_A, 0, 0), Encode(stwcx_op, 6, R_A, 0, 0),
+                              Encode(stwcx_op, 6, 0, R_B, 0)},
+                             DATA_ADDRESS + 0x100, target));
+  }
+
+  // Read-only page with matching reservation after lwarx: must raise DSI and keep reservation
+  cases.push_back(Targeted("lwarx+stwcx ro dsi",
+                           {Encode(lwarx_op, 5, R_A, 0, 0), Encode(stwcx_op, 5, R_A, 0, 0)},
+                           CODE_ADDRESS, 0));
+  // Faulting stwcx. after dirty CR0: CR0 must keep its prior value
+  cases.push_back(Targeted("lwarx+stwcx ro dsi dirty cr0",
+                           {Encode(lwarx_op, 5, R_A, 0, 0), Addi(6, 0, 1), 11u << 26 | 6u << 16,
+                            Encode(stwcx_op, 5, R_A, 0, 0), Addi(5, 0, 0x5678)},
+                           CODE_ADDRESS, 0));
+  // Unmapped lwarx: must raise DSI without modifying rD (including dirty / dirty imm rD) or reserve
+  cases.push_back(Targeted("lwarx unmapped dsi", {Encode(lwarx_op, R_A, R_A, R_B, 0)},
+                           WINDOW_ADDRESS - 4, 0));
+  cases.push_back(Targeted("lwarx unmapped dirty rd",
+                           {Addi(5, R_A, 7), Encode(lwarx_op, 5, R_A, R_B, 0), Addi(5, 0, 0x5678)},
+                           WINDOW_ADDRESS - 4, 0));
+  cases.push_back(Targeted("lwarx unmapped dirty imm rd",
+                           {Addi(5, 0, 0x1234), Encode(lwarx_op, 5, R_A, R_B, 0),
+                            Addi(5, 0, 0x5678)},
+                           WINDOW_ADDRESS - 4, 0));
+
+  // Misalignment after dirty registers and after a valid lwarx
+  for (const u32 off : {1u, 2u, 3u})
+  {
+    cases.push_back(Targeted("lwarx misaligned +" + std::to_string(off),
+                             {Addi(5, 0, 0x1234), cmpwi_0, Encode(lwarx_op, R_A, R_A, R_B, 0),
+                              Addi(5, 0, 0x5678)},
+                             DATA_ADDRESS + 0x100 + off, 0));
+    cases.push_back(Targeted("stwcx misaligned +" + std::to_string(off),
+                             {Encode(lwarx_op, 5, R_A, 0, 0), cmpwi_0,
+                              Encode(stwcx_op, 5, R_A, R_B, 0), Addi(5, 0, 0x5678)},
+                             DATA_ADDRESS + 0x100, off));
+  }
+
+  // Register aliasing: rD == rA, rD == rB, rA == 0, rA == rB
+  cases.push_back(Targeted("lwarx rd=ra", {Encode(lwarx_op, R_A, R_A, R_B, 0)},
+                           DATA_ADDRESS + 0x100, 8));
+  cases.push_back(Targeted("lwarx rd=rb", {Encode(lwarx_op, R_B, R_A, R_B, 0)},
+                           DATA_ADDRESS + 0x100, 8));
+  cases.push_back(Targeted("lwarx ra=0", {Encode(lwarx_op, 5, 0, R_B, 0)},
+                           0, DATA_ADDRESS + 0x104));
+  cases.push_back(Targeted("lwarx ra=rb", {Encode(lwarx_op, 5, R_A, R_A, 0)},
+                           (DATA_ADDRESS + 0x100) / 2, 0));
+}
+
 std::vector<Case> LoadStoreEdgeCases()
 {
   std::vector<Case> cases;
@@ -443,6 +532,7 @@ std::vector<Case> LoadStoreEdgeCases()
   MultipleCases(cases);
   MisalignedAfterWriteCases(cases);
   FenceCases(cases);
+  ReservationCases(cases);
   return cases;
 }
 }  // namespace

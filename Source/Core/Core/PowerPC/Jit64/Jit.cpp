@@ -543,18 +543,32 @@ void Jit64::isync(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITBranchOff);
+  FlushCarry();
 
-  gpr.Flush();
-  fpr.Flush();
-  // A linked exit skips dispatcher_no_check, so isync drains pending invalidations before the next
-  // block (plan section 3).
+  // A linked exit skips dispatcher_no_check, so isync drains pending invalidations before
+  // continuing (plan section 3).
   MOV(64, R(RSCRATCH), ImmPtr(&GetPendingInvalidationsFlag()));
   CMP(8, MatR(RSCRATCH), Imm8(0));
-  FixupBranch no_pending = J_CC(CC_Z);
-  MOV(32, R(RSCRATCH), Imm32(js.compilerPC + 4));
-  WriteExitDestInRSCRATCH();
-  SetJumpTarget(no_pending);
-  WriteExit(js.compilerPC + 4);
+  FixupBranch pending = J_CC(CC_NE, Jump::Near);
+
+  SwitchToFarCode();
+  SetJumpTarget(pending);
+  {
+    RCForkGuard gpr_guard = gpr.Fork();
+    RCForkGuard fpr_guard = fpr.Fork();
+    gpr.Flush();
+    fpr.Flush();
+    MOV(32, R(RSCRATCH), Imm32(js.compilerPC + 4));
+    WriteExitDestInRSCRATCH();
+  }
+  SwitchToNearCode();
+
+  if (!analyzer.HasOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE))
+  {
+    gpr.Flush();
+    fpr.Flush();
+    WriteExit(js.compilerPC + 4);
+  }
 }
 
 // Leaves the block with pc at the instruction that raised an exception. The host is called from

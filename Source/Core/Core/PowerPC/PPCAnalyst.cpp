@@ -520,6 +520,11 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
         // Seen in NES games
         conditional_continue = true;
       }
+      else if (inst.OPCD == 19 && inst.SUBOP10 == 150)
+      {
+        // isync exits to drain invalidations when pending, otherwise continues inline
+        conditional_continue = true;
+      }
     }
 
     if (follow && numFollows < BRANCH_FOLLOWING_THRESHOLD)
