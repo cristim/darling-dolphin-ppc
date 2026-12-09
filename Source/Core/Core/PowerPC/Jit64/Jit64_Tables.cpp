@@ -193,6 +193,9 @@ constexpr std::array<Jit64OpTemplate, 90> s_table31{{
     {983, &Jit64::stfiwx},  // stfiwx
 }};
 
+// G6-x FP arithmetic (fadds, fsubs, fmuls, fdivs, fmadds, fmsubs, fnmadds, fnmsubs, fres,
+// fsqrts) stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/FI/FR/ClearFIFR, VE=1/ZE=1 fD
+// preservation), -0.0 fres ZX, and Rc=1 parity require interpreter semantics (fsqrts unimplemented).
 constexpr std::array<Jit64OpTemplate, 0> s_table59{};
 
 // fcmpu/fcmpo, frsp, and fctiw/fctiwz stay on fallback: exact FPSCR (VXSNAN/VXVC/VXCVI/
@@ -210,6 +213,9 @@ constexpr std::array<Jit64OpTemplate, 10> s_table63{{
     {711, &Jit64::mtfsfx},  // mtfsfx
 }};
 
+// G6-x FP arithmetic (fadd, fsub, fmul, fdiv, fmadd, fmsub, fnmadd, fnmsub, frsqrte, fsqrt)
+// stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/FI/FR/ClearFIFR, VE=1/ZE=1 fD preservation)
+// and Rc=1 parity require interpreter semantics (fsqrt unimplemented).
 constexpr std::array<Jit64OpTemplate, 1> s_table63_2{{
     {23, &Jit64::fselx},  // fselx
 }};
