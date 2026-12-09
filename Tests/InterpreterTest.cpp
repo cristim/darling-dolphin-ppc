@@ -2595,6 +2595,11 @@ void TestCoreSelection()
   using PowerPC::CoreType;
   unsetenv("DARLING_PPC_CORE");
   CHECK_EQ(PowerPC::SelectCore() == PowerPC::DEFAULT_CORE, true);
+#if defined(_M_ARM_64) || defined(_M_X86_64)
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::JIT, true);
+#else
+  CHECK_EQ(PowerPC::SelectCore() == CoreType::Interpreter, true);
+#endif
   setenv("DARLING_PPC_CORE", "interpreter", 1);
   CHECK_EQ(PowerPC::SelectCore() == CoreType::Interpreter, true);
   setenv("DARLING_PPC_CORE", "cached", 1);
