@@ -125,4 +125,5 @@ void WriteFromJit(MMU& mmu, Common::MakeAtLeastU32<T> var, u32 address);
 void WriteU16SwapFromJit(MMU& mmu, u32 var, u32 address);
 void WriteU32SwapFromJit(MMU& mmu, u32 var, u32 address);
 void WriteU64SwapFromJit(MMU& mmu, u64 var, u32 address);
+u32 CompareAndSwapRaw32FromJit(MMU& mmu, u32 address, u32 expected, u32 desired);
 }  // namespace PowerPC

@@ -93,7 +93,7 @@ constexpr std::array<Jit64OpTemplate, 12> s_table19{{
     {150, &Jit64::isync},  // isync
 }};
 
-constexpr std::array<Jit64OpTemplate, 90> s_table31{{
+constexpr std::array<Jit64OpTemplate, 92> s_table31{{
     {4, &Jit64::twX},         // tw
     {266, &Jit64::addx},      // addx
     {778, &Jit64::addx},      // addox
@@ -179,8 +179,10 @@ constexpr std::array<Jit64OpTemplate, 90> s_table31{{
     {278, &Jit64::DoNothing},  // dcbt
     {758, &Jit64::DoNothing},  // dcba
 
-    {598, &Jit64::sync},  // sync
-    {854, &Jit64::sync},  // eieio
+    {598, &Jit64::sync},    // sync
+    {854, &Jit64::sync},    // eieio
+    {20, &Jit64::lwarx},    // lwarx
+    {150, &Jit64::stwcxd},  // stwcxd
 
     {535, &Jit64::lfXXX},   // lfsx
     {567, &Jit64::lfXXX},   // lfsux
@@ -213,11 +215,21 @@ constexpr std::array<Jit64OpTemplate, 10> s_table63{{
     {711, &Jit64::mtfsfx},  // mtfsfx
 }};
 
-// G6-x FP arithmetic (fadd, fsub, fmul, fdiv, fmadd, fmsub, fnmadd, fnmsub, frsqrte, fsqrt)
-// stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/FI/FR/ClearFIFR, VE=1/ZE=1 fD preservation)
-// and Rc=1 parity require interpreter semantics (fsqrt unimplemented).
-constexpr std::array<Jit64OpTemplate, 1> s_table63_2{{
-    {23, &Jit64::fselx},  // fselx
+// Double-precision FP arithmetic (fadd, fsub, fmul, fdiv, fmadd, fmsub, fnmadd, fnmsub, fsqrt)
+// uses a guarded native fast path for Rc=0 finite inputs (nonzero divisor for fdiv, non-negative
+// or -0.0 for fsqrt, FMA support required for FMA ops) and falls back to the interpreter otherwise.
+// frsqrte stays on fallback for exact FPSCR and VE=1/ZE=1 fD parity.
+constexpr std::array<Jit64OpTemplate, 10> s_table63_2{{
+    {18, &Jit64::fp_arith},  // fdivx
+    {20, &Jit64::fp_arith},  // fsubx
+    {21, &Jit64::fp_arith},  // faddx
+    {22, &Jit64::fsqrtx},    // fsqrtx
+    {23, &Jit64::fselx},     // fselx
+    {25, &Jit64::fp_arith},  // fmulx
+    {28, &Jit64::fmaddXX},   // fmsubx
+    {29, &Jit64::fmaddXX},   // fmaddx
+    {30, &Jit64::fmaddXX},   // fnmsubx
+    {31, &Jit64::fmaddXX},   // fnmaddx
 }};
 
 constexpr std::array<Jit64::Instruction, 64> s_dyna_op_table = []() consteval {

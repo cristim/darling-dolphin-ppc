@@ -93,7 +93,7 @@ constexpr std::array<JitArm64OpTemplate, 12> s_table19{{
     {150, &JitArm64::isync},  // isync
 }};
 
-constexpr std::array<JitArm64OpTemplate, 90> s_table31{{
+constexpr std::array<JitArm64OpTemplate, 92> s_table31{{
     {4, &JitArm64::twx},       // tw
     {266, &JitArm64::addx},     // addx
     {778, &JitArm64::addx},     // addox
@@ -181,6 +181,8 @@ constexpr std::array<JitArm64OpTemplate, 90> s_table31{{
     {598, &JitArm64::sync},   // sync
     {854, &JitArm64::sync},   // eieio
     {982, &JitArm64::icbi},   // icbi
+    {20, &JitArm64::lwarx},   // lwarx
+    {150, &JitArm64::stwcxd}, // stwcxd
 
     {535, &JitArm64::lfXX},   // lfsx
     {567, &JitArm64::lfXX},   // lfsux
