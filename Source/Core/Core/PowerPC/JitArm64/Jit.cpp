@@ -1050,7 +1050,7 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       if (!bJITRegisterCacheOff)
       {
         gpr.DiscardRegisters(op.gprDiscardable);
-        fpr.DiscardRegisters(op.fprDiscardable);
+        // FP conversions/arithmetic leave fD untouched on SNaN/enabled-exception when VE=1.
         gpr.DiscardCRRegisters(op.crDiscardable);
       }
       gpr.FlushRegisters(~(op.gprWillBeRead | op.gprWillBeWritten) & (op.regsIn | op.regsOut),

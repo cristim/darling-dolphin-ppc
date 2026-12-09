@@ -329,73 +329,40 @@ void JitArm64::fp_logic(UGeckoInstruction inst)
   const u32 d = inst.FD;
   const u32 op10 = inst.SUBOP10;
 
-  bool packed = inst.OPCD == 4;
-
   // MR with source === dest => no-op
   if (op10 == 72 && b == d)
     return;
 
-  const bool single = fpr.IsSingle(b, !packed);
+  const bool single = fpr.IsSingle(b, true);
   const u8 size = single ? 32 : 64;
 
-  if (packed)
+  const RegType type = single ? RegType::LowerPairSingle : RegType::LowerPair;
+  const auto reg_encoder = single ? EncodeRegToSingle : EncodeRegToDouble;
+
+  const ARM64Reg VB = fpr.R(b, type);
+  const ARM64Reg VD = fpr.RW(d, type);
+
+  switch (op10)
   {
-    const RegType type = single ? RegType::Single : RegType::Register;
-    const auto reg_encoder = single ? EncodeRegToDouble : EncodeRegToQuad;
-
-    const ARM64Reg VB = reg_encoder(fpr.R(b, type));
-    const ARM64Reg VD = reg_encoder(fpr.RW(d, type));
-
-    switch (op10)
-    {
-    case 40:
-      m_float_emit.FNEG(size, VD, VB);
-      break;
-    case 72:
-      m_float_emit.ORR(VD, VB, VB);
-      break;
-    case 136:
-      m_float_emit.FABS(size, VD, VB);
-      m_float_emit.FNEG(size, VD, VD);
-      break;
-    case 264:
-      m_float_emit.FABS(size, VD, VB);
-      break;
-    default:
-      ASSERT_MSG(DYNA_REC, 0, "fp_logic");
-      break;
-    }
-  }
-  else
-  {
-    const RegType type = single ? RegType::LowerPairSingle : RegType::LowerPair;
-    const auto reg_encoder = single ? EncodeRegToSingle : EncodeRegToDouble;
-
-    const ARM64Reg VB = fpr.R(b, type);
-    const ARM64Reg VD = fpr.RW(d, type);
-
-    switch (op10)
-    {
-    case 40:
-      m_float_emit.FNEG(reg_encoder(VD), reg_encoder(VB));
-      break;
-    case 72:
-      m_float_emit.INS(size, VD, 0, VB, 0);
-      break;
-    case 136:
-      m_float_emit.FABS(reg_encoder(VD), reg_encoder(VB));
-      m_float_emit.FNEG(reg_encoder(VD), reg_encoder(VD));
-      break;
-    case 264:
-      m_float_emit.FABS(reg_encoder(VD), reg_encoder(VB));
-      break;
-    default:
-      ASSERT_MSG(DYNA_REC, 0, "fp_logic");
-      break;
-    }
+  case 40:
+    m_float_emit.FNEG(reg_encoder(VD), reg_encoder(VB));
+    break;
+  case 72:
+    m_float_emit.INS(size, VD, 0, VB, 0);
+    break;
+  case 136:
+    m_float_emit.FABS(reg_encoder(VD), reg_encoder(VB));
+    m_float_emit.FNEG(reg_encoder(VD), reg_encoder(VD));
+    break;
+  case 264:
+    m_float_emit.FABS(reg_encoder(VD), reg_encoder(VB));
+    break;
+  default:
+    ASSERT_MSG(DYNA_REC, 0, "fp_logic");
+    break;
   }
 
-  ASSERT_MSG(DYNA_REC, single == fpr.IsSingle(b, !packed),
+  ASSERT_MSG(DYNA_REC, single == fpr.IsSingle(b, true),
              "Register allocation turned singles into doubles in the middle of fp_logic");
 }
 
@@ -473,7 +440,7 @@ void JitArm64::frspx(UGeckoInstruction inst)
   }
 }
 
-void JitArm64::FloatCompare(UGeckoInstruction inst, bool upper)
+void JitArm64::FloatCompare(UGeckoInstruction inst)
 {
   const bool fprf = m_fprf && js.op->wantsFPRF;
 
@@ -493,16 +460,12 @@ void JitArm64::FloatCompare(UGeckoInstruction inst, bool upper)
   const bool input_ftz_workaround =
       !m_host_afp && (!js.fpr_is_store_safe[a] || !js.fpr_is_store_safe[b]);
 
-  const bool singles = fpr.IsSingle(a, !upper) && fpr.IsSingle(b, !upper) && !input_ftz_workaround;
+  const bool singles = fpr.IsSingle(a, true) && fpr.IsSingle(b, true) && !input_ftz_workaround;
   const RegType lower_type = singles ? RegType::LowerPairSingle : RegType::LowerPair;
-  const RegType upper_type = singles ? RegType::Single : RegType::Register;
   const auto reg_encoder = singles ? EncodeRegToSingle : EncodeRegToDouble;
-  const auto paired_reg_encoder = singles ? EncodeRegToDouble : EncodeRegToQuad;
 
-  const bool upper_a = upper && !js.op->fprIsDuplicated[a];
-  const bool upper_b = upper && !js.op->fprIsDuplicated[b];
-  ARM64Reg VA = reg_encoder(fpr.R(a, upper_a ? upper_type : lower_type));
-  ARM64Reg VB = reg_encoder(fpr.R(b, upper_b ? upper_type : lower_type));
+  ARM64Reg VA = reg_encoder(fpr.R(a, lower_type));
+  ARM64Reg VB = reg_encoder(fpr.R(b, lower_type));
 
   gpr.BindCRToRegister(crf, false);
   const ARM64Reg XA = gpr.CR(crf);
@@ -515,31 +478,7 @@ void JitArm64::FloatCompare(UGeckoInstruction inst, bool upper)
     AND(fpscr_reg, fpscr_reg, LogicalImm(~FPCC_MASK, GPRSize::B32));
   }
 
-  {
-    Arm64FPRCache::ScopedARM64Reg V0Q;
-    Arm64FPRCache::ScopedARM64Reg V1Q;
-    if (upper_a)
-    {
-      V0Q = fpr.GetScopedReg();
-      m_float_emit.DUP(singles ? 32 : 64, paired_reg_encoder(V0Q), paired_reg_encoder(VA), 1);
-      VA = reg_encoder(V0Q);
-    }
-    if (upper_b)
-    {
-      if (a == b)
-      {
-        VB = VA;
-      }
-      else
-      {
-        V1Q = fpr.GetScopedReg();
-        m_float_emit.DUP(singles ? 32 : 64, paired_reg_encoder(V1Q), paired_reg_encoder(VB), 1);
-        VB = reg_encoder(V1Q);
-      }
-    }
-
-    m_float_emit.FCMP(VA, VB);
-  }
+  m_float_emit.FCMP(VA, VB);
 
   FixupBranch pNaN, pLesser, pGreater;
   FixupBranch continue1, continue2, continue3;
@@ -742,14 +681,8 @@ void JitArm64::frsqrtex(UGeckoInstruction inst)
 // instructions, they must convert floats bitexact and never flush denormals to zero or turn SNaNs
 // into QNaNs. This means we can't just use FCVT/FCVTL/FCVTN.
 
-void JitArm64::ConvertDoubleToSingleLower(size_t guest_reg, ARM64Reg dest_reg, ARM64Reg src_reg)
+void JitArm64::ConvertDoubleToSingleLower(ARM64Reg dest_reg, ARM64Reg src_reg)
 {
-  if (js.fpr_is_store_safe[guest_reg] && js.op->fprIsSingle[guest_reg])
-  {
-    m_float_emit.FCVT(32, 64, EncodeRegToDouble(dest_reg), EncodeRegToDouble(src_reg));
-    return;
-  }
-
   FlushCarry();
 
   const BitSet32 gpr_saved = gpr.GetCallerSavedUsed() & BitSet32{0, 1, 2, 3, 30};

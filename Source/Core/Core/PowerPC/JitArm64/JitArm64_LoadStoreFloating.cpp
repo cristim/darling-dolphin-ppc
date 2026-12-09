@@ -9,8 +9,6 @@
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
 
-#include "Core/Core.h"
-#include "Core/CoreTiming.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCTables.h"
@@ -70,6 +68,7 @@ void JitArm64::lfXX(UGeckoInstruction inst)
     flags |= BackPatchInfo::FLAG_SIZE_64;
     break;
   }
+  FALLBACK_IF(update && a == 0);
 
   u32 imm_addr = 0;
   bool is_immediate = false;
@@ -82,7 +81,6 @@ void JitArm64::lfXX(UGeckoInstruction inst)
   if (jo.memcheck || !jo.fastmem)
     gpr.Lock(ARM64Reg::W0);
 
-  const ARM64Reg VD = fpr.RW(inst.FD, type, false);
   ARM64Reg addr_reg = ARM64Reg::W1;
 
   if (update)
@@ -157,12 +155,16 @@ void JitArm64::lfXX(UGeckoInstruction inst)
   if (is_immediate)
     MOVI2R(XA, imm_addr);
 
+  ExitIfMisalignedMultiple(addr_reg);
+
   const bool early_update = !jo.memcheck;
   if (update && early_update)
   {
     gpr.BindToRegister(a, false);
     MOV(gpr.R(a), addr_reg);
   }
+
+  auto temp_reg = fpr.GetScopedReg();
 
   BitSet32 regs_in_use = gpr.GetCallerSavedUsed();
   BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
@@ -171,20 +173,12 @@ void JitArm64::lfXX(UGeckoInstruction inst)
   if (jo.memcheck || !jo.fastmem)
     regs_in_use[DecodeReg(ARM64Reg::W0)] = false;
   fprs_in_use[DecodeReg(ARM64Reg::Q0)] = false;
-  if (!jo.memcheck)
-    fprs_in_use[DecodeReg(VD)] = false;
+  fprs_in_use[DecodeReg(temp_reg)] = false;
 
-  if (is_immediate && m_mmu.IsOptimizableRAMAddress(imm_addr, BackPatchInfo::GetFlagSize(flags)))
-  {
-    EmitBackpatchRoutine(flags, MemAccessMode::AlwaysFastAccess, VD, XA, regs_in_use, fprs_in_use);
-  }
-  else
-  {
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, VD, XA, regs_in_use, fprs_in_use);
-  }
+  EmitBackpatchRoutine(flags, MemAccessMode::Auto, temp_reg, XA, regs_in_use, fprs_in_use);
 
-  const ARM64Reg VD_again = fpr.RW(inst.FD, type, true);
-  ASSERT(VD == VD_again);
+  const ARM64Reg VD = fpr.RW(inst.FD, type, true);
+  m_float_emit.INS(64, VD, 0, temp_reg, 0);
 
   if (update && !early_update)
   {
@@ -260,6 +254,7 @@ void JitArm64::stfXX(UGeckoInstruction inst)
     flags |= BackPatchInfo::FLAG_SIZE_64;
     break;
   }
+  FALLBACK_IF(update && a == 0);
 
   u32 imm_addr = 0;
   bool is_immediate = false;
@@ -274,7 +269,7 @@ void JitArm64::stfXX(UGeckoInstruction inst)
   if (want_single && !have_single)
   {
     auto single_reg = fpr.GetScopedReg();
-    ConvertDoubleToSingleLower(inst.FS, single_reg, V0);
+    ConvertDoubleToSingleLower(single_reg, V0);
     V0 = std::move(single_reg);
   }
 
@@ -356,8 +351,14 @@ void JitArm64::stfXX(UGeckoInstruction inst)
   bool addr_reg_set = !is_immediate;
   const auto set_addr_reg_if_needed = [&] {
     if (!addr_reg_set)
+    {
       MOVI2R(XA, imm_addr);
+      addr_reg_set = true;
+    }
   };
+
+  set_addr_reg_if_needed();
+  ExitIfMisalignedMultiple(addr_reg);
 
   const bool early_update = !jo.memcheck;
   if (update && early_update)
@@ -376,47 +377,8 @@ void JitArm64::stfXX(UGeckoInstruction inst)
     regs_in_use[DecodeReg(ARM64Reg::W0)] = false;
   fprs_in_use[DecodeReg(ARM64Reg::Q0)] = false;
 
-  if (is_immediate)
-  {
-    if (jo.optimizeGatherPipe && m_mmu.IsOptimizableGatherPipeWrite(imm_addr))
-    {
-      int accessSize;
-      if (flags & BackPatchInfo::FLAG_SIZE_64)
-        accessSize = 64;
-      else
-        accessSize = 32;
-
-      LDR(IndexType::Unsigned, ARM64Reg::X2, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
-
-      if (flags & BackPatchInfo::FLAG_SIZE_64)
-        m_float_emit.REV64(8, ARM64Reg::Q0, V0);
-      else if (flags & BackPatchInfo::FLAG_SIZE_32)
-        m_float_emit.REV32(8, ARM64Reg::D0, V0);
-
-      m_float_emit.STR(accessSize, IndexType::Post, accessSize == 64 ? ARM64Reg::Q0 : ARM64Reg::D0,
-                       ARM64Reg::X2, accessSize >> 3);
-
-      STR(IndexType::Unsigned, ARM64Reg::X2, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
-      js.fifoBytesSinceCheck += accessSize >> 3;
-    }
-    else if (m_mmu.IsOptimizableRAMAddress(imm_addr, BackPatchInfo::GetFlagSize(flags)))
-    {
-      set_addr_reg_if_needed();
-      EmitBackpatchRoutine(flags, MemAccessMode::AlwaysFastAccess, V0, XA, regs_in_use,
-                           fprs_in_use);
-    }
-    else
-    {
-      set_addr_reg_if_needed();
-      EmitBackpatchRoutine(flags, MemAccessMode::AlwaysSlowAccess, V0, XA, regs_in_use,
-                           fprs_in_use);
-    }
-  }
-  else
-  {
-    set_addr_reg_if_needed();
-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, V0, XA, regs_in_use, fprs_in_use);
-  }
+  set_addr_reg_if_needed();
+  EmitBackpatchRoutine(flags, MemAccessMode::Auto, V0, XA, regs_in_use, fprs_in_use);
 
   if (update && !early_update)
   {

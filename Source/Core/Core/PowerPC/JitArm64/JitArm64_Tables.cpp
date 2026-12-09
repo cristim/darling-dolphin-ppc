@@ -17,7 +17,7 @@ struct JitArm64OpTemplate
   JitArm64::Instruction fn;
 };
 
-constexpr std::array<JitArm64OpTemplate, 41> s_primary_table{{
+constexpr std::array<JitArm64OpTemplate, 49> s_primary_table{{
     {3, &JitArm64::twx},             // twi
     {19, &JitArm64::DynaRunTable19},  // RunTable19
     {31, &JitArm64::DynaRunTable31},  // RunTable31
@@ -65,6 +65,15 @@ constexpr std::array<JitArm64OpTemplate, 41> s_primary_table{{
 
     {46, &JitArm64::lmw},   // lmw
     {47, &JitArm64::stmw},  // stmw
+
+    {48, &JitArm64::lfXX},   // lfs
+    {49, &JitArm64::lfXX},   // lfsu
+    {50, &JitArm64::lfXX},   // lfd
+    {51, &JitArm64::lfXX},   // lfdu
+    {52, &JitArm64::stfXX},  // stfs
+    {53, &JitArm64::stfXX},  // stfsu
+    {54, &JitArm64::stfXX},  // stfd
+    {55, &JitArm64::stfXX},  // stfdu
 }};
 
 constexpr std::array<JitArm64OpTemplate, 12> s_table19{{
@@ -84,7 +93,7 @@ constexpr std::array<JitArm64OpTemplate, 12> s_table19{{
     {150, &JitArm64::isync},  // isync
 }};
 
-constexpr std::array<JitArm64OpTemplate, 81> s_table31{{
+constexpr std::array<JitArm64OpTemplate, 90> s_table31{{
     {4, &JitArm64::twx},       // tw
     {266, &JitArm64::addx},     // addx
     {778, &JitArm64::addx},     // addox
@@ -172,12 +181,31 @@ constexpr std::array<JitArm64OpTemplate, 81> s_table31{{
     {598, &JitArm64::sync},   // sync
     {854, &JitArm64::sync},   // eieio
     {982, &JitArm64::icbi},   // icbi
+
+    {535, &JitArm64::lfXX},   // lfsx
+    {567, &JitArm64::lfXX},   // lfsux
+    {599, &JitArm64::lfXX},   // lfdx
+    {631, &JitArm64::lfXX},   // lfdux
+    {663, &JitArm64::stfXX},  // stfsx
+    {695, &JitArm64::stfXX},  // stfsux
+    {727, &JitArm64::stfXX},  // stfdx
+    {759, &JitArm64::stfXX},  // stfdux
+    {983, &JitArm64::stfXX},  // stfiwx
 }};
 
 constexpr std::array<JitArm64OpTemplate, 0> s_table59{};
 
-constexpr std::array<JitArm64OpTemplate, 0> s_table63{};
+// fcmpu/fcmpo, frsp, fctiw/fctiwz, and mtfs*/mcrfs stay on fallback: exact FPSCR
+// (VXSNAN/VXVC/VXCVI/FI/FR/XX/OX/UX, reserved bit 20, FEX/VX) or fctiw -0.0 0xfff80001 parity.
+constexpr std::array<JitArm64OpTemplate, 5> s_table63{{
+    {40, &JitArm64::fp_logic},  // fneg
+    {72, &JitArm64::fp_logic},  // fmr
+    {136, &JitArm64::fp_logic}, // fnabs
+    {264, &JitArm64::fp_logic}, // fabs
+    {583, &JitArm64::mffsx},    // mffs
+}};
 
+// fsel stays on fallback: without FPCR.AH, FPCR.FZ (FPSCR.NI=1) flushes negative denormals to -0.0.
 constexpr std::array<JitArm64OpTemplate, 0> s_table63_2{};
 
 constexpr std::array<JitArm64::Instruction, 64> s_dyna_op_table = []() consteval {

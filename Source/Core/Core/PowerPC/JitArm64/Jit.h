@@ -155,7 +155,7 @@ public:
   void fresx(UGeckoInstruction inst);
   void frsqrtex(UGeckoInstruction inst);
 
-  void ConvertDoubleToSingleLower(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
+  void ConvertDoubleToSingleLower(Arm64Gen::ARM64Reg dest_reg,
                                   Arm64Gen::ARM64Reg src_reg);
   void ConvertSingleToDoubleLower(size_t guest_reg, Arm64Gen::ARM64Reg dest_reg,
                                   Arm64Gen::ARM64Reg src_reg,
@@ -164,7 +164,7 @@ public:
                                  Arm64Gen::ARM64Reg src_reg,
                                  Arm64Gen::ARM64Reg scratch_reg = Arm64Gen::ARM64Reg::INVALID_REG);
 
-  void FloatCompare(UGeckoInstruction inst, bool upper = false);
+  void FloatCompare(UGeckoInstruction inst);
 
   bool IsFPRStoreSafe(size_t guest_reg) const;
 
