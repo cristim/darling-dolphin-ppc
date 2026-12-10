@@ -60,3 +60,4 @@ extern const Group SYSREG_GROUP;  // G4: system registers, trap instructions and
 extern const Group FP_GROUP;  // G5: scalar FP loads/stores, moves, compares, conversions, FPSCR
 extern const Group FP_ARITH_GROUP;  // G6: scalar FP arithmetic, FMA, fdiv, fsqrt, fres, frsqrte
 extern const Group FP_CONV_GROUP;  // G7: fcmpu/fcmpo, frsp, fctiw/fctiwz and fsel on edge values
+extern const Group FP_SCR_GROUP;  // G8: mtfsb0/1, mtfsfi, mtfsf, mcrfs and mffs on unreachable FPSCRs
