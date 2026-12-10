@@ -76,6 +76,7 @@ constexpr u32 cmplw(u32 crf, u32 ra, u32 rb) { return X(32, crf << 2, ra, rb); }
 constexpr u32 isync() { return (19u << 26) | (150 << 1); }
 constexpr u32 bne(s32 offset) { return (16u << 26) | (4u << 21) | (2u << 16) | (u32(offset) & 0xfffc); }
 constexpr u32 mtfsfi(u32 crfd, u32 imm) { return (63u << 26) | (crfd << 23) | (imm << 12) | (134 << 1); }
+constexpr u32 frsp(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (12 << 1); }
 constexpr u32 fctiwz(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (15 << 1); }
 constexpr u32 BLR = 0x4e800020;
 constexpr u32 SC = 0x44000002;

@@ -6,7 +6,7 @@
 // when the stream ends. A new core plugs in with a Core subclass and one RunDiff call in main().
 //
 //   difftest [--core C] [--group G] [--edge] [--reuse P] [--seed S] [--streams N]
-//            [--max-len L] [--budget N] [--self-test]
+//            [--max-len L] [--budget N] [--reports N] [--self-test]
 //
 // --group picks the instruction generator, and --edge runs the group's list of targeted cases
 // instead of random streams. --core picks the core under test: interpreter (the default, which
@@ -415,7 +415,7 @@ std::vector<u32> GeneratePlaceholder(std::mt19937_64& rng, u32 length, const Gen
 
 const Group PLACEHOLDER_GROUP = {"placeholder", GeneratePlaceholder, nullptr, true};
 const Group* const GROUPS[] = {&PLACEHOLDER_GROUP, &INT_GROUP, &BRANCH_GROUP, &LOAD_STORE_GROUP,
-                                 &SYSREG_GROUP, &FP_GROUP, &FP_ARITH_GROUP};
+                                 &SYSREG_GROUP, &FP_GROUP, &FP_ARITH_GROUP, &FP_CONV_GROUP};
 constexpr const char* DEFAULT_GROUP = "int";
 
 const Group* FindGroup(const std::string& name)
@@ -444,6 +444,8 @@ struct CaseSource
     std::mt19937_64 rng(seed);
     Case test_case;
     test_case.stream = group.generate(rng, 1 + rng() % max_len, options);
+    if (group.preset_fprs)
+      test_case.fprs = group.preset_fprs(rng);
     return test_case;
   }
 
@@ -622,6 +624,7 @@ int main(int argc, char** argv)
   u64 seed = std::random_device{}() | u64(std::random_device{}()) << 32;
   bool seed_given = false;
   u64 streams = 20000;
+  u64 reports = 5;
   u32 max_len = 64;
   bool self_test = false;
   bool edge = false;
@@ -658,11 +661,13 @@ int main(int argc, char** argv)
       streams = ParseNumber("--streams", value, 1, UINT64_MAX), i++;
     else if (arg == "--max-len")
       max_len = u32(ParseNumber("--max-len", value, 1, MAX_LEN)), i++;
+    else if (arg == "--reports")
+      reports = ParseNumber("--reports", value, 0, UINT64_MAX), i++;
     else if (arg == "--budget")
       g_budget = int(ParseNumber("--budget", value, 1, INT32_MAX)), i++;
     else
       Die("usage: difftest [--core interpreter|cached|jit] [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
-          "[--budget N] [--self-test]");
+          "[--budget N] [--reports N] [--self-test]");
   }
   if (edge && !group->edge_cases)
     Die("the group has no edge cases", group->name);
@@ -701,7 +706,7 @@ int main(int argc, char** argv)
     return detected == runs ? 0 : 1;
   }
   u64 exception_endings = 0;
-  const u64 mismatches = RunDiff(reference, test, seed, streams, source, 5, &exception_endings);
+  const u64 mismatches = RunDiff(reference, test, seed, streams, source, reports, &exception_endings);
   std::printf("%s: %llu of %llu streams differ (%llu ended in an exception)\n", test.Name(),
               ull(mismatches), ull(streams), ull(exception_endings));
   return mismatches == 0 ? 0 : 1;
