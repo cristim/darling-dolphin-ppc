@@ -203,8 +203,9 @@ public:
   ~JitBase() override;
 
   // The cycles between two polls of the dispatcher, which is where the invalidations of other
-  // threads will be drained (plan section 3): the most a linked loop can delay them
-  static constexpr int DOWNCOUNT_SLICE = 1000;
+  // threads will be drained (plan section 3) and where a requested host interrupt is taken: the
+  // most a linked loop can delay them. Each poll is a call out of the code space, so it is long.
+  static constexpr int DOWNCOUNT_SLICE = 8192;
 
   // Runs guest code until Stop() or, if max_instructions is above 0, until at least that many
   // cycles (the cycle counts of PPCTables) have run: blocks are not split, so it may run a block

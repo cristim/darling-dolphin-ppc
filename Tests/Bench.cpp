@@ -10,7 +10,7 @@
 // the interpreter's budget checks it, and the other cores must end in the interpreter's state, before
 // anything is timed. Timings under qemu are not meaningful.
 //
-//   dolphin-ppc-bench [--iterations N] [--core interpreter|cached|jit]
+//   dolphin-ppc-bench [--iterations N] [--core interpreter|cached|jit] [--kernel NAME]
 //
 // A build with a JIT core defines DOLPHIN_PPC_BENCH_JIT, which adds it to the default cores.
 
@@ -341,6 +341,7 @@ void ReportPages(const Kernel& kernel, bool read_only)
 int main(int argc, char** argv)
 {
   u64 iterations = 2000000;
+  const char* only_kernel = nullptr;
   std::vector<PowerPC::CoreType> cores = {PowerPC::CoreType::Interpreter,
                                           PowerPC::CoreType::CachedInterpreter};
 #ifdef DOLPHIN_PPC_BENCH_JIT
@@ -359,6 +360,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "bench: --iterations must be a number from 1 to 4294967295\n");
         return 2;
       }
+    }
+    else if (std::strcmp(argv[i], "--kernel") == 0 && has_value)
+    {
+      only_kernel = argv[++i];
     }
     else if (std::strcmp(argv[i], "--core") == 0 && has_value)
     {
@@ -379,7 +384,9 @@ int main(int argc, char** argv)
     }
     else
     {
-      std::fprintf(stderr, "usage: %s [--iterations N] [--core interpreter|cached|jit]\n", argv[0]);
+      std::fprintf(stderr,
+                   "usage: %s [--iterations N] [--core interpreter|cached|jit] [--kernel NAME]\n",
+                   argv[0]);
       return 2;
     }
   }
@@ -388,8 +395,18 @@ int main(int argc, char** argv)
                                        FloatLoop(),   IcbiLoop(), IsyncLoop()};
   std::printf("%-6s %-12s %-9s %12s %10s %9s %8s %8s %9s\n", "kernel", "core", "mode",
               "guest insns", "time ms", "MIPS", "speedup", "blocks", "verified");
+  const auto is_selected = [&](const Kernel& kernel) {
+    return only_kernel == nullptr || std::strcmp(kernel.name, only_kernel) == 0;
+  };
+  if (std::none_of(kernels.begin(), kernels.end(), is_selected))
+  {
+    std::fprintf(stderr, "bench: no kernel \"%s\"\n", only_kernel);
+    return 2;
+  }
   for (const Kernel& kernel : kernels)
   {
+    if (!is_selected(kernel))
+      continue;
     const u64 n = kernel.iterations(iterations);
     const u64 instructions = kernel.instructions(n);
     double interpreter_seconds = 0;
