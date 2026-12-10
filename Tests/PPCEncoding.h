@@ -59,6 +59,10 @@ constexpr u32 fadd(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (
 constexpr u32 fdivs(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (18 << 1); }
 constexpr u32 fsqrt(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
 constexpr u32 fsqrts(u32 fd, u32 fb) { return (59u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
+constexpr u32 fcmpu(u32 crfd, u32 fa, u32 fb)
+{
+  return (63u << 26) | (crfd << 23) | (fa << 16) | (fb << 11);
+}
 constexpr u32 mffs(u32 fd) { return (63u << 26) | (fd << 21) | (583 << 1); }
 constexpr u32 bc(u32 bo, u32 bi, s32 offset)
 {

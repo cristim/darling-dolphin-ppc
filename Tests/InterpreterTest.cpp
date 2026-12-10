@@ -641,6 +641,18 @@ void TestSquareRoot()
   CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 56)) >> (31 - 22)) & 1, 1u);
 }
 
+// A compare replaces FPSCR[FPCC] (bits 12 to 15); it must not add to what an earlier compare left
+void TestFloatCompareReplacesFpcc()
+{
+  Machine m;
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA);
+  m.mmu.Write<u64>(std::bit_cast<u64>(2.0), DATA + 8);
+  m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), fcmpu(0, 1, 2), fcmpu(0, 2, 1), mffs(9),
+         stfd(9, 16, 4)});
+  // 2.0 > 1.0 is FG (4); the earlier FL (8) is gone
+  CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 16)) >> 12) & 0xf, 4u);
+}
+
 // FPSCR[RN] must reach the host's own floating-point rounding, which the interpreter's arithmetic
 // uses, and FPSCR[NI] its flush to zero.
 void TestRoundingModes()
@@ -2786,6 +2798,7 @@ int main()
       {"IsyncAcquire", TestIsyncAcquire},
       {"FloatingPoint", TestFloatingPoint},
       {"SquareRoot", TestSquareRoot},
+      {"FloatCompareReplacesFpcc", TestFloatCompareReplacesFpcc},
       {"RoundingModes", TestRoundingModes},
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
