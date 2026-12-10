@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <tuple>
@@ -18,6 +19,8 @@
 #if defined(__x86_64__) && !defined(_M_X86_64)
 #error "_M_X86_64 must be defined when building for x86_64"
 #endif
+
+struct JitBlock;
 
 namespace PowerPC
 {
@@ -119,6 +122,13 @@ struct PowerPCState
 
   // The base of the guest's memory in the host's address space (MMU::GetBase()), for the JITs.
   u8* mem_ptr = nullptr;
+
+  // What a JIT dispatcher loads with one offset from this state instead of materializing a pointer
+  // for each: the context's pending-invalidations flag and fast block map. The JIT publishes them
+  // at every poll (JitBase::PublishDispatchPointers), after the host's calls, so a state that a
+  // host copies from another context holds the right ones by the next unlinked jump.
+  const std::atomic<bool>* pending_invalidations = nullptr;
+  JitBlock** fast_block_map = nullptr;
 
   void UpdateCR1()
   {

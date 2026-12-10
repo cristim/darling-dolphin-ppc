@@ -1687,6 +1687,71 @@ void TestCPUContext()
   CHECK_EQ(second.syscalls, 1);
 }
 
+// A host that gives a context the state of another one, as a clone does: the dispatcher's pointers
+// that the state holds are the context's own again by the next system call
+class StateCopyHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    syscalls++;
+    if (syscalls == 1)
+    {
+      own_invalidations = ppc_state.pending_invalidations;
+      own_map = ppc_state.fast_block_map;
+      const u32 pc = ppc_state.pc, npc = ppc_state.npc;
+      u8* const stack_pointer = ppc_state.stored_stack_pointer;
+      const int downcount = ppc_state.downcount;
+      PowerPC::CopyState(ppc_state, *donor);
+      ppc_state.pc = pc;
+      ppc_state.npc = npc;
+      ppc_state.stored_stack_pointer = stack_pointer;
+      ppc_state.downcount = downcount;
+    }
+    else
+    {
+      invalidations = ppc_state.pending_invalidations;
+      map = ppc_state.fast_block_map;
+      context->Stop();
+    }
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  const PowerPC::PowerPCState* donor = nullptr;
+  int syscalls = 0;
+  const std::atomic<bool>* own_invalidations = nullptr;
+  const std::atomic<bool>* invalidations = nullptr;
+  JitBlock** own_map = nullptr;
+  JitBlock** map = nullptr;
+};
+
+void TestDispatchPointersAfterStateCopy()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  Machine m;
+  Machine donor(m);
+  donor.Run({li(3, 1)});
+  CHECK_EQ(donor.state.fast_block_map != nullptr, true);
+  CHECK_EQ(donor.state.pending_invalidations != nullptr, true);
+
+  StateCopyHost host;
+  host.context = &m.context;
+  host.donor = &donor.state;
+  m.Load({SC, li(3, 3), SC});
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.syscalls, 2);
+  CHECK_EQ(host.own_map != nullptr && host.own_map != donor.state.fast_block_map, true);
+  CHECK_EQ(host.map == host.own_map, true);
+  CHECK_EQ(host.invalidations == host.own_invalidations, true);
+  CHECK_EQ(host.invalidations != donor.state.pending_invalidations, true);
+  CHECK_EQ(m.state.gpr[3], 3u);
+}
+
 // What the alternate signal stack of a thread was when its thread_locals were destroyed
 std::atomic<void*> g_stack_at_exit = nullptr;
 struct StackAtExit
@@ -2808,6 +2873,7 @@ int main()
       {"RetryBudget", TestRetryBudget},
       {"NestedBudget", TestNestedBudget},
       {"CPUContext", TestCPUContext},
+      {"DispatchPointersAfterStateCopy", TestDispatchPointersAfterStateCopy},
       {"TimeBaseInBlock", TestTimeBaseInBlock},
       {"CollidingBlocks", TestCollidingBlocks},
       {"TopOfAddressSpace", TestTopOfAddressSpace},
