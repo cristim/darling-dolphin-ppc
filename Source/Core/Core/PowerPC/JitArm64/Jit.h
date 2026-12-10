@@ -352,6 +352,8 @@ protected:
   void SetFPRFIfNeeded(bool single, Arm64Gen::ARM64Reg reg);
   void Force25BitPrecision(Arm64Gen::ARM64Reg output, Arm64Gen::ARM64Reg input);
   void EmitDoubleFPArith(UGeckoInstruction inst);
+  void EmitInterpreterFallback(UGeckoInstruction inst, Arm64Gen::FixupBranch& slow,
+                               Arm64Gen::ARM64Reg scratch);
 
   // The keys store the entry point of a block. Lookups find the currently running block through
   // lower_bound (which is why the comparison is std::greater), and then linearly search the vector

@@ -73,6 +73,34 @@ void JitArm64::Force25BitPrecision(ARM64Reg output, ARM64Reg input)
   }
 }
 
+// Runs the interpreter for this instruction from far code and leaves the block. The registers are
+// flushed at the branch, so the guard must be taken before the instruction touches any state.
+void JitArm64::EmitInterpreterFallback(UGeckoInstruction inst, FixupBranch& slow, ARM64Reg scratch)
+{
+  SwitchToFarCode();
+  SetJumpTarget(slow);
+
+  gpr.Flush(FlushMode::MaintainState, scratch, IgnoreDiscardedRegisters::Yes);
+  fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
+
+  const ARM64Reg wscratch = EncodeRegTo32(scratch);
+  MOVI2R(wscratch, js.compilerPC);
+  STR(IndexType::Unsigned, wscratch, PPC_REG, PPCSTATE_OFF(pc));
+  ADD(wscratch, wscratch, 4);
+  STR(IndexType::Unsigned, wscratch, PPC_REG, PPCSTATE_OFF(npc));
+
+  ABI_CallFunction(Interpreter::GetInterpreterOp(inst), &m_context.GetInterpreter(), inst.hex);
+
+  LDR(IndexType::Unsigned, wscratch, PPC_REG, PPCSTATE_OFF(Exceptions));
+  FixupBranch no_exception = CBZ(wscratch);
+  WriteExceptionExit(js.compilerPC);
+  SetJumpTarget(no_exception);
+
+  WriteExit(js.compilerPC + 4);
+
+  SwitchToNearCode();
+}
+
 void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
 {
   const u32 a = inst.FA;
@@ -144,28 +172,7 @@ void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
 
   FixupBranch fast = B(CCFlags::CC_LO);
   FixupBranch slow = B();
-
-  SwitchToFarCode();
-  SetJumpTarget(slow);
-
-  gpr.Flush(FlushMode::MaintainState, WA, IgnoreDiscardedRegisters::Yes);
-  fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
-
-  MOVI2R(WA, js.compilerPC);
-  STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(pc));
-  ADD(WA, WA, 4);
-  STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(npc));
-
-  ABI_CallFunction(Interpreter::GetInterpreterOp(inst), &m_context.GetInterpreter(), inst.hex);
-
-  LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
-  FixupBranch no_exception = CBZ(WA);
-  WriteExceptionExit(js.compilerPC);
-  SetJumpTarget(no_exception);
-
-  WriteExit(js.compilerPC + 4);
-
-  SwitchToNearCode();
+  EmitInterpreterFallback(inst, slow, WA);
   SetJumpTarget(fast);
 
   const ARM64Reg VD = EncodeRegToDouble(fpr.RW(d, RegType::LowerPair));
@@ -535,11 +542,25 @@ void JitArm64::fp_logic(UGeckoInstruction inst)
              "Register allocation turned singles into doubles in the middle of fp_logic");
 }
 
+// FPSCR.NI sets FPCR.FZ, which would flush a denormal selector to zero in FCMPE, so NI=1 runs the
+// interpreter (before any register is touched).
 void JitArm64::fselx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITFloatingPointOff);
   FALLBACK_IF(inst.Rc);
+
+  FlushCarry();
+  {
+    constexpr u32 fpscr_ni = 1U << 2;
+    auto WA = gpr.GetScopedReg();
+    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
+    TST(WA, LogicalImm(fpscr_ni, GPRSize::B32));
+    FixupBranch fast = B(CCFlags::CC_EQ);
+    FixupBranch slow = B();
+    EmitInterpreterFallback(inst, slow, WA);
+    SetJumpTarget(fast);
+  }
 
   const u32 a = inst.FA;
   const u32 b = inst.FB;
