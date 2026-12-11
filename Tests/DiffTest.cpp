@@ -65,6 +65,8 @@ unsigned long long ull(u64 value) { return value; }  // for printf's %llx
   std::exit(2);
 }
 
+bool g_compare_ps1 = false;
+
 enum class Outcome : u32
 {
   None,
@@ -106,6 +108,11 @@ void VisitFields(S& s, V&& v)
     v("gpr", i, st.gpr[i]);
   for (int i = 0; i < 32; i++)
     v("fpr", i, st.ps[i].ps0);
+  if (g_compare_ps1)
+  {
+    for (int i = 0; i < 32; i++)
+      v("fpr_ps1", i, st.ps[i].ps1);
+  }
   for (int i = 0; i < 1024; i++)
     v("spr", i, st.spr[i]);
 }
@@ -338,8 +345,15 @@ u32 PickU32(std::mt19937_64& rng)
 u64 PickDouble(std::mt19937_64& rng)
 {
   const u64 sign = rng() & 1 ? 1ull << 63 : 0;
-  switch (rng() % 8)
+  switch (rng() % 10)
   {
+  case 8:  // normal double well inside the single range
+    return sign | (u64(1023 - 100 + rng() % 200) << 52) | (rng() & 0xfffffffffffffull);
+  case 9:  // value a single can hold, exponent biased toward the single range edges
+  {
+    const u64 exponent = rng() % 2 ? 1023 - 126 + rng() % 4 : 1023 + 123 + rng() % 4;
+    return sign | (exponent << 52) | ((rng() & 0x7fffffull) << 29);
+  }
   case 0: return sign;  // +-0
   case 1: return sign | 0x7ff0000000000000ull;  // +-Inf
   case 2: return sign | 0x7ff8000000000000ull | (rng() & 0x7ffffffffffffull);  // quiet NaN
@@ -679,6 +693,7 @@ int main(int argc, char** argv)
   Install(SIGBUS, OnHostFault, SA_NODEFER);
   MapWindow();
   InterpreterCore reference;
+  g_compare_ps1 = group->compare_ps1;
   const std::vector<Case> edge_cases = edge ? group->edge_cases() : std::vector<Case>();
   if (edge)
     streams = edge_cases.size();

@@ -51,6 +51,7 @@ struct Group
   EdgeCases edge_cases;  // null if the group has none
   bool reaches_sc;       // every stream runs straight to its sc: no exception, no loop
   FprPreset preset_fprs = nullptr;  // null: keep the harness's values
+  bool compare_ps1 = false;  // also compare the second paired-single lane of every FPR
 };
 
 extern const Group INT_GROUP;  // G1: integer ALU, compare, XER, rotate and shift
