@@ -228,7 +228,9 @@ void JitBaseBlockCache::ErasePhysicalRange(u32 address, u32 length)
           }
         }
 
-        // And remove the block.
+        // And remove the block. A block that follows a branch contains code that is not at its
+        // start, so the change must start its count again too.
+        m_jit.ForgetColdHits(block->effectiveAddress, 4);
         DestroyBlock(*block);
         auto block_map_iter = block_map.equal_range(block->physicalAddress);
         while (block_map_iter.first != block_map_iter.second)
@@ -272,6 +274,7 @@ void JitBaseBlockCache::EraseSingleBlock(const JitBlock& block)
       block_range_map[static_cast<u32>(i)].erase(&mutable_block);
   }
 
+  m_jit.ForgetColdHits(mutable_block.effectiveAddress, 4);
   DestroyBlock(mutable_block);
   block_map.erase(block_map_iter);  // The original JitBlock reference is now dangling.
 }

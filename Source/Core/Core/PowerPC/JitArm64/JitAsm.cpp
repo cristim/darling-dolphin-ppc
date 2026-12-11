@@ -143,11 +143,15 @@ void JitArm64::GenerateAsm()
   ResetStack();
   ABI_CallFunction(&JitTrampoline, this, DISPATCHER_PC);
 
-  // If the first instruction could not be read, the ISI is pending for the host, at DISPATCHER_PC
+  // A start that ran on the interpreter moved pc and spent cycles. If the first instruction could
+  // not be read, or an interpreted one raised an exception, it is pending for the host, at pc.
+  LDR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
   LDR(IndexType::Unsigned, ARM64Reg::W8, PPC_REG, PPCSTATE_OFF(Exceptions));
   FixupBranch exception_pending = CBNZ(ARM64Reg::W8);
 
-  B(dispatcher_no_check);
+  LDR(IndexType::Unsigned, ARM64Reg::W8, PPC_REG, PPCSTATE_OFF(downcount));
+  CMP(ARM64Reg::W8, 0);
+  B(dispatcher);
 
   SetJumpTarget(drain);
   ABI_CallFunction(&JitBase::DrainInvalidations, static_cast<JitBase*>(this));
@@ -210,9 +214,6 @@ void JitArm64::GenerateCommonAsm()
   GenerateFPRF(true);
   GetAsmRoutines()->fprf_double = GetCodePtr();
   GenerateFPRF(false);
-
-  GetAsmRoutines()->fmadds_eft = GetCodePtr();
-  GenerateFmaddsEft();
 }
 
 // Input: X1 contains input, and D0 contains result of running the input through AArch64 FRECPE.
@@ -458,37 +459,4 @@ void JitArm64::GenerateFPRF(bool single)
   TST(input_reg, LogicalImm(input_frac_mask, single ? GPRSize::B32 : GPRSize::B64));
   CSEL(fprf_reg, ARM64Reg::W1, ARM64Reg::W2, CCFlags::CC_EQ);
   B(write_fprf_and_ret);
-}
-
-// Inputs:
-// D0: Result with potentially incorrect rounding
-// D1: First error term
-// D2: Second error term, negated
-//
-// Outputs result with corrected rounding in D0. Clobbers X0-X1, D1, and flags.
-void JitArm64::GenerateFmaddsEft()
-{
-  // Check if D0 is an even tie, i.e. check (input & 0x1fffffff) == 0x10000000
-  m_float_emit.FMOV(ARM64Reg::X0, ARM64Reg::D0);
-  MOVI2R(ARM64Reg::W1, 0x80000000);
-  CMP(ARM64Reg::W1, ARM64Reg::W0, ArithOption(ARM64Reg::W0, ShiftType::LSL, 3));
-  FixupBranch even_tie = B(CCFlags::CC_EQ);
-
-  const u8* ret = GetCodePtr();
-  RET();
-
-  // Check if the error is 0
-  SetJumpTarget(even_tie);
-  m_float_emit.FSUB(ARM64Reg::D1, ARM64Reg::D1, ARM64Reg::D2);
-  m_float_emit.FCMP(ARM64Reg::D1);
-  B(CCFlags::CC_EQ, ret);
-
-  // Round D0 up or down
-  MOVZ(ARM64Reg::X1, 1);
-  CNEG(ARM64Reg::X1, ARM64Reg::X1, CCFlags::CC_LT);
-  CMP(ARM64Reg::X0, 0);
-  CNEG(ARM64Reg::X1, ARM64Reg::X1, CCFlags::CC_LT);
-  ADD(ARM64Reg::X0, ARM64Reg::X0, ARM64Reg::X1);
-  m_float_emit.FMOV(ARM64Reg::D0, ARM64Reg::X0);
-  RET();
 }

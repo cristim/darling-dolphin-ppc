@@ -527,6 +527,9 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
       }
     }
 
+    if (follow && inst.OPCD != 19 && m_branch_follow_filter && !m_branch_follow_filter(op.branchTo))
+      follow = false;
+
     if (follow && numFollows < BRANCH_FOLLOWING_THRESHOLD)
     {
       // Follow the unconditional branch.

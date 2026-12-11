@@ -213,6 +213,7 @@ public:
 
   void fp_arith(UGeckoInstruction inst);
   void fsqrtx(UGeckoInstruction inst);
+  void fp_arith_single(UGeckoInstruction inst);
 
   void fcmpX(UGeckoInstruction inst);
   void fctiwx(UGeckoInstruction inst);
@@ -273,8 +274,10 @@ private:
   void EmitDoubleFiniteGuard(const Gen::OpArg& rx, bool nonzero,
                              Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups,
                              bool load_threshold);
-  void EmitDoubleColdFallback(UGeckoInstruction inst,
-                              std::span<const Gen::FixupBranch> cold_fixups);
+  void EmitSqrtInputGuard(const Gen::OpArg& rb,
+                          Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
+  const u8* EmitDoubleColdFallback(UGeckoInstruction inst,
+                                   std::span<const Gen::FixupBranch> cold_fixups);
   void EmitVerifyBlock(JitBlock* b);
 
   void FreeRanges();

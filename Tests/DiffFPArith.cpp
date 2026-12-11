@@ -92,8 +92,19 @@ std::vector<u32> GenerateFPArith(std::mt19937_64& rng, u32 length, const GenOpti
       recent.erase(recent.begin());
   };
 
+  // r31 addresses the data window, so lfs can load single-typed operands
+  words.push_back((15u << 26) | (31u << 21) | (WINDOW_ADDRESS >> 16));
+
   for (u32 i = 0; i < length; i++)
   {
+    if (rng() % 6 == 0)
+    {
+      const u32 fd = u32(rng() % 32);
+      const u32 offset = DATA_ADDRESS - WINDOW_ADDRESS + u32(rng() % 0x1000) * 4;
+      words.push_back((48u << 26) | (fd << 21) | (31u << 16) | offset);
+      record_fpr(fd);
+      continue;
+    }
     if (rng() % 20 == 0)
     {
       // Exercise mid-block rounding mode / NI changes
@@ -146,6 +157,13 @@ std::vector<Case> FPArithEdgeCases()
       {17, 0x4008000000000000ull},  // 3.0
       {18, 0x7ff8000000000002ull},  // QNaN (payload 2)
       {19, 0x7ff8000000000003ull},  // QNaN (payload 3)
+      {23, 0x3fe0000000000000ull},  // 0.5
+      {24, 0x47efffffe0000000ull},  // +FLT_MAX
+      {25, 0x3ff0000010000000ull},  // 1.0 + 2^-24 (a single rounding tie)
+      {26, 0x3e70000000000000ull},  // 2^-24
+      {27, 0x3810000000000001ull},  // FLT_MIN + double ulp
+      {28, 0x37f0000000000000ull},  // 2^-129
+      {29, 0xc00a000000000000ull},  // -3.25
   };
 
   auto add_single = [&](std::string name, u32 inst, u32 fpscr,
@@ -165,6 +183,17 @@ std::vector<Case> FPArithEdgeCases()
       {"inexact", 15, 17, 16},
       {"inf", 5, 6, 1},
       {"denorm", 9, 10, 14},
+      {"third", 3, 17, 16},
+      {"tie", 25, 26, 3},
+      {"fltmin-half", 13, 23, 23},
+      {"fltmin-ulp", 27, 4, 3},
+      {"tiny", 28, 28, 16},
+      {"fltmax", 24, 24, 16},
+      {"signs", 29, 17, 29},
+      {"cdenorm", 3, 4, 9},
+      {"cdenorm-big", 16, 3, 10},
+      {"dblmax", 1, 4, 11},
+      {"dblmax-one", 3, 4, 11},
   };
   for (const Op& op : OPS)
   {
@@ -183,6 +212,68 @@ std::vector<Case> FPArithEdgeCases()
         }
       }
     }
+  }
+
+  // A result just below FLT_MIN that rounds up to it, read back from f31 (0x380FFFFFFFFFFFFF)
+  for (const Op& op : OPS)
+  {
+    if (op.opcd != 59 || op.xo == 24)
+      continue;
+    for (u32 ni : {0u, 4u})
+    {
+      for (u32 rm = 0; rm < 4; rm++)
+      {
+        add_single(std::string(op.name) + "-below-fltmin-rm" + std::to_string(rm) + "-ni" +
+                       std::to_string(ni >> 2),
+                   EmitOp(op, 20, 31, op.xo == 18 ? 3 : 1, 3, 0), ni | rm,
+                   {{31, 0x380fffffffffffffull}});
+      }
+    }
+  }
+
+  // A native single result that goes cold while many dirty FPRs are cached: Jit64 must not bind
+  // the target (and evict a dirty register) after the cold path's register state was forked. The
+  // trailing fneg keeps the registers live and dirty.
+  for (const Op& op : OPS)
+  {
+    if (op.opcd != 59 || op.xo == 24)
+      continue;
+    for (u32 fd : {30u, 31u})
+    {
+      std::vector<u32> stream;
+      for (u32 r = 0; r < 14; r++)
+        stream.push_back(A(63, r, 0, r, 0, 40));
+      stream.push_back(EmitOp(op, fd, 30, 31, 31, 0));
+      for (u32 r = 0; r < 14; r++)
+        stream.push_back(A(63, r, 0, r, 0, 40));
+      cases.push_back(MakeCase(std::string(op.name) + "-cold-evict-f" + std::to_string(fd), stream,
+                               specials, 0));
+      cases.back().fprs.push_back({30, 0x47e0000000000000ull});
+      cases.back().fprs.push_back({31, 0x47e0000000000000ull});
+    }
+  }
+
+  // Every op with the sticky FI and FR preset, to see them cleared, left alone or set
+  for (const Op& op : OPS)
+  {
+    for (u32 rm = 0; rm < 4; rm++)
+    {
+      for (const Tuple& t : tuples)
+      {
+        add_single(std::string(op.name) + "-" + t.tag + "-fifr-rm" + std::to_string(rm),
+                   EmitOp(op, 20, t.fa, t.fb, t.fc, 0), 0x00064000u | rm);
+      }
+    }
+  }
+
+  // A native result is followed by a read of its target in the same block
+  for (const Op& op : OPS)
+  {
+    if (op.opcd != 59)
+      continue;
+    add_single(std::string(op.name) + "-chain", 0, 0);
+    cases.back().stream = {EmitOp(op, 20, 3, 17, 16, 0), A(63, 21, 20, 29, 0, 21, 0),
+                           EmitOp(op, 22, 20, 21, 17, 0)};
   }
 
   // Isolated overflow, underflow, divide-by-zero, invalid ops, and ClearFIFR (FI=1, FR=1 = 0x60000)
@@ -228,7 +319,23 @@ std::vector<Case> FPArithEdgeCases()
   // fmadds EFT double-rounding tie: (1+2^-23)*1.0 + (2^-24 - 2^-77)
   add_single("fmadds-eft-tie", A(59, 20, 21, 22, 3, 29, 1), 0,
              {{21, 0x3ff0000020000000ull}, {22, 0x3e6fffffffffffffull}});
+  // The same ties on the native path (Rc=0), both rounding directions and both b signs
+  for (u32 xo : {28u, 29u, 30u, 31u})
+  {
+    add_single("fma-s-tie-down-" + std::to_string(xo), A(59, 20, 21, 22, 3, xo, 0), 0,
+               {{21, 0x3ff0000020000000ull}, {22, 0x3e6fffffffffffffull}});
+    add_single("fma-s-tie-up-" + std::to_string(xo), A(59, 20, 3, 30, 3, xo, 0), 0,
+               {{30, 0x3e70000000000001ull}});
+    add_single("fma-s-tie-neg-" + std::to_string(xo), A(59, 20, 21, 22, 3, xo, 0), 0,
+               {{21, 0x3ff0000020000000ull}, {22, 0xbe6fffffffffffffull}});
+  }
   // Force25Bit rounding-up (bit 27 == 1) and double-subnormal Force25Bit
+  add_single("fmuls-force25-roundup-rc0", A(59, 20, 3, 0, 21, 25, 0), 0,
+             {{21, 0x3ff0000008000000ull}});
+  add_single("fmuls-force25-subnorm-rc0", A(59, 20, 3, 0, 21, 25, 0), 0,
+             {{21, 0x0000000008000001ull}});
+  add_single("fmadds-force25-subnorm-rc0", A(59, 20, 16, 3, 21, 29, 0), 0,
+             {{21, 0x0000000008000001ull}});
   add_single("fmuls-force25-roundup", A(59, 20, 3, 0, 21, 25, 1), 0, {{21, 0x3ff0000008000000ull}});
   add_single("fmuls-force25-subnorm", A(59, 20, 3, 0, 21, 25, 1), 0, {{21, 0x0000000008000001ull}});
   // Distinct-payload NaN precedence: fA vs fB vs fC
@@ -274,4 +381,4 @@ std::vector<Case> FPArithEdgeCases()
 }
 }  // namespace
 
-const Group FP_ARITH_GROUP = {"fparith", GenerateFPArith, FPArithEdgeCases, true};
+const Group FP_ARITH_GROUP = {"fparith", GenerateFPArith, FPArithEdgeCases, true, nullptr, true};

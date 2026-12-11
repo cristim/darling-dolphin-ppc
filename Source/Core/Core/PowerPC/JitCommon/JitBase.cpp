@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <span>
 #include <utility>
 
@@ -65,7 +66,8 @@ const u8* JitBase::Dispatch(JitBase& jit)
 
 void JitTrampoline(JitBase& jit, u32 em_address)
 {
-  jit.Jit(em_address);
+  if (!jit.RunCold(em_address))
+    jit.Jit(em_address);
 }
 
 JitBase::JitBase(PowerPC::CPUContext& context)
@@ -264,14 +266,85 @@ bool JitBase::ShouldHandleFPExceptionForInstruction(const PPCAnalyst::CodeOp* op
 
 void JitBase::InvalidateCode(u32 address, u32 length)
 {
+  ForgetColdHits(address, length);
   GetBlockCache()->InvalidateICache(address, length);
   m_invalidations.QueueForOthers(address, length);
+}
+
+void JitBase::IcbiFromJIT(JitBase& jit, u32 inst)
+{
+  InvalidateICacheLineFromJIT(jit, Helper_Get_EA_X(jit.m_ppc_state, UGeckoInstruction{inst}));
+  Interpreter::icbi(jit.m_context.GetInterpreter(), UGeckoInstruction{inst});
+}
+
+bool JitBase::SetInterpretedHits(u32 hits)
+{
+  if (hits > MAX_INTERPRETED_HITS)
+    return false;
+  m_interpreted_hits = hits;
+  m_cold_hits.Clear();
+  analyzer.SetBranchFollowFilter(
+      hits == 0 ? std::function<bool(u32)>() :
+                  [this](u32 target) { return m_cold_hits.Peek(target) >= m_interpreted_hits; });
+  return true;
+}
+
+bool JitBase::RunCold(u32 em_address)
+{
+  // A start that cannot be read is the ISI that Jit raises
+  const auto first = m_mmu.TryReadInstruction(em_address);
+  if (m_interpreted_hits == 0 || !first.valid)
+    return false;
+  if (m_cold_hits.Hit(em_address) > m_interpreted_hits)
+    return false;
+
+  // A bound on what one entry runs, so that the dispatcher polls as it does after a block
+  constexpr u32 MAX_INSTRUCTIONS = 32;
+  Interpreter& interpreter = m_context.GetInterpreter();
+  u32 address = em_address;
+  UGeckoInstruction inst{first.hex};
+  for (u32 count = 0;; address += 4)
+  {
+    const GekkoOPInfo* const opinfo = PPCTables::GetOpInfo(inst, address);
+    // What FallBackToInterpreter sets, so that a fault or an exception reports this instruction
+    m_ppc_state.pc = address;
+    m_ppc_state.npc = address + 4;
+    if (inst.OPCD == 31 && inst.SUBOP10 == 982)  // icbi
+      IcbiFromJIT(*this, inst.hex);
+    else
+      Interpreter::RunInterpreterOp(interpreter, inst);
+    m_ppc_state.downcount -= std::max(1u, opinfo->num_cycles);
+    // pc stays at the instruction: the dispatcher hands the exception to the host there
+    if (m_ppc_state.Exceptions != 0)
+      return true;
+    m_ppc_state.pc = m_ppc_state.npc;
+    if ((opinfo->flags & FL_ENDBLOCK) || m_ppc_state.npc != address + 4 ||
+        ++count == MAX_INSTRUCTIONS)
+    {
+      return true;
+    }
+    // Only a new page can be unreadable: the page of the last word was read a moment ago
+    if (((address + 4) & 0xfff) == 0)
+    {
+      const auto next = m_mmu.TryReadInstruction(address + 4);
+      if (!next.valid)
+        return true;
+      inst.hex = next.hex;
+    }
+    else
+    {
+      inst.hex = m_mmu.Read_Opcode(address + 4);
+    }
+  }
 }
 
 void JitBase::DrainInvalidations(JitBase& jit)
 {
   for (const PowerPC::CodeRange& range : jit.m_invalidations.Take())
+  {
+    jit.ForgetColdHits(range.address, range.length);
     jit.GetBlockCache()->InvalidateICache(range.address, range.length);
+  }
 }
 
 bool JitBase::RecordVerifiedWords(JitBlock& block)

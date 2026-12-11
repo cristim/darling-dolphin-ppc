@@ -6,7 +6,7 @@
 // when the stream ends. A new core plugs in with a Core subclass and one RunDiff call in main().
 //
 //   difftest [--core C] [--group G] [--edge] [--reuse P] [--seed S] [--streams N]
-//            [--max-len L] [--budget N] [--reports N] [--self-test]
+//            [--max-len L] [--budget N] [--reports N] [--interpreted-hits N] [--self-test]
 //
 // --group picks the instruction generator, and --edge runs the group's list of targeted cases
 // instead of random streams. --core picks the core under test: interpreter (the default, which
@@ -37,6 +37,7 @@
 #include "Core/PowerPC/Host.h"
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 
@@ -51,6 +52,9 @@ constexpr u32 SPR_VRSAVE = 256;
 
 // How many instructions a stream may run before a core stops it
 int g_budget = 10000;
+// How often the jit interprets a block's start before it translates it: 0, so that the streams test
+// the translated code, unless --interpreted-hits says otherwise
+u32 g_interpreted_hits = 0;
 
 #if defined(_M_ARM_64) || defined(_M_X86_64)
 constexpr bool HAS_JIT = true;
@@ -64,6 +68,8 @@ unsigned long long ull(u64 value) { return value; }  // for printf's %llx
   std::fprintf(stderr, "difftest: %s%s%s%s\n", message, *detail ? " (" : "", detail, *detail ? ")" : "");
   std::exit(2);
 }
+
+bool g_compare_ps1 = false;
 
 enum class Outcome : u32
 {
@@ -106,6 +112,11 @@ void VisitFields(S& s, V&& v)
     v("gpr", i, st.gpr[i]);
   for (int i = 0; i < 32; i++)
     v("fpr", i, st.ps[i].ps0);
+  if (g_compare_ps1)
+  {
+    for (int i = 0; i < 32; i++)
+      v("fpr_ps1", i, st.ps[i].ps1);
+  }
   for (int i = 0; i < 1024; i++)
     v("spr", i, st.spr[i]);
 }
@@ -204,7 +215,11 @@ struct BlockCore final : Core
   void Run(PowerPC::PowerPCState& state, PowerPC::MMU& mmu, StreamHost& host) override
   {
     if (!context)
+    {
       context = std::make_unique<PowerPC::CPUContext>(mmu.GetBase(), type);
+      if (!context->SetInterpretedHits(g_interpreted_hits))
+        Die("--interpreted-hits is out of range");
+    }
     PowerPC::PowerPCState& own = context->GetPPCState();
     u8* const mem_ptr = own.mem_ptr;
     std::memcpy(static_cast<void*>(&own), &state, sizeof(state));
@@ -338,8 +353,15 @@ u32 PickU32(std::mt19937_64& rng)
 u64 PickDouble(std::mt19937_64& rng)
 {
   const u64 sign = rng() & 1 ? 1ull << 63 : 0;
-  switch (rng() % 8)
+  switch (rng() % 10)
   {
+  case 8:  // normal double well inside the single range
+    return sign | (u64(1023 - 100 + rng() % 200) << 52) | (rng() & 0xfffffffffffffull);
+  case 9:  // value a single can hold, exponent biased toward the single range edges
+  {
+    const u64 exponent = rng() % 2 ? 1023 - 126 + rng() % 4 : 1023 + 123 + rng() % 4;
+    return sign | (exponent << 52) | ((rng() & 0x7fffffull) << 29);
+  }
   case 0: return sign;  // +-0
   case 1: return sign | 0x7ff0000000000000ull;  // +-Inf
   case 2: return sign | 0x7ff8000000000000ull | (rng() & 0x7ffffffffffffull);  // quiet NaN
@@ -666,9 +688,11 @@ int main(int argc, char** argv)
       reports = ParseNumber("--reports", value, 0, UINT64_MAX), i++;
     else if (arg == "--budget")
       g_budget = int(ParseNumber("--budget", value, 1, INT32_MAX)), i++;
+    else if (arg == "--interpreted-hits")
+      g_interpreted_hits = u32(ParseNumber("--interpreted-hits", value, 0, JitBase::MAX_INTERPRETED_HITS)), i++;
     else
       Die("usage: difftest [--core interpreter|cached|jit] [--group G] [--edge] [--reuse P] [--seed S] [--streams N] [--max-len L] "
-          "[--budget N] [--reports N] [--self-test]");
+          "[--budget N] [--reports N] [--interpreted-hits N] [--self-test]");
   }
   if (edge && !group->edge_cases)
     Die("the group has no edge cases", group->name);
@@ -679,6 +703,7 @@ int main(int argc, char** argv)
   Install(SIGBUS, OnHostFault, SA_NODEFER);
   MapWindow();
   InterpreterCore reference;
+  g_compare_ps1 = group->compare_ps1;
   const std::vector<Case> edge_cases = edge ? group->edge_cases() : std::vector<Case>();
   if (edge)
     streams = edge_cases.size();
@@ -688,7 +713,10 @@ int main(int argc, char** argv)
   InterpreterCore interpreter;  // with --core interpreter, the interpreter is its own test
   BlockCore cached_core(PowerPC::CoreType::CachedInterpreter, "cached interpreter",
                         "--core cached ");
-  BlockCore jit_core(PowerPC::CoreType::JIT, "jit", "--core jit ");
+  const std::string jit_replay_flags =
+      "--core jit " +
+      (g_interpreted_hits == 0 ? "" : "--interpreted-hits " + std::to_string(g_interpreted_hits) + " ");
+  BlockCore jit_core(PowerPC::CoreType::JIT, "jit", jit_replay_flags.c_str());
   Core& test = core_name == "jit"    ? static_cast<Core&>(jit_core) :
                core_name == "cached" ? static_cast<Core&>(cached_core) :
                                        static_cast<Core&>(interpreter);

@@ -24,6 +24,7 @@ using namespace Gen;
 
 alignas(16) static const u64 psSignBits[2] = {0x8000000000000000ULL, 0x0000000000000000ULL};
 alignas(16) static const u64 psSignBits2[2] = {0x8000000000000000ULL, 0x8000000000000000ULL};
+alignas(16) static const u32 psSingleSignBit[4] = {0x80000000, 0, 0, 0};
 alignas(16) static const u64 psAbsMask[2] = {0x7FFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
 alignas(16) static const u64 psAbsMask2[2] = {0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL};
 alignas(16) static const u64 psGeneratedQNaN[2] = {0x7FF8000000000000ULL, 0x7FF8000000000000ULL};
@@ -247,10 +248,11 @@ void Jit64::EmitDoubleFiniteGuard(const OpArg& rx, bool nonzero,
   cold_fixups.push_back(J_CC(CC_AE, Jump::Near));
 }
 
-void Jit64::EmitDoubleColdFallback(UGeckoInstruction inst,
-                                   std::span<const FixupBranch> cold_fixups)
+const u8* Jit64::EmitDoubleColdFallback(UGeckoInstruction inst,
+                                        std::span<const FixupBranch> cold_fixups)
 {
   SwitchToFarCode();
+  const u8* entry = GetCodePtr();
   for (const FixupBranch& fixup : cold_fixups)
     SetJumpTarget(fixup);
 
@@ -279,6 +281,22 @@ void Jit64::EmitDoubleColdFallback(UGeckoInstruction inst,
   WriteExit(js.compilerPC + 4);
 
   SwitchToNearCode();
+  return entry;
+}
+
+// Non-negative finite inputs pass, and so does -0.0; everything else goes to the cold path.
+void Jit64::EmitSqrtInputGuard(const OpArg& rb, Common::SmallVector<FixupBranch, 4>& cold_fixups)
+{
+  if (rb.IsSimpleReg())
+    MOVQ_xmm(R(RSCRATCH), rb.GetSimpleReg());
+  else
+    MOV(64, R(RSCRATCH), rb);
+  MOV(64, R(RSCRATCH2), Imm64(0x7FF0000000000000ULL));
+  CMP(64, R(RSCRATCH), R(RSCRATCH2));
+  FixupBranch non_neg_finite = J_CC(CC_B);
+  SHL(64, R(RSCRATCH), Imm8(1));
+  cold_fixups.push_back(J_CC(CC_NZ, Jump::Near));
+  SetJumpTarget(non_neg_finite);
 }
 
 void Jit64::fp_arith(UGeckoInstruction inst)
@@ -447,21 +465,11 @@ void Jit64::fsqrtx(UGeckoInstruction inst)
   const int d = inst.FD;
 
   FlushCarry();
-  Common::SmallVector<FixupBranch, 1> cold_fixups;
+  Common::SmallVector<FixupBranch, 4> cold_fixups;
   {
     RCOpArg Rb_guard = fpr.Use(b, RCMode::Read);
     RegCache::Realize(Rb_guard);
-    if (Rb_guard.IsSimpleReg())
-      MOVQ_xmm(R(RSCRATCH), Rb_guard.GetSimpleReg());
-    else
-      MOV(64, R(RSCRATCH), Rb_guard);
-    MOV(64, R(RSCRATCH2), Imm64(0x7FF0000000000000ULL));
-    CMP(64, R(RSCRATCH), R(RSCRATCH2));
-    FixupBranch non_neg_finite = J_CC(CC_B);
-    // -0.0 (0x8000000000000000) stays on the fast path; all other >= +Inf or < 0.0 fall back.
-    SHL(64, R(RSCRATCH), Imm8(1));
-    cold_fixups.push_back(J_CC(CC_NZ, Jump::Near));
-    SetJumpTarget(non_neg_finite);
+    EmitSqrtInputGuard(Rb_guard, cold_fixups);
   }
   EmitDoubleColdFallback(inst, cold_fixups);
 
@@ -474,6 +482,165 @@ void Jit64::fsqrtx(UGeckoInstruction inst)
   else
     SQRTSD(Rd, Rb);
   FinalizeDoubleResult(Rd, Rd);
+}
+
+// Single-precision arithmetic computes in double and rounds once to single, as the interpreter
+// does. The cold path takes inputs that are not finite, results that are not zero or comfortably
+// inside the normal single range (overflow, underflow, NI flushing, NaN, hence also x/0 and 0/0),
+// and fused results on a double-rounding tie, which the interpreter corrects with an
+// error-free transformation.
+void Jit64::fp_arith_single(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITFloatingPointOff);
+  FALLBACK_IF(inst.Rc);
+  FALLBACK_IF(jo.fp_exceptions || (jo.div_by_zero_exceptions && inst.SUBOP5 == 18));
+
+  const u32 op5 = inst.SUBOP5;
+  const bool is_sqrt = op5 == 22;
+  const bool use_a = !is_sqrt;
+  const bool use_b = op5 != 25;
+  const bool use_c = op5 >= 25;
+  const bool fma = op5 >= 28;
+  FALLBACK_IF(fma && !cpu_info.bFMA);
+
+  const int a = inst.FA;
+  const int b = inst.FB;
+  const int c = inst.FC;
+  const int d = inst.FD;
+
+  FlushCarry();
+  Common::SmallVector<FixupBranch, 4> cold_fixups;
+  {
+    RCOpArg Ra_guard = use_a ? fpr.Use(a, RCMode::Read) : RCOpArg();
+    RCOpArg Rb_guard = use_b ? fpr.Use(b, RCMode::Read) : RCOpArg();
+    RCOpArg Rc_guard = use_c ? fpr.Use(c, RCMode::Read) : RCOpArg();
+    RegCache::Realize(Ra_guard, Rb_guard, Rc_guard);
+    if (is_sqrt)
+    {
+      EmitSqrtInputGuard(Rb_guard, cold_fixups);
+    }
+    else
+    {
+      EmitDoubleFiniteGuard(Ra_guard, false, cold_fixups, true);
+      if (use_b && b != a)
+        EmitDoubleFiniteGuard(Rb_guard, false, cold_fixups, false);
+      if (use_c && c != a && c != b)
+        EmitDoubleFiniteGuard(Rc_guard, false, cold_fixups, false);
+    }
+    if (use_c)
+    {
+      // The interpreter rounds a denormal frC to 25 bits differently from the host sequence.
+      if (Rc_guard.IsSimpleReg())
+        MOVQ_xmm(R(RSCRATCH), Rc_guard.GetSimpleReg());
+      else
+        MOV(64, R(RSCRATCH), Rc_guard);
+      SHL(64, R(RSCRATCH), Imm8(1));
+      SUB(64, R(RSCRATCH), Imm8(1));
+      MOV(64, R(RSCRATCH2), Imm64((u64{1} << 53) - 1));
+      CMP(64, R(RSCRATCH), R(RSCRATCH2));
+      cold_fixups.push_back(J_CC(CC_B, Jump::Near));
+    }
+  }
+  const u8* cold_entry = EmitDoubleColdFallback(inst, cold_fixups);
+
+  {
+    RCOpArg Ra = use_a ? fpr.Use(a, RCMode::Read) : RCOpArg();
+    RCOpArg Rb = use_b ? fpr.Use(b, RCMode::Read) : RCOpArg();
+    RCOpArg Rc = use_c ? fpr.Use(c, RCMode::Read) : RCOpArg();
+    RegCache::Realize(Ra, Rb, Rc);
+
+    const auto load_xmm1_a = [&] {
+      if (Ra.IsSimpleReg())
+        MOVAPD(XMM1, Ra);
+      else
+        MOVSD(XMM1, Ra);
+    };
+
+    if (use_c)
+    {
+      Force25BitPrecision(XMM0, Rc, XMM1);
+    }
+    else if (!is_sqrt)
+    {
+      if (Ra.IsSimpleReg())
+        MOVAPD(XMM0, Ra);
+      else
+        MOVSD(XMM0, Ra);
+    }
+
+    switch (op5)
+    {
+    case 18:
+      DIVSD(XMM0, Rb);
+      break;
+    case 20:
+      SUBSD(XMM0, Rb);
+      break;
+    case 21:
+      ADDSD(XMM0, Rb);
+      break;
+    case 22:
+      SQRTSD(XMM0, Rb);
+      break;
+    case 25:
+      MULSD(XMM0, Ra);
+      break;
+    case 28:
+    case 30:
+      load_xmm1_a();
+      VFMSUB213SD(XMM0, XMM1, Rb);
+      break;
+    default:
+      load_xmm1_a();
+      VFMADD213SD(XMM0, XMM1, Rb);
+      break;
+    }
+  }
+
+  MOVQ_xmm(R(RSCRATCH), XMM0);
+  if (fma)
+  {
+    MOV(32, R(RSCRATCH2), R(RSCRATCH));
+    AND(32, R(RSCRATCH2), Imm32(0x1FFFFFFF));
+    CMP(32, R(RSCRATCH2), Imm32(0x10000000));
+    J_CC(CC_E, cold_entry);
+  }
+  constexpr u64 min_exp = u64{1023 - 126} << 53;
+  constexpr u64 max_exp = u64{1023 + 127} << 53;
+  SHL(64, R(RSCRATCH), Imm8(1));
+  FixupBranch zero = J_CC(CC_Z);
+  MOV(64, R(RSCRATCH2), Imm64(min_exp));
+  SUB(64, R(RSCRATCH), R(RSCRATCH2));
+  MOV(64, R(RSCRATCH2), Imm64(max_exp - min_exp));
+  CMP(64, R(RSCRATCH), R(RSCRATCH2));
+  J_CC(CC_AE, cold_entry);
+  SetJumpTarget(zero);
+
+  // Bind after the last jump to cold_entry: Bind can evict a dirty register, and the cold path
+  // stores the FPR state forked before it.
+  RCX64Reg Rd = fpr.Bind(d, RCMode::Write);
+  RegCache::Realize(Rd);
+
+  // Interpreter::fmulsx clears FI and FR; fmaddsx also sets FI when rounding to single changed
+  // the value.
+  if (op5 == 25 || op5 == 29)
+    AND(32, PPCSTATE(fpscr), Imm32(~0x00060000u));
+
+  CVTSD2SS(Rd, R(XMM0));
+  if (op5 == 29)
+  {
+    CVTSS2SD(XMM1, R(Rd));
+    UCOMISD(XMM0, R(XMM1));
+    FixupBranch exact = J_CC(CC_E);
+    OR(32, PPCSTATE(fpscr), Imm32(0x00020000));
+    SetJumpTarget(exact);
+  }
+  if (op5 >= 30)
+    XORPS(Rd, MConst(psSingleSignBit));
+  SetFPRFIfNeeded(R(Rd), true);
+  CVTSS2SD(Rd, R(Rd));
+  MOVDDUP(Rd, R(Rd));
 }
 
 void Jit64::fmaddXX(UGeckoInstruction inst)

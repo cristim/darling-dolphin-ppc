@@ -980,20 +980,44 @@ void JitArm64::EmitVerifyBlock(JitBlock* b)
   mismatches.reserve(b->verified_words.size());
   u32 base_addr = 0;
   bool have_base = false;
-  for (const JitBlock::VerifiedWord& word : b->verified_words)
+  const auto& words = b->verified_words;
+  for (size_t i = 0; i < words.size();)
   {
-    const u32 offset = word.address - base_addr;
-    if (!have_base || word.address < base_addr || offset > 16380 || (offset & 3) != 0)
+    // Two contiguous words are one 64-bit load: the first is the low half of the little-endian
+    // load and of the immediate. A pair across a page boundary faults like either word would.
+    // The last word of the address space has no neighbour: its +4 wraps to 0.
+    const bool pair = i + 1 < words.size() && words[i].address != 0xfffffffc &&
+                      words[i + 1].address == words[i].address + 4;
+    const u32 address = words[i].address;
+    const u32 offset = address - base_addr;
+    const bool scaled = (offset & (pair ? 7 : 3)) == 0 && offset <= (pair ? 32760u : 16380u);
+    const bool unscaled = pair && address >= base_addr && offset <= 255;
+    if (!have_base || address < base_addr || (!scaled && !unscaled))
     {
-      base_addr = word.address;
+      base_addr = address;
       MOVI2R(ARM64Reg::W8, base_addr);
       ADD(ARM64Reg::X8, MEM_REG, ARM64Reg::X8);
       have_base = true;
     }
-    LDR(IndexType::Unsigned, ARM64Reg::W9, ARM64Reg::X8,
-        static_cast<s32>(word.address - base_addr));
-    MOVI2R(ARM64Reg::W10, Common::swap32(word.hex));
-    CMP(ARM64Reg::W9, ARM64Reg::W10);
+    const s32 disp = static_cast<s32>(address - base_addr);
+    if (pair)
+    {
+      if (scaled)
+        LDR(IndexType::Unsigned, ARM64Reg::X9, ARM64Reg::X8, disp);
+      else
+        LDUR(ARM64Reg::X9, ARM64Reg::X8, disp);
+      MOVI2R(ARM64Reg::X10, u64(Common::swap32(words[i].hex)) |
+                                u64(Common::swap32(words[i + 1].hex)) << 32);
+      CMP(ARM64Reg::X9, ARM64Reg::X10);
+      i += 2;
+    }
+    else
+    {
+      LDR(IndexType::Unsigned, ARM64Reg::W9, ARM64Reg::X8, disp);
+      MOVI2R(ARM64Reg::W10, Common::swap32(words[i].hex));
+      CMP(ARM64Reg::W9, ARM64Reg::W10);
+      i += 1;
+    }
     mismatches.push_back(B(CC_NEQ));
   }
   u8* verify_end = GetWritableCodePtr();

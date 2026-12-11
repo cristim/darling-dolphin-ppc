@@ -56,6 +56,12 @@ constexpr u32 bdnz(s32 offset) { return (16u << 26) | (16u << 21) | (u32(offset)
 constexpr u32 b(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc); }
 constexpr u32 bl(s32 offset) { return (18u << 26) | (u32(offset) & 0x3fffffc) | 1; }
 constexpr u32 fadd(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (21 << 1); }
+constexpr u32 fadds(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (21 << 1); }
+constexpr u32 fmuls(u32 fd, u32 fa, u32 fc) { return (59u << 26) | (fd << 21) | (fa << 16) | (fc << 6) | (25 << 1); }
+constexpr u32 fmadds(u32 fd, u32 fa, u32 fc, u32 fb)
+{
+  return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (29 << 1);
+}
 constexpr u32 fdivs(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (18 << 1); }
 constexpr u32 fsqrt(u32 fd, u32 fb) { return (63u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
 constexpr u32 fsqrts(u32 fd, u32 fb) { return (59u << 26) | (fd << 21) | (fb << 11) | (22 << 1); }
