@@ -160,6 +160,11 @@ public:
     // Called from inside the block of an mftb, so no poll comes between the request and the loop
     if (interrupt_on_time_base)
       context->GetInterpreter().RequestInterrupt();
+    if (invalidator)
+    {
+      context->GetMMU().Write<u32>(invalidate_word, invalidate_address);
+      invalidator->InvalidateCode(invalidate_address, 4);
+    }
     return 0x0000000123456789ull;
   }
 
@@ -176,6 +181,11 @@ public:
   u32 interrupt_target = 0;
   u32 interrupt_r3 = 0;
   bool interrupt_on_time_base = false;
+  // When set, TimeBase stores invalidate_word at invalidate_address and has this context, another
+  // thread of the process, invalidate it: the request is pending for this one from then on
+  PowerPC::CPUContext* invalidator = nullptr;
+  u32 invalidate_address = 0;
+  u32 invalidate_word = 0;
   u32 stop_pc = 0;
   int icbis = 0;
   u32 icbi_address = 0;
@@ -3148,6 +3158,234 @@ void TestLinkedIsyncDrain()
   PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
 }
 
+// The tests below run code through bctrl and blr, whose exits a JIT gives a cache of their own
+// target. A site fills its cache from the second call on, so each test calls more than once first.
+
+// A bctrl site that called a function again and again runs the function's new words after the host
+// invalidates it, or, where nothing was reported for its page, after the block's own check fails.
+void TestIndirectCacheInvalidate()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  for (const int prot : {-1, PROT_READ | PROT_EXEC})
+  {
+    if (prot >= 0)
+      PowerPC::ProtectCode(CODE, 0x1000, prot);
+    Machine m;
+    m.mmu.Write<u32>(li(3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    m.Load({mtspr(SPR_CTR, 7), BCTRL});
+    m.state.gpr[7] = FUNCTION;
+    for (u32 result = 1; result <= 4; result++)
+    {
+      for (int i = 0; i < 3; i++)
+      {
+        m.state.gpr[3] = 0;
+        CHECK_EQ(m.RunLoaded(2, 1000), CODE + 8);
+        CHECK_EQ(m.state.gpr[3], result);
+      }
+      m.mmu.Write<u32>(li(3, result + 1), FUNCTION);
+      if (prot >= 0)
+        m.context.InvalidateCode(FUNCTION, 4);
+    }
+    PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+  }
+}
+
+// A function that the guest rewrites and icbis before each call, from the loop that calls it through
+// bctrl, runs the word that was stored last. r10 sums the results 0 to 4.
+void TestIndirectCacheIcbiLoop()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  m.mmu.Write<u32>(li(3, 100), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  m.Run({li(6, FUNCTION), li(5, 0), addis(4, 0, 0x3860), add(4, 4, 5), stw(4, 0, 6), icbi(0, 6),
+         mtspr(SPR_CTR, 6), BCTRL, add(10, 10, 3), addi(5, 5, 1), cmpwi(0, 5, 5), bne(-36)});
+  CHECK_EQ(m.state.gpr[10], 10u);
+}
+
+// A bctrl whose target changes at every call (cycling through five functions, so no call finds the
+// last one's target), and a blr that returns now to the word after its call and now to the one after
+// that, as a function that adjusts LR does: each exit follows its register each time.
+void TestIndirectCachePolymorphic()
+{
+  constexpr u32 TABLE = DATA;
+  constexpr u32 FUNCTIONS = CODE + 0x100;
+  constexpr int COUNT = 5;
+  Machine m;
+  for (int i = 0; i < COUNT; i++)
+  {
+    m.mmu.Write<u32>(FUNCTIONS + 8 * i, TABLE + 4 * i);
+    m.mmu.Write<u32>(addi(4, 4, i + 1), FUNCTIONS + 8 * i);
+    m.mmu.Write<u32>(BLR, FUNCTIONS + 8 * i + 4);
+  }
+  // r5 is the table offset of the function to call, r3 counts the 23 calls down
+  m.state.gpr[3] = 23;
+  m.state.gpr[8] = TABLE;
+  m.Run({lwzx(10, 8, 5), mtspr(SPR_CTR, 10), BCTRL, addi(5, 5, 4), cmpwi(0, 5, 20), bne(8),
+         li(5, 0), addi(3, 3, -1), cmpwi(0, 3, 0), bne(-36)});
+  u32 expected = 0;
+  for (int i = 0, k = 0; i < 23; i++, k = (k + 1) % COUNT)
+    expected += k + 1;
+  CHECK_EQ(m.state.gpr[4], expected);
+}
+
+void TestIndirectCacheReturnsElsewhere()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  // Returns to the call's next word, or, when r6 is odd, to the one after it
+  m.mmu.Write<u32>(mfspr(0, SPR_LR), FUNCTION);
+  m.mmu.Write<u32>(rlwinm(9, 6, 2, 29, 29), FUNCTION + 4);
+  m.mmu.Write<u32>(add(0, 0, 9), FUNCTION + 8);
+  m.mmu.Write<u32>(mtspr(SPR_LR, 0), FUNCTION + 12);
+  m.mmu.Write<u32>(BLR, FUNCTION + 16);
+  m.Run({bl(FUNCTION - CODE), addi(5, 5, 1), addi(6, 6, 1), cmpwi(0, 6, 8), bne(-16)});
+  CHECK_EQ(m.state.gpr[5], 4u);
+  CHECK_EQ(m.state.gpr[6], 8u);
+}
+
+// The nested run rewrites and icbis a function that the outer run's bctrl site called three times:
+// the outer run calls it again, from the same site, and runs the new word. The outer run's registers
+// are its own, as the nested run restores them.
+void TestIndirectCacheNested()
+{
+  constexpr u32 FUNCTION = NestedHost::NESTED_CODE + 0x40;
+  const u32 word = addi(4, 4, 10);
+  NestedHost host;
+  std::vector<u32> nested = {addis(11, 0, s32(word >> 16)), addi(11, 11, s32(word & 0xffff)),
+                             li(12, FUNCTION), stw(11, 0, 12), icbi(0, 12), SC};
+  nested.resize(0x40 / 4, ori(0, 0, 0));
+  nested.push_back(addi(4, 4, 1));
+  nested.push_back(BLR);
+  const PowerPC::PowerPCState state = RunNested(
+      host,
+      {li(8, FUNCTION), mtspr(SPR_CTR, 8), BCTRL, addi(5, 5, 1), cmpwi(0, 5, 3), bne(-16), SC,
+       li(5, 2), b(-28)},
+      nested);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(state.gpr[4], 13u);
+  CHECK_EQ(state.gpr[5], 3u);
+}
+
+class IndirectClearHost final : public PowerPC::Host
+{
+public:
+  static constexpr u32 FUNCTION = CODE + 0x100;
+
+  // The first two system calls clear the cache, and rewrite the function without invalidating it:
+  // after a clear nothing may run a block that was translated before it
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (++syscalls > 2)
+    {
+      context->Stop();
+      return;
+    }
+    context->ClearCache();
+    mmu->Write<u32>(li(7, 1 + syscalls), FUNCTION);
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override { exceptions++; }
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  PowerPC::MMU* mmu = nullptr;
+  int syscalls = 0;
+  int exceptions = 0;
+};
+
+// A loop that calls a function through bctrl runs the function's new word after the host cleared the
+// cache: the clear leaves no block, and no slot that remembers one, for the call to jump to.
+void TestIndirectCacheClear()
+{
+  Machine m;
+  m.Load({li(8, IndirectClearHost::FUNCTION), mtspr(SPR_CTR, 8), BCTRL, addi(5, 5, 1),
+          cmpwi(0, 5, 3), bne(-16), SC, li(5, 2), b(-28)});
+  m.mmu.Write<u32>(li(7, 1), IndirectClearHost::FUNCTION);
+  m.mmu.Write<u32>(BLR, IndirectClearHost::FUNCTION + 4);
+  IndirectClearHost host;
+  host.context = &m.context;
+  host.mmu = &m.mmu;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 1000000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[7], 3u);
+}
+
+// The reader calls a function through bctrl until it returns 2, and the writer, running meanwhile,
+// rewrites the function and invalidates it. The reader's hits skip the poll of its dispatcher, so
+// it sees the invalidation at the poll of its downcount, and must end.
+void TestIndirectCacheCrossThread()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 READER = 0x2000;
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_READ | PROT_EXEC);
+  Machine writer;
+  Machine reader(writer);
+  reader.code_start = READER;
+  writer.mmu.Write<u32>(li(3, 1), FUNCTION);
+  writer.mmu.Write<u32>(BLR, FUNCTION + 4);
+  reader.Load({mtspr(SPR_CTR, 7), BCTRL, cmpwi(0, 3, 2), bne(-12)});
+  reader.state.gpr[7] = FUNCTION;
+
+  std::atomic<bool> done = false;
+  u32 reader_end = 0;
+  std::thread reader_thread([&] {
+    reader_end = reader.RunLoaded(4, 1 << 30);
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  writer.mmu.Write<u32>(li(3, 2), FUNCTION);
+  writer.context.InvalidateCode(FUNCTION, 4);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  if (!done)
+  {
+    std::printf("%s:%d: the reader never saw the invalidation\n", __FILE__, __LINE__);
+    std::fflush(stdout);
+    _exit(1);
+  }
+  reader_thread.join();
+  CHECK_EQ(reader_end, READER + 16);
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_NONE);
+}
+
+// An invalidation that another thread queued while a block runs is applied before a missed indirect
+// exit jumps to a block: the target is a block the reader has translated and the writer then
+// rewrote (mftb makes the request from inside the block, so no poll comes before the bctrl).
+void TestIndirectCacheMissWithPendingInvalidation()
+{
+  constexpr u32 FIRST = CODE + 0x100;
+  constexpr u32 SECOND = CODE + 0x180;
+  constexpr u32 READER = 0x2000;
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_READ | PROT_EXEC);
+  Machine writer;
+  Machine reader(writer);
+  reader.code_start = READER;
+  for (const u32 function : {FIRST, SECOND})
+  {
+    writer.mmu.Write<u32>(li(3, function == FIRST ? 1 : 2), function);
+    writer.mmu.Write<u32>(BLR, function + 4);
+  }
+  reader.Load({mftb(9, SPR_TL), mtspr(SPR_CTR, 7), BCTRL});
+  // The exit remembers FIRST, after SECOND has been translated
+  for (const u32 function : {SECOND, FIRST, FIRST, FIRST})
+  {
+    reader.state.gpr[7] = function;
+    CHECK_EQ(reader.RunLoaded(3, 1000), READER + 12);
+  }
+  reader.host.invalidator = &writer.context;
+  reader.host.invalidate_address = SECOND;
+  reader.host.invalidate_word = li(3, 3);
+  reader.state.gpr[7] = SECOND;
+  CHECK_EQ(reader.RunLoaded(3, 1000), READER + 12);
+  CHECK_EQ(reader.state.gpr[3], 3u);
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_NONE);
+}
+
 // Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
 // last page (the commpage is at 0xffff8000) and a block whose last word is 0xfffffffc.
 void TestTopOfAddressSpace()
@@ -3357,6 +3595,14 @@ int main()
       {"TimeBaseInBlock", TestTimeBaseInBlock},
       {"CollidingBlocks", TestCollidingBlocks},
       {"TopOfAddressSpace", TestTopOfAddressSpace},
+      {"IndirectCacheInvalidate", TestIndirectCacheInvalidate},
+      {"IndirectCacheIcbiLoop", TestIndirectCacheIcbiLoop},
+      {"IndirectCachePolymorphic", TestIndirectCachePolymorphic},
+      {"IndirectCacheReturnsElsewhere", TestIndirectCacheReturnsElsewhere},
+      {"IndirectCacheNested", TestIndirectCacheNested},
+      {"IndirectCacheClear", TestIndirectCacheClear},
+      {"IndirectCacheCrossThread", TestIndirectCacheCrossThread},
+      {"IndirectCacheMissWithPending", TestIndirectCacheMissWithPendingInvalidation},
       {"Icbi", TestIcbi},
       {"IcbiSelf", TestIcbiSelf},
       {"HostInvalidateCode", TestHostInvalidateCode},
