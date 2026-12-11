@@ -139,6 +139,9 @@ public:
   void UpdateFPExceptionSummary(Gen::X64Reg fpscr, Gen::X64Reg tmp1, Gen::X64Reg tmp2);
 
   void SetFPRFIfNeeded(const Gen::OpArg& xmm, bool single);
+  void EmitConversionGuard(const Gen::OpArg& rx, u64 first_exponent, u64 exclusive_limit,
+                           Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
+  void EmitUpdateFIFR(Gen::X64Reg x_result, Gen::X64Reg x_in, Gen::X64Reg fpscr);
   void FinalizeSingleResult(Gen::X64Reg output, const Gen::OpArg& input, bool packed = true,
                             bool duplicate = false);
   void FinalizeDoubleResult(Gen::X64Reg output, const Gen::OpArg& input);
@@ -153,7 +156,7 @@ public:
   void regimmop(int d, int a, bool binary, u32 value, Operation doop,
                 void (Gen::XEmitter::*op)(int, const Gen::OpArg&, const Gen::OpArg&),
                 bool Rc = false, bool carry = false);
-  void FloatCompare(UGeckoInstruction inst, bool upper = false);
+  void FloatCompare(UGeckoInstruction inst);
   void UpdateMXCSR();
 
   // OPCODES
