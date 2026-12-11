@@ -775,17 +775,38 @@ void Jit64::EmitVerifyBlock(JitBlock* b)
   const u8* verify_start = GetCodePtr();
   std::vector<FixupBranch> mismatches;
   mismatches.reserve(b->verified_words.size());
-  u32 prev_addr = 0;
-  for (size_t i = 0; i < b->verified_words.size(); ++i)
+  const auto& words = b->verified_words;
+  u32 base_addr = 0;
+  bool have_base = false;
+  for (size_t i = 0; i < words.size();)
   {
-    const JitBlock::VerifiedWord& word = b->verified_words[i];
-    if (i > 0 && word.address >= prev_addr && word.address == prev_addr + 4)
-      ADD(32, R(RSCRATCH), Imm8(4));
+    // Two contiguous words are one 64-bit compare: the first is the low half of the little-endian
+    // load and of the immediate. A pair across a page boundary faults like either word would.
+    // The last word of the address space has no neighbour: its +4 wraps to 0.
+    const bool pair = i + 1 < words.size() && words[i].address != 0xfffffffc &&
+                      words[i + 1].address == words[i].address + 4;
+    const u32 address = words[i].address;
+    const s64 disp = s64(address) - s64(base_addr);
+    if (!have_base || disp < INT32_MIN || disp > INT32_MAX)
+    {
+      base_addr = address;
+      MOV(32, R(RSCRATCH), Imm32(base_addr));
+      have_base = true;
+    }
+    const OpArg word_in_memory = MComplex(RMEM, RSCRATCH, SCALE_1, s32(address - base_addr));
+    if (pair)
+    {
+      MOV(64, R(RSCRATCH2), Imm64(u64(Common::swap32(words[i].hex)) |
+                                  u64(Common::swap32(words[i + 1].hex)) << 32));
+      CMP(64, R(RSCRATCH2), word_in_memory);
+      i += 2;
+    }
     else
-      MOV(32, R(RSCRATCH), Imm32(word.address));
-    CMP(32, MComplex(RMEM, RSCRATCH, SCALE_1, 0), Imm32(Common::swap32(word.hex)));
+    {
+      CMP(32, word_in_memory, Imm32(Common::swap32(words[i].hex)));
+      i += 1;
+    }
     mismatches.push_back(J_CC(CC_NE, Jump::Near));
-    prev_addr = word.address;
   }
   const u8* verify_end = GetCodePtr();
   const u8* after_verify = verify_end;

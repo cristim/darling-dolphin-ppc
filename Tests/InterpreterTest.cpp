@@ -2133,6 +2133,67 @@ void TestVerifiedCode()
   }
 }
 
+// A change to any word of a verified block is seen, whichever way the check reads it: blocks of
+// 1 to 20 words (inline and shared checks, odd and even counts) and one of three runs of words that
+// the core follows branches through. Each word that adds is rewritten to add more, each other word
+// to a branch to a tail that adds 50, with no invalidation, and back.
+void TestVerifyEveryWord()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 TAIL = CODE + 0x1c0;
+  struct Word
+  {
+    u32 address;
+    u32 hex;
+    bool adds;
+  };
+  std::vector<std::vector<Word>> layouts;
+  for (u32 length = 1; length <= 20; length++)
+  {
+    std::vector<Word> words;
+    for (u32 i = 0; i + 1 < length; i++)
+      words.push_back({FUNCTION + 4 * i, addi(3, 3, 1), true});
+    words.push_back({FUNCTION + 4 * (length - 1), BLR, false});
+    layouts.push_back(words);
+  }
+  {
+    std::vector<Word> words;
+    constexpr u32 lengths[] = {3, 2, 4};
+    for (u32 segment = 0; segment < 3; segment++)
+    {
+      const u32 start = FUNCTION + 0x40 * segment;
+      for (u32 i = 0; i + 1 < lengths[segment]; i++)
+        words.push_back({start + 4 * i, addi(3, 3, 1), true});
+      const u32 last = start + 4 * (lengths[segment] - 1);
+      const u32 hex = segment == 2 ? BLR : b(0x40 - 4 * (lengths[segment] - 1));
+      words.push_back({last, hex, false});
+    }
+    layouts.push_back(words);
+  }
+  for (const std::vector<Word>& words : layouts)
+  {
+    Machine m;
+    m.mmu.Write<u32>(addi(3, 3, 50), TAIL);
+    m.mmu.Write<u32>(BLR, TAIL + 4);
+    u32 expected = 0;
+    for (const Word& word : words)
+    {
+      m.mmu.Write<u32>(word.hex, word.address);
+      expected += word.adds;
+    }
+    CHECK_EQ(CallFunction(m, FUNCTION), expected);
+    u32 added_before = 0;
+    for (const Word& word : words)
+    {
+      m.mmu.Write<u32>(word.adds ? addi(3, 3, 10) : b(s32(TAIL - word.address)), word.address);
+      CHECK_EQ(CallFunction(m, FUNCTION), word.adds ? expected + 9 : added_before + 50);
+      m.mmu.Write<u32>(word.hex, word.address);
+      CHECK_EQ(CallFunction(m, FUNCTION), expected);
+      added_before += word.adds;
+    }
+  }
+}
+
 // What a block verifies follows what ProtectCode reported about its pages: a block of read-only
 // pages does not, and one that reaches a page not known to be read-only does. Each case runs a
 // function that crosses from the page at CODE into the next, which makes two blocks: the function
@@ -2259,7 +2320,9 @@ void TestVerifyMismatchCharge()
 // A block of code that is unmapped, with no invalidation, is verified: the read of its words
 // faults, which is not the guest's DSI, and the block is translated again. It runs the words that are
 // still mapped and takes the ISI at the first that is not. The interpreter does the same on fetch.
-void TestUnmappedCode()
+// Started at the last word before the page, the first two words of the block are on both sides of
+// the boundary, which one 64-bit read of them crosses.
+void UnmappedCodeFrom(u32 start_offset)
 {
   constexpr u32 BLOCK = 0x4000;
   CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
@@ -2283,14 +2346,14 @@ void TestUnmappedCode()
   context.GetMMU().Write<u32>(li(3, 7), BLOCK - 8);
   context.GetMMU().Write<u32>(li(4, 8), BLOCK - 4);
   context.GetMMU().Write<u32>(b(0), BLOCK);  // spins until the budget ends
-  state.pc = BLOCK - 8;
+  state.pc = BLOCK - start_offset;
   CHECK_EQ(context.Run(host, 10) == PowerPC::RunEnd::Budget, true);
-  CHECK_EQ(state.gpr[3], 7u);
+  CHECK_EQ(state.gpr[3], start_offset == 8 ? 7u : 0u);
 
   CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
   state.gpr[3] = 0;
   state.gpr[4] = 0;
-  state.pc = BLOCK - 8;
+  state.pc = BLOCK - start_offset;
   context.Run(host, 10);
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
@@ -2300,9 +2363,15 @@ void TestUnmappedCode()
     CHECK_EQ(host.exceptions[0], u32(EXCEPTION_ISI));
     CHECK_EQ(host.pcs[0], BLOCK);
   }
-  CHECK_EQ(state.gpr[3], 7u);
+  CHECK_EQ(state.gpr[3], start_offset == 8 ? 7u : 0u);
   CHECK_EQ(state.gpr[4], 8u);
   munmap(memory, 2 * BLOCK);
+}
+
+void TestUnmappedCode()
+{
+  UnmappedCodeFrom(8);
+  UnmappedCodeFrom(4);
 }
 
 // A mapping that is unmapped and mapped again at the same address with other code, and invalidated,
@@ -2821,6 +2890,7 @@ int main()
       {"InvalidationOverflow", TestInvalidationOverflow},
       {"LinkedIsyncDrain", TestLinkedIsyncDrain},
       {"VerifiedCode", TestVerifiedCode},
+      {"VerifyEveryWord", TestVerifyEveryWord},
       {"UnverifiedCode", TestUnverifiedCode},
       {"UnmappedCode", TestUnmappedCode},
       {"VerifyRaceBudget", TestVerifyRaceBudget},
