@@ -41,6 +41,8 @@ struct Case
 
 using Generator = std::vector<u32> (*)(std::mt19937_64& rng, u32 length, const GenOptions& options);
 using EdgeCases = std::vector<Case> (*)();
+// Raw FPR bits a random stream starts with, replacing the harness's generic values
+using FprPreset = std::vector<std::pair<u32, u64>> (*)(std::mt19937_64& rng);
 
 struct Group
 {
@@ -48,6 +50,7 @@ struct Group
   Generator generate;
   EdgeCases edge_cases;  // null if the group has none
   bool reaches_sc;       // every stream runs straight to its sc: no exception, no loop
+  FprPreset preset_fprs = nullptr;  // null: keep the harness's values
 };
 
 extern const Group INT_GROUP;  // G1: integer ALU, compare, XER, rotate and shift
@@ -56,3 +59,5 @@ extern const Group LOAD_STORE_GROUP;  // G3: loads, stores, lmw, stmw, dcbz and 
 extern const Group SYSREG_GROUP;  // G4: system registers, trap instructions and privileged ops
 extern const Group FP_GROUP;  // G5: scalar FP loads/stores, moves, compares, conversions, FPSCR
 extern const Group FP_ARITH_GROUP;  // G6: scalar FP arithmetic, FMA, fdiv, fsqrt, fres, frsqrte
+extern const Group FP_CONV_GROUP;  // G7: fcmpu/fcmpo, frsp, fctiw/fctiwz and fsel on edge values
+extern const Group FP_SCR_GROUP;  // G8: mtfsb0/1, mtfsfi, mtfsf, mcrfs and mffs on unreachable FPSCRs

@@ -27,7 +27,6 @@ alignas(16) static const u64 psSignBits2[2] = {0x8000000000000000ULL, 0x80000000
 alignas(16) static const u64 psAbsMask[2] = {0x7FFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
 alignas(16) static const u64 psAbsMask2[2] = {0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL};
 alignas(16) static const u64 psGeneratedQNaN[2] = {0x7FF8000000000000ULL, 0x7FF8000000000000ULL};
-alignas(16) static const double half_qnan_and_s32_max[2] = {0x7FFFFFFF, -0x80000};
 
 // We can avoid calculating FPRF if it's not needed; every float operation resets it, so
 // if it's going to be clobbered in a future instruction before being read, we can just
@@ -1136,16 +1135,18 @@ void Jit64::fmrx(UGeckoInstruction inst)
   }
 }
 
-void Jit64::FloatCompare(UGeckoInstruction inst, bool upper)
+// Guarded fast path for fcmpu and fcmpo: a NaN operand (which sets VXSNAN or VXVC in the
+// interpreter) leaves through the interpreter before CR or FPSCR is touched. Without a NaN neither
+// instruction raises anything, so the result is only the CR field and FPSCR.FPCC.
+void Jit64::FloatCompare(UGeckoInstruction inst)
 {
-  bool fprf = m_fprf && js.op->wantsFPRF;
-  // bool ordered = !!(inst.SUBOP10 & 32);
   int a = inst.FA;
   int b = inst.FB;
   u32 crf = inst.CRFD;
   int output[4] = {PowerPC::CR_SO, PowerPC::CR_EQ, PowerPC::CR_GT, PowerPC::CR_LT};
 
-  // Merge neighboring fcmp and cror (the primary use of cror).
+  // Merge neighboring fcmp and cror (the primary use of cror). The interpreter fallback then runs
+  // only the fcmp and resumes at the cror.
   UGeckoInstruction next = js.op[1].inst;
   if (analyzer.HasOption(PPCAnalyst::PPCAnalyzer::OPTION_CROR_MERGE) &&
       CanMergeNextInstructions(1) && next.OPCD == 19 && next.SUBOP10 == 449 &&
@@ -1160,82 +1161,65 @@ void Jit64::FloatCompare(UGeckoInstruction inst, bool upper)
     output[3 - (next.CRBB & 3)] |= 1 << dst;
   }
 
-  RCOpArg Ra = upper ? fpr.Bind(a, RCMode::Read) : fpr.Use(a, RCMode::Read);
-  RCX64Reg Rb = fpr.Bind(b, RCMode::Read);
-  RegCache::Realize(Ra, Rb);
+  FlushCarry();
 
-  if (fprf)
-    AND(32, PPCSTATE(fpscr), Imm32(~FPCC_MASK));
+  Common::SmallVector<FixupBranch, 4> cold_fixups;
+  FixupBranch pLesser, pGreater;
+  {
+    RCOpArg Ra = fpr.Use(a, RCMode::Read);
+    RCX64Reg Rb = fpr.Bind(b, RCMode::Read);
+    RegCache::Realize(Ra, Rb);
 
-  if (upper)
-  {
-    MOVHLPS(XMM0, Ra.GetSimpleReg());
-    MOVHLPS(XMM1, Rb);
-    UCOMISD(XMM1, R(XMM0));
-  }
-  else
-  {
     UCOMISD(Rb, Ra);
+    cold_fixups.push_back(J_CC(CC_P, Jump::Near));
+    if (a != b)
+    {
+      // if B > A, goto Lesser's jump target
+      pLesser = J_CC(CC_A);
+      // if B < A, goto Greater's jump target
+      pGreater = J_CC(CC_B);
+    }
   }
+  EmitDoubleColdFallback(inst, cold_fixups);
 
-  FixupBranch pNaN, pLesser, pGreater;
-  FixupBranch continue1, continue2, continue3;
+  const auto set_result = [&](int cr_bit, int cr_flag) {
+    MOV(64, R(RSCRATCH),
+        Imm64(PowerPC::ConditionRegister::PPCToInternal(output[cr_bit])));
+    MOV(32, R(RSCRATCH2), Imm32(cr_flag << FPRF_SHIFT));
+  };
 
+  set_result(PowerPC::CR_EQ_BIT, PowerPC::CR_EQ);
   if (a != b)
   {
-    // if B > A, goto Lesser's jump target
-    pLesser = J_CC(CC_A);
-  }
-
-  // if (B != B) or (A != A), goto NaN's jump target
-  pNaN = J_CC(CC_P);
-
-  if (a != b)
-  {
-    // if B < A, goto Greater's jump target
-    // JB can't precede the NaN check because it doesn't test ZF
-    pGreater = J_CC(CC_B);
-  }
-
-  MOV(64, R(RSCRATCH),
-      Imm64(PowerPC::ConditionRegister::PPCToInternal(output[PowerPC::CR_EQ_BIT])));
-  if (fprf)
-    OR(32, PPCSTATE(fpscr), Imm32(PowerPC::CR_EQ << FPRF_SHIFT));
-
-  continue1 = J();
-
-  SetJumpTarget(pNaN);
-  MOV(64, R(RSCRATCH),
-      Imm64(PowerPC::ConditionRegister::PPCToInternal(output[PowerPC::CR_SO_BIT])));
-  if (fprf)
-    OR(32, PPCSTATE(fpscr), Imm32(PowerPC::CR_SO << FPRF_SHIFT));
-
-  if (a != b)
-  {
-    continue2 = J();
+    FixupBranch continue1 = J();
 
     SetJumpTarget(pGreater);
-    MOV(64, R(RSCRATCH),
-        Imm64(PowerPC::ConditionRegister::PPCToInternal(output[PowerPC::CR_GT_BIT])));
-    if (fprf)
-      OR(32, PPCSTATE(fpscr), Imm32(PowerPC::CR_GT << FPRF_SHIFT));
-    continue3 = J();
+    set_result(PowerPC::CR_GT_BIT, PowerPC::CR_GT);
+    FixupBranch continue2 = J();
 
     SetJumpTarget(pLesser);
-    MOV(64, R(RSCRATCH),
-        Imm64(PowerPC::ConditionRegister::PPCToInternal(output[PowerPC::CR_LT_BIT])));
-    if (fprf)
-      OR(32, PPCSTATE(fpscr), Imm32(PowerPC::CR_LT << FPRF_SHIFT));
-  }
+    set_result(PowerPC::CR_LT_BIT, PowerPC::CR_LT);
 
-  SetJumpTarget(continue1);
-  if (a != b)
-  {
+    SetJumpTarget(continue1);
     SetJumpTarget(continue2);
-    SetJumpTarget(continue3);
   }
 
   MOV(64, PPCSTATE_CR(crf), R(RSCRATCH));
+
+  if (!m_fprf)
+    return;
+
+  std::optional<FixupBranch> skip_fprf;
+  if (!js.op->wantsFPRF)
+  {
+    // A later FL_SET_FPRF op preserves FPRF when VE=1 or ZE=1 suppresses its write.
+    TEST(32, PPCSTATE(fpscr), Imm32(FPSCR_VE | FPSCR_ZE));
+    skip_fprf = J_CC(CC_Z, Jump::Near);
+  }
+  AND(32, PPCSTATE(fpscr), Imm32(~FPCC_MASK));
+  OR(32, PPCSTATE(fpscr), R(RSCRATCH2));
+  if (skip_fprf)
+    SetJumpTarget(*skip_fprf);
 }
 
 void Jit64::fcmpX(UGeckoInstruction inst)
@@ -1247,6 +1231,58 @@ void Jit64::fcmpX(UGeckoInstruction inst)
   FloatCompare(inst);
 }
 
+// Falls back, before any state changes, unless the double in rx is zero or has an exponent field of
+// at least first_exponent and a magnitude (bits << 1) below exclusive_limit. NaN, Inf, denormal and
+// out-of-range operands raise or flush things the native paths do not model.
+void Jit64::EmitConversionGuard(const OpArg& rx, u64 first_exponent, u64 exclusive_limit,
+                                Common::SmallVector<FixupBranch, 4>& cold_fixups)
+{
+  if (rx.IsSimpleReg())
+    MOVQ_xmm(R(RSCRATCH), rx.GetSimpleReg());
+  else
+    MOV(64, R(RSCRATCH), rx);
+
+  ADD(64, R(RSCRATCH), R(RSCRATCH));
+  FixupBranch zero = J_CC(CC_Z);
+  MOV(64, R(RSCRATCH2), Imm64(first_exponent << 53));
+  SUB(64, R(RSCRATCH), R(RSCRATCH2));
+  MOV(64, R(RSCRATCH2), Imm64(exclusive_limit - (first_exponent << 53)));
+  CMP(64, R(RSCRATCH), R(RSCRATCH2));
+  cold_fixups.push_back(J_CC(CC_AE, Jump::Near));
+  SetJumpTarget(zero);
+}
+
+// Sets FPSCR.FI/FR for a conversion whose result's magnitude is x_result (bits << 1, sign dropped)
+// against the input's x_in, as the interpreter does: clear both if exact, otherwise FI=1,
+// FR=|result| > |input|, XX=1, FX=1 if XX was clear, and recompute VX and FEX. MSR.FE0/FE1 are
+// never set in user mode, so no program exception can follow. Clobbers all three registers.
+void Jit64::EmitUpdateFIFR(X64Reg x_result, X64Reg x_in, X64Reg fpscr)
+{
+  constexpr u32 fpscr_fi = 1U << 17;
+  constexpr u32 fpscr_fr = 1U << 18;
+
+  MOV(32, R(fpscr), PPCSTATE(fpscr));
+  AND(32, R(fpscr), Imm32(~(fpscr_fi | fpscr_fr)));
+  CMP(64, R(x_result), R(x_in));
+  FixupBranch exact = J_CC(CC_E, Jump::Near);
+
+  SETcc(CC_A, R(x_result));
+  MOVZX(32, 8, x_result, R(x_result));
+  SHL(32, R(x_result), Imm8(18));
+  OR(32, R(fpscr), R(x_result));
+  OR(32, R(fpscr), Imm32(fpscr_fi));
+  BTS(32, R(fpscr), Imm8(31 - 6));
+  FixupBranch xx_was_set = J_CC(CC_C, Jump::Near);
+  OR(32, R(fpscr), Imm32(FPSCR_FX));
+  SetJumpTarget(xx_was_set);
+  UpdateFPExceptionSummary(fpscr, x_result, x_in);
+
+  SetJumpTarget(exact);
+  MOV(32, PPCSTATE(fpscr), R(fpscr));
+}
+
+// Guarded fast path for fctiw and fctiwz: zero and normal doubles of magnitude below 2^31 - 1, where
+// the result is in range whatever the rounding mode. NaN, Inf, denormals and larger values fall back.
 void Jit64::fctiwx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -1254,42 +1290,63 @@ void Jit64::fctiwx(UGeckoInstruction inst)
   FALLBACK_IF(inst.Rc);
   FALLBACK_IF(jo.fp_exceptions);
 
-  int d = inst.RD;
-  int b = inst.RB;
+  int d = inst.FD;
+  int b = inst.FB;
 
-  RCOpArg Rb = fpr.Use(b, RCMode::Read);
-  RCX64Reg Rd = fpr.Bind(d, RCMode::Write);
-  RegCache::Realize(Rb, Rd);
+  FlushCarry();
 
-  // Intel uses 0x80000000 as a generic error code while PowerPC uses clamping:
-  //
-  // input       | output fctiw | output CVTPD2DQ
-  // ------------+--------------+----------------
-  // > +2^31 - 1 | 0x7fffffff   | 0x80000000
-  // < -2^31     | 0x80000000   | 0x80000000
-  // any NaN     | 0x80000000   | 0x80000000
-  //
-  // The upper 32 bits of the result are set to 0xfff80000,
-  // except for -0.0 where they are set to 0xfff80001 (TODO).
-
-  MOVAPD(XMM0, MConst(half_qnan_and_s32_max));
-  MINSD(XMM0, Rb);
-  switch (inst.SUBOP10)
+  Common::SmallVector<FixupBranch, 4> cold_fixups;
   {
-  // fctiwx
-  case 14:
-    CVTPD2DQ(XMM0, R(XMM0));
-    break;
-
-  // fctiwzx
-  case 15:
-    CVTTPD2DQ(XMM0, R(XMM0));
-    break;
+    RCOpArg Rb = fpr.Use(b, RCMode::Read);
+    RegCache::Realize(Rb);
+    EmitConversionGuard(Rb, 1, 0x41dfffffffc00000ULL << 1, cold_fixups);
   }
-  // d[64+] must not be modified
-  MOVSD(Rd, XMM0);
+  EmitDoubleColdFallback(inst, cold_fixups);
+
+  RCX64Reg scratch = gpr.Scratch();
+  RCOpArg Rb = fpr.Use(b, RCMode::Read);
+  RCX64Reg Rd = fpr.Bind(d, RCMode::ReadWrite);
+  RegCache::Realize(scratch, Rb, Rd);
+  const X64Reg value = scratch;
+
+  // CVTSD2SI rounds in the host's mode, which tracks FPSCR.RN
+  if (inst.SUBOP10 == 15)
+    CVTTSD2SI(value, Rb);
+  else
+    CVTSD2SI(value, Rb);
+  CVTSI2SD(XMM0, R(value));
+
+  // The upper word is 0xfff80000, or 0xfff80001 when the integer is 0 and the input's sign is set
+  if (Rb.IsSimpleReg())
+    MOVQ_xmm(R(RSCRATCH), Rb.GetSimpleReg());
+  else
+    MOV(64, R(RSCRATCH), Rb);
+  SHR(64, R(RSCRATCH), Imm8(63));
+  XOR(32, R(RSCRATCH2), R(RSCRATCH2));
+  TEST(32, R(value), R(value));
+  SETcc(CC_Z, R(RSCRATCH2));
+  AND(32, R(RSCRATCH2), R(RSCRATCH));
+  SHL(64, R(RSCRATCH2), Imm8(32));
+  OR(64, R(RSCRATCH2), R(value));
+  MOV(64, R(RSCRATCH), Imm64(0xFFF8000000000000ULL));
+  OR(64, R(RSCRATCH2), R(RSCRATCH));
+  MOVQ_xmm(XMM1, R(RSCRATCH2));
+
+  MOVQ_xmm(R(RSCRATCH), XMM0);
+  ADD(64, R(RSCRATCH), R(RSCRATCH));
+  if (Rb.IsSimpleReg())
+    MOVQ_xmm(R(RSCRATCH2), Rb.GetSimpleReg());
+  else
+    MOV(64, R(RSCRATCH2), Rb);
+  ADD(64, R(RSCRATCH2), R(RSCRATCH2));
+
+  MOVSD(Rd, R(XMM1));
+  EmitUpdateFIFR(RSCRATCH, RSCRATCH2, value);
 }
 
+// Guarded fast path for frsp: zero and finite doubles whose magnitude is a normal single or larger
+// (an overflow rounds to Inf or FLT_MAX in the host's mode, as the interpreter's cast does). A NaN,
+// Inf or operand below the smallest single normal (which NI=1 flushes) falls back.
 void Jit64::frspx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -1298,13 +1355,37 @@ void Jit64::frspx(UGeckoInstruction inst)
   FALLBACK_IF(jo.fp_exceptions);
   int b = inst.FB;
   int d = inst.FD;
-  bool packed = js.op->fprIsDuplicated[b] && !cpu_info.bAtom;
 
-  RCOpArg Rb = fpr.Bind(b, RCMode::Read);
+  FlushCarry();
+
+  Common::SmallVector<FixupBranch, 4> cold_fixups;
+  {
+    RCOpArg Rb = fpr.Use(b, RCMode::Read);
+    RegCache::Realize(Rb);
+    EmitConversionGuard(Rb, 0x381, 0x7ffULL << 53, cold_fixups);
+  }
+  EmitDoubleColdFallback(inst, cold_fixups);
+
+  RCX64Reg scratch = gpr.Scratch();
+  RCOpArg Rb = fpr.Use(b, RCMode::Read);
   RCX64Reg Rd = fpr.Bind(d, RCMode::Write);
-  RegCache::Realize(Rb, Rd);
+  RegCache::Realize(scratch, Rb, Rd);
 
-  FinalizeSingleResult(Rd, Rb, packed, true);
+  CVTSD2SS(XMM0, Rb);
+  CVTSS2SD(XMM1, R(XMM0));
+
+  MOVQ_xmm(R(RSCRATCH), XMM1);
+  ADD(64, R(RSCRATCH), R(RSCRATCH));
+  if (Rb.IsSimpleReg())
+    MOVQ_xmm(R(RSCRATCH2), Rb.GetSimpleReg());
+  else
+    MOV(64, R(RSCRATCH2), Rb);
+  ADD(64, R(RSCRATCH2), R(RSCRATCH2));
+
+  MOVDDUP(Rd, R(XMM1));
+  EmitUpdateFIFR(RSCRATCH, RSCRATCH2, scratch);
+
+  SetFPRFIfNeeded(R(XMM0), true);
 }
 
 void Jit64::frsqrtex(UGeckoInstruction inst)
