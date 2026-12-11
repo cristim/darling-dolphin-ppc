@@ -304,13 +304,21 @@ void TestColdHits()
   CHECK_EQ(hits.Hit(0xfffffffc), 1u);
   CHECK_EQ(hits.Hit(0xfffff000), 2u);
 
-  // Bounded: more pages than MAX_PAGES forget the counts instead of growing
+  // Bounded: a page that cannot get a table counts as saturated and costs no other count
   hits.Clear();
-  for (u32 page = 0; page < 5 * ColdHits::MAX_PAGES; page++)
+  for (u32 page = 0; page < ColdHits::MAX_PAGES; page++)
+    CHECK_EQ(hits.Hit(page << 12), 1u);
+  CHECK_EQ(hits.Peek(ColdHits::MAX_PAGES << 12), ColdHits::SATURATED);
+  for (u32 page = ColdHits::MAX_PAGES; page < 5 * ColdHits::MAX_PAGES; page++)
   {
-    hits.Hit(page << 12);
-    CHECK_EQ(hits.PageCount() <= ColdHits::MAX_PAGES, true);
+    CHECK_EQ(hits.Hit(page << 12), ColdHits::SATURATED);
+    CHECK_EQ(hits.PageCount(), ColdHits::MAX_PAGES);
   }
+  CHECK_EQ(hits.Hit(0), 2u);
+  CHECK_EQ(hits.Peek((ColdHits::MAX_PAGES - 1) << 12), 1u);
+  // Forgetting a table makes room for the next page
+  hits.Forget(0, 0x1000);
+  CHECK_EQ(hits.Hit(ColdHits::MAX_PAGES << 12), 1u);
 }
 }  // namespace
 

@@ -2325,6 +2325,159 @@ void TestColdLoop()
   }
 }
 
+// Calls the function at `function` (it returns with blr) `times` times in a row from a driver of
+// bl instructions at CODE, and returns the r3 it adds up.
+u32 CallFunctionTimes(Machine& m, u32 function, u32 times)
+{
+  std::vector<u32> driver;
+  for (u32 i = 0; i < times; i++)
+    driver.push_back(bl(s32(function - (CODE + 4 * i))));
+  m.state.gpr[3] = 0;
+  m.Load(driver);
+  m.RunLoaded(driver.size(), 100000);
+  return m.state.gpr[3];
+}
+
+// Each way that a start's count is forgotten is needed: when the count is not forgotten, the start
+// translates one entry early, which the translation and block counts show.
+void TestColdForgets()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  constexpr u32 FUNCTION = CODE + 0x800;
+  constexpr u32 TARGET = CODE + 0x900;
+  constexpr u32 HITS = 3;
+
+  // Another context invalidated the start: this one forgets its count when it drains the range
+  {
+    Machine invalidator;
+    Machine m(invalidator);
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS), HITS);
+    invalidator.context.InvalidateCode(FUNCTION, 8);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 1u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 0u);
+  }
+
+  // A change to a later word of a translated block drops the block, whose start counts again
+  {
+    Machine m;
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION + 4);
+    m.mmu.Write<u32>(BLR, FUNCTION + 8);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS + 1), 2 * (HITS + 1));
+    CHECK_EQ(m.context.GetBlockCount(), size_t{1});
+    m.mmu.Write<u32>(addi(3, 3, 5), FUNCTION + 4);
+    m.context.InvalidateCode(FUNCTION + 4, 4);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{0});
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 6u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{0});
+  }
+
+  // A block whose code changed without an invalidation fails its verification and is dropped; its
+  // start counts again
+  {
+    Machine m;
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS + 1), HITS + 1);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    m.mmu.Write<u32>(addi(3, 3, 5), FUNCTION);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 5u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{0});
+  }
+
+  // A block follows a branch to a start that is not cold, and not to one that is: invalidating
+  // the target drops the first block, and leaves the second
+  for (const bool target_hot : {false, true})
+  {
+    Machine m;
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(b(s32(TARGET - (FUNCTION + 4))), FUNCTION + 4);
+    m.mmu.Write<u32>(addi(3, 3, 2), TARGET);
+    m.mmu.Write<u32>(BLR, TARGET + 4);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS), 3 * HITS);
+    if (!target_hot)
+      m.context.InvalidateCode(TARGET, 8);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 3u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{1});
+    m.context.InvalidateCode(TARGET, 8);
+    CHECK_EQ(m.context.GetBlockCount(), target_hot ? size_t{0} : size_t{1});
+  }
+}
+
+// A setting that could never translate (the counts saturate) is refused, by the context and by the
+// default; a core that does not translate on demand ignores a valid one. The highest setting
+// translates on its next entry.
+void TestInterpretedHitsLimit()
+{
+  const bool jit = g_core == PowerPC::CoreType::JIT;
+  constexpr u32 MAX = JitBase::MAX_INTERPRETED_HITS;
+  Machine m;
+  const u32 before = jit ? g_interpreted_hits : 0;
+  CHECK_EQ(m.context.GetInterpretedHits(), before);
+  CHECK_EQ(m.context.SetInterpretedHits(MAX + 1), false);
+  CHECK_EQ(m.context.SetInterpretedHits(0xffffffff), false);
+  CHECK_EQ(PowerPC::CPUContext::SetDefaultInterpretedHits(MAX + 1), false);
+  CHECK_EQ(m.context.GetInterpretedHits(), before);
+  CHECK_EQ(m.context.SetInterpretedHits(2), true);
+  CHECK_EQ(m.context.GetInterpretedHits(), jit ? 2u : 0u);
+  if (!jit)
+    return;
+
+  constexpr u32 FUNCTION = CODE + 0x800;
+  CHECK_EQ(m.context.SetInterpretedHits(MAX), true);
+  m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  CHECK_EQ(CallFunctionTimes(m, FUNCTION, MAX), MAX);
+  CHECK_EQ(m.context.GetTranslationCounts().blocks, 0u);
+  CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 1u);
+  CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+}
+
+// A loop over more code pages than ColdHits holds tables for still translates what it runs: a start
+// that cannot be counted is translated at once, and the others keep their counts.
+void TestColdOverCapacity()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  constexpr u32 PAGES = u32(ColdHits::MAX_PAGES) + 8;
+  constexpr u32 FIRST = 0x10000;
+  constexpr u32 HITS = 3;
+  std::vector<u8> memory(FIRST + PAGES * 0x1000);
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()), g_core);
+  CHECK_EQ(context.SetInterpretedHits(HITS), true);
+  TestHost host;
+  host.context = &context;
+  context.SetHost(&host);
+  const u32 end = CODE + 4 * PAGES;
+  host.stop_pc = end;
+  for (u32 page = 0; page < PAGES; page++)
+  {
+    const u32 function = FIRST + page * 0x1000;
+    context.GetMMU().Write<u32>(addi(3, 3, 1), function);
+    context.GetMMU().Write<u32>(BLR, function + 4);
+    context.GetMMU().Write<u32>(bl(s32(function - (CODE + 4 * page))), CODE + 4 * page);
+  }
+  context.GetMMU().Write<u32>(SC, end);
+  for (u32 round = 0; round <= HITS; round++)
+  {
+    context.GetPPCState().gpr[3] = 0;
+    context.GetPPCState().pc = CODE;
+    CHECK_EQ(context.Run(host, 1000000) == PowerPC::RunEnd::Stop, true);
+    CHECK_EQ(context.GetPPCState().gpr[3], PAGES);
+  }
+  CHECK_EQ(context.GetBlockCount() >= PAGES, true);
+}
+
 // What a block verifies follows what ProtectCode reported about its pages: a block of read-only
 // pages does not, and one that reaches a page not known to be read-only does. Each case runs a
 // function that crosses from the page at CODE into the next, which makes two blocks: the function
@@ -3026,6 +3179,9 @@ int main()
       {"VerifyEveryWord", TestVerifyEveryWord},
       {"ColdStart", TestColdStart},
       {"ColdLoop", TestColdLoop},
+      {"ColdForgets", TestColdForgets},
+      {"InterpretedHitsLimit", TestInterpretedHitsLimit},
+      {"ColdOverCapacity", TestColdOverCapacity},
       {"UnverifiedCode", TestUnverifiedCode},
       {"UnmappedCode", TestUnmappedCode},
       {"VerifyRaceBudget", TestVerifyRaceBudget},
