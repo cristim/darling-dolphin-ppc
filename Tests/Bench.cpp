@@ -121,6 +121,18 @@ Kernel FloatLoop()
           {}};
 }
 
+// fadds, fmuls, fmadds, fdivs, fsqrts: 6 instructions per iteration, with f1 = 2.0 and f2 = 1.0
+Kernel FloatSingleLoop()
+{
+  return {"fps",
+          {mtspr(SPR_CTR, 3), li(4, FP_DATA), lfd(1, 0, 4), lfd(2, 8, 4), fadds(3, 3, 1),
+           fmuls(4, 3, 2), fmadds(5, 4, 1, 2), fdivs(6, 5, 1), fsqrts(7, 6), bdnz(-20), SC},
+          10,
+          [](u64 n) { return 4 + 6 * n; },
+          [](u64 n) { return n; },
+          {}};
+}
+
 // fcmpu and a branch on it, frsp and fctiwz of an inexact value: 5 instructions per iteration, with
 // f1 = 2.0, f2 = 1.0 and f3 = 1/3
 Kernel FloatConvLoop()
@@ -400,7 +412,8 @@ int main(int argc, char** argv)
   }
 
   const std::vector<Kernel> kernels = {IntegerLoop(), CopyLoop(), CallLoop(),
-                                       FloatLoop(),   FloatConvLoop(), IcbiLoop(), IsyncLoop()};
+                                       FloatLoop(),   FloatSingleLoop(), FloatConvLoop(),
+                                       IcbiLoop(),    IsyncLoop()};
   std::printf("%-6s %-12s %-9s %12s %10s %9s %8s %8s %9s\n", "kernel", "core", "mode",
               "guest insns", "time ms", "MIPS", "speedup", "blocks", "verified");
   for (const Kernel& kernel : kernels)
