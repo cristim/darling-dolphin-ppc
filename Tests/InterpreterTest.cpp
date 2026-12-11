@@ -3230,6 +3230,78 @@ void TestIndirectCachePolymorphic()
   CHECK_EQ(m.state.gpr[4], expected);
 }
 
+// A bctrl site that calls three functions in turn keeps getting the right one, and a JIT stops giving
+// it a cache after its target changed JitBaseBlockCache::INDIRECT_MEGAMORPHIC_CHANGES times.
+void TestIndirectCacheMegamorphic()
+{
+  constexpr u32 TABLE = DATA;
+  constexpr u32 FUNCTIONS = CODE + 0x100;
+  constexpr int COUNT = 3;
+  constexpr int CALLS = 40;
+  Machine m;
+  for (int i = 0; i < COUNT; i++)
+  {
+    m.mmu.Write<u32>(FUNCTIONS + 8 * i, TABLE + 4 * i);
+    m.mmu.Write<u32>(addi(4, 4, 1 << i), FUNCTIONS + 8 * i);
+    m.mmu.Write<u32>(BLR, FUNCTIONS + 8 * i + 4);
+  }
+  m.state.gpr[3] = CALLS;
+  m.state.gpr[8] = TABLE;
+  m.Run({lwzx(10, 8, 5), mtspr(SPR_CTR, 10), BCTRL, addi(5, 5, 4), cmpwi(0, 5, 4 * COUNT), bne(8),
+         li(5, 0), addi(3, 3, -1), cmpwi(0, 3, 0), bne(-36)});
+  u32 expected = 0;
+  for (int i = 0; i < CALLS; i++)
+    expected += 1 << (i % COUNT);
+  CHECK_EQ(m.state.gpr[4], expected);
+  const bool jit = g_core == PowerPC::CoreType::JIT;
+  CHECK_EQ(m.context.GetTranslationCounts().megamorphic_exits, jit ? 1u : 0u);
+}
+
+// A site that calls one function eight times, then another, and again, hits often enough to stay
+// cached: only misses in a row count against a slot.
+void TestIndirectCacheMostlyOneTarget()
+{
+  constexpr u32 TABLE = DATA;
+  constexpr u32 FUNCTIONS = CODE + 0x100;
+  constexpr int COUNT = 9;
+  constexpr int SWEEPS = 7;
+  Machine m;
+  m.mmu.Write<u32>(addi(4, 4, 1), FUNCTIONS);
+  m.mmu.Write<u32>(BLR, FUNCTIONS + 4);
+  m.mmu.Write<u32>(addi(4, 4, 100), FUNCTIONS + 8);
+  m.mmu.Write<u32>(BLR, FUNCTIONS + 12);
+  for (int i = 0; i < COUNT; i++)
+    m.mmu.Write<u32>(FUNCTIONS + (i == COUNT - 1 ? 8 : 0), TABLE + 4 * i);
+  m.state.gpr[3] = SWEEPS * COUNT;
+  m.state.gpr[8] = TABLE;
+  m.Run({lwzx(10, 8, 5), mtspr(SPR_CTR, 10), BCTRL, addi(5, 5, 4), cmpwi(0, 5, 4 * COUNT), bne(8),
+         li(5, 0), addi(3, 3, -1), cmpwi(0, 3, 0), bne(-36)});
+  CHECK_EQ(m.state.gpr[4], u32(SWEEPS * (COUNT - 1 + 100)));
+  CHECK_EQ(m.context.GetTranslationCounts().megamorphic_exits, 0u);
+}
+
+// A site whose function is invalidated again and again changes no target: the slot it fills anew each
+// time is never counted against it.
+void TestIndirectCacheInvalidatedNotMegamorphic()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_READ | PROT_EXEC);
+  Machine m;
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  m.Load({mtspr(SPR_CTR, 7), BCTRL});
+  m.state.gpr[7] = FUNCTION;
+  for (int i = 0; i < 4 * int(JitBaseBlockCache::INDIRECT_MEGAMORPHIC_CHANGES); i++)
+  {
+    m.state.gpr[3] = 0;
+    CHECK_EQ(m.RunLoaded(2, 1000), CODE + 8);
+    CHECK_EQ(m.state.gpr[3], 1u);
+    m.context.InvalidateCode(FUNCTION, 4);
+  }
+  CHECK_EQ(m.context.GetTranslationCounts().megamorphic_exits, 0u);
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+}
+
 void TestIndirectCacheReturnsElsewhere()
 {
   constexpr u32 FUNCTION = CODE + 0x100;
@@ -3598,6 +3670,9 @@ int main()
       {"IndirectCacheInvalidate", TestIndirectCacheInvalidate},
       {"IndirectCacheIcbiLoop", TestIndirectCacheIcbiLoop},
       {"IndirectCachePolymorphic", TestIndirectCachePolymorphic},
+      {"IndirectCacheMegamorphic", TestIndirectCacheMegamorphic},
+      {"IndirectCacheMostlyOneTarget", TestIndirectCacheMostlyOneTarget},
+      {"IndirectCacheInvalidatedNotMegamorphic", TestIndirectCacheInvalidatedNotMegamorphic},
       {"IndirectCacheReturnsElsewhere", TestIndirectCacheReturnsElsewhere},
       {"IndirectCacheNested", TestIndirectCacheNested},
       {"IndirectCacheClear", TestIndirectCacheClear},
