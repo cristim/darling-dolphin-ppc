@@ -95,7 +95,7 @@ void Jit64AsmRoutineManager::Generate()
   dispatcher_no_check = GetCodePtr();
 
   // The invalidations that other threads queued are applied between blocks (plan section 3)
-  MOV(64, R(RSCRATCH), ImmPtr(&m_jit.GetPendingInvalidationsFlag()));
+  MOV(64, R(RSCRATCH), PPCSTATE(pending_invalidations));
   CMP(8, MatR(RSCRATCH), Imm8(0));
   FixupBranch drain = J_CC(CC_NE, Jump::Near);
 
@@ -106,17 +106,9 @@ void Jit64AsmRoutineManager::Generate()
     MOV(32, R(RSCRATCH), PPCSTATE(pc));
     // Keep a copy for later.
     MOV(32, R(RSCRATCH_EXTRA), R(RSCRATCH));
-    u64 icache = reinterpret_cast<u64>(m_jit.GetBlockCache()->GetFastBlockMapFallback());
     AND(32, R(RSCRATCH), Imm32(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_MASK << 2));
-    if (icache <= INT_MAX)
-    {
-      MOV(64, R(RSCRATCH), MScaled(RSCRATCH, SCALE_2, static_cast<s32>(icache)));
-    }
-    else
-    {
-      MOV(64, R(RSCRATCH2), Imm64(icache));
-      MOV(64, R(RSCRATCH), MComplex(RSCRATCH2, RSCRATCH, SCALE_2, 0));
-    }
+    MOV(64, R(RSCRATCH2), PPCSTATE(fast_block_map));
+    MOV(64, R(RSCRATCH), MComplex(RSCRATCH2, RSCRATCH, SCALE_2, 0));
 
     // Check if we found a block.
     TEST(64, R(RSCRATCH), R(RSCRATCH));

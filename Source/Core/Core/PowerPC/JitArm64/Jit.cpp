@@ -295,7 +295,7 @@ void JitArm64::isync(UGeckoInstruction inst)
   // continuing (plan section 3).
   {
     auto WA = gpr.GetScopedReg();
-    MOVP2R(EncodeRegTo64(WA), &GetPendingInvalidationsFlag());
+    LDR(IndexType::Unsigned, EncodeRegTo64(WA), PPC_REG, PPCSTATE_OFF(pending_invalidations));
     LDRB(IndexType::Unsigned, WA, EncodeRegTo64(WA), 0);
     FixupBranch no_pending = CBZ(WA);
     FixupBranch to_far = B();
@@ -795,6 +795,7 @@ bool JitArm64::Poll(JitArm64& jit)
     interpreter.TakeInterrupt();
   if (!frame.stop && ppc_state.downcount <= 0)
     jit.RefillDowncount(frame);
+  jit.PublishDispatchPointers();
   frame.in_block = true;
   return frame.stop;
 }
