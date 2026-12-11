@@ -77,8 +77,15 @@ void JitArm64::Force25BitPrecision(ARM64Reg output, ARM64Reg input)
 // flushed at the branch, so the guard must be taken before the instruction touches any state.
 void JitArm64::EmitInterpreterFallback(UGeckoInstruction inst, FixupBranch& slow, ARM64Reg scratch)
 {
+  EmitInterpreterFallback(inst, std::span(&slow, 1), scratch);
+}
+
+void JitArm64::EmitInterpreterFallback(UGeckoInstruction inst, std::span<FixupBranch> slow,
+                                       ARM64Reg scratch)
+{
   SwitchToFarCode();
-  SetJumpTarget(slow);
+  for (FixupBranch& fixup : slow)
+    SetJumpTarget(fixup);
 
   gpr.Flush(FlushMode::MaintainState, scratch, IgnoreDiscardedRegisters::Yes);
   fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
@@ -101,8 +108,9 @@ void JitArm64::EmitInterpreterFallback(UGeckoInstruction inst, FixupBranch& slow
   SwitchToNearCode();
 }
 
-void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
+void JitArm64::EmitFPArith(UGeckoInstruction inst)
 {
+  const bool single = inst.OPCD == 59;
   const u32 a = inst.FA;
   const u32 b = inst.FB;
   const u32 c = inst.FC;
@@ -129,6 +137,19 @@ void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
   auto WB = gpr.GetScopedReg();
   const ARM64Reg XA = EncodeRegTo64(WA);
   const ARM64Reg XB = EncodeRegTo64(WB);
+
+  Arm64GPRCache::ScopedARM64Reg WC;
+  Arm64FPRCache::ScopedARM64Reg VT;
+  Arm64FPRCache::ScopedARM64Reg VT2;
+  if (single)
+  {
+    WC = gpr.GetScopedReg();
+    VT = fpr.GetScopedReg();
+    if (op5 == 29)
+      VT2 = fpr.GetScopedReg();
+  }
+  const ARM64Reg XC = single ? EncodeRegTo64(WC) : ARM64Reg::INVALID_REG;
+  const ARM64Reg DT = single ? EncodeRegToDouble(VT) : ARM64Reg::INVALID_REG;
 
   // Pre-operation guard: fall back before mutating fD or FPSCR on any non-finite input,
   // fdiv non-normal divisor (+-0.0 or denormal, which flushes to 0.0 under FPSCR.NI=1),
@@ -170,10 +191,114 @@ void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
     }
   }
 
-  FixupBranch fast = B(CCFlags::CC_LO);
-  FixupBranch slow = B();
+  // Conditional branches cannot reach far code, so each guard hops over an unconditional branch.
+  Common::SmallVector<FixupBranch, 4> slow;
+  const auto slow_unless = [&](CCFlags pass) {
+    FixupBranch skip = B(pass);
+    slow.push_back(B());
+    SetJumpTarget(skip);
+  };
+  slow_unless(CCFlags::CC_LO);
+
+  if (single)
+  {
+    // Single-precision ops compute in double, as the interpreter does, then round once to single.
+    // frC is rounded to 25 bits first (the interpreter rounds denormals differently, so those
+    // fall back). Results that are not zero or comfortably inside the normal single range
+    // (overflow, underflow, NI flushing) and fused results on a double-rounding tie fall back.
+    if (use_c)
+    {
+      m_float_emit.FMOV(XA, VC);
+      LSL(XA, XA, 1);
+      SUB(XA, XA, 1);
+      MOVI2R(XB, (u64{1} << 53) - 1);
+      CMP(XA, XB);
+      slow_unless(CCFlags::CC_HS);
+    }
+
+    switch (op5)
+    {
+    case 18:
+      m_float_emit.FDIV(DT, VA, VB);
+      break;
+    case 20:
+      m_float_emit.FSUB(DT, VA, VB);
+      break;
+    case 21:
+      m_float_emit.FADD(DT, VA, VB);
+      break;
+    case 22:
+      m_float_emit.FSQRT(DT, VB);
+      break;
+    case 25:
+      Force25BitPrecision(DT, VC);
+      m_float_emit.FMUL(DT, VA, DT);
+      break;
+    case 28:
+    case 30:
+      Force25BitPrecision(DT, VC);
+      m_float_emit.FNMSUB(DT, VA, DT, VB);
+      break;
+    default:
+      Force25BitPrecision(DT, VC);
+      m_float_emit.FMADD(DT, VA, DT, VB);
+      break;
+    }
+
+    m_float_emit.FMOV(XA, DT);
+    if (use_b && use_c)
+    {
+      constexpr u64 d_mask = 0x1fffffff;
+      constexpr u64 even_tie = 0x10000000;
+      AND(XB, XA, LogicalImm(d_mask, GPRSize::B64));
+      MOVI2R(XC, even_tie);
+      CMP(XB, XC);
+      slow_unless(CCFlags::CC_NEQ);
+    }
+
+    constexpr u64 min_exp = u64{1023 - 126} << 53;
+    constexpr u64 max_exp = u64{1023 + 127} << 53;
+    LSL(XA, XA, 1);
+    MOVI2R(XB, min_exp);
+    SUB(XB, XA, XB);
+    MOVI2R(XC, max_exp - min_exp);
+    CMP(XB, XC);
+    CCMP(XA, ARM64Reg::ZR, 0b0100, CCFlags::CC_HS);
+    slow_unless(CCFlags::CC_EQ);
+  }
+
   EmitInterpreterFallback(inst, slow, WA);
-  SetJumpTarget(fast);
+
+  if (single)
+  {
+    const ARM64Reg VD = fpr.RW(d, RegType::DuplicatedSingle);
+    const ARM64Reg SD = EncodeRegToSingle(VD);
+    m_float_emit.FCVT(32, 64, SD, DT);
+
+    constexpr u32 fpscr_fi_fr = (1U << 17) | (1U << 18);
+    if (op5 == 25 || op5 == 29)
+    {
+      LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
+      AND(WA, WA, LogicalImm(~fpscr_fi_fr, GPRSize::B32));
+      if (op5 == 29)
+      {
+        // Interpreter::fmaddsx sets FI when rounding to single changed the value; FR stays 0.
+        m_float_emit.FCVT(64, 32, EncodeRegToDouble(VT2), SD);
+        m_float_emit.FCMP(DT, EncodeRegToDouble(VT2));
+        CSET(WB, CCFlags::CC_NEQ);
+        ORR(WA, WA, WB, ArithOption(WB, ShiftType::LSL, 17));
+      }
+      STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
+    }
+    if (op5 >= 30)
+      m_float_emit.FNEG(SD, SD);
+
+    WC.Unlock();
+    WB.Unlock();
+    WA.Unlock();
+    SetFPRFIfNeeded(true, VD);
+    return;
+  }
 
   const ARM64Reg VD = EncodeRegToDouble(fpr.RW(d, RegType::LowerPair));
 
@@ -216,7 +341,7 @@ void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
     m_float_emit.FNEG(VD, VD);
     break;
   default:
-    ASSERT_MSG(DYNA_REC, 0, "EmitDoubleFPArith");
+    ASSERT_MSG(DYNA_REC, 0, "EmitFPArith");
     break;
   }
 
@@ -233,266 +358,7 @@ void JitArm64::fp_arith(UGeckoInstruction inst)
   FALLBACK_IF(inst.Rc);
   FALLBACK_IF(jo.fp_exceptions || (jo.div_by_zero_exceptions && inst.SUBOP5 == 18));
 
-  if (inst.OPCD == 63)
-  {
-    EmitDoubleFPArith(inst);
-    return;
-  }
-
-  const u32 a = inst.FA;
-  const u32 b = inst.FB;
-  const u32 c = inst.FC;
-  const u32 d = inst.FD;
-  const u32 op5 = inst.SUBOP5;
-
-  const bool use_c = op5 >= 25;  // fmul and all kinds of fmaddXX
-  const bool use_b = op5 != 25;  // fmul uses no B
-  const bool fma = use_b && use_c;
-  const bool negate_result = (op5 & ~0x1) == 30;
-  const bool negate_b = op5 == 28 || op5 == 30;
-
-  const bool output_is_single = inst.OPCD == 59;
-  const bool nonfused_requested = fma && !m_use_fma;
-  const bool error_free_transformation_requested = fma && m_accurate_fmadds;
-  const bool round_c = use_c && output_is_single && !js.op->fprIsSingle[c];
-
-  const auto inputs_are_singles_func = [&] {
-    return fpr.IsSingle(a, true) && (!use_b || fpr.IsSingle(b, true)) &&
-           (!use_c || fpr.IsSingle(c, true));
-  };
-
-  const bool single = inputs_are_singles_func() && output_is_single &&
-                      (error_free_transformation_requested || !nonfused_requested);
-  const RegType type = single ? RegType::LowerPairSingle : RegType::LowerPair;
-  const RegType type_out = output_is_single ?
-                               (single ? RegType::DuplicatedSingle : RegType::Duplicated) :
-                               RegType::LowerPair;
-  const auto reg_encoder = single ? EncodeRegToSingle : EncodeRegToDouble;
-
-  const bool nonfused = nonfused_requested && !single;
-  const bool error_free_transformation =
-      error_free_transformation_requested && !single && output_is_single;
-
-  if (error_free_transformation)
-  {
-    gpr.Lock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W30);
-    fpr.Lock(ARM64Reg::Q0, ARM64Reg::Q1, ARM64Reg::Q2);
-  }
-
-  const ARM64Reg VA = reg_encoder(fpr.R(a, type));
-  const ARM64Reg VB = use_b ? reg_encoder(fpr.R(b, type)) : ARM64Reg::INVALID_REG;
-  const ARM64Reg VC = use_c ? reg_encoder(fpr.R(c, type)) : ARM64Reg::INVALID_REG;
-  const ARM64Reg VD = reg_encoder(fpr.RW(d, type_out));
-
-  {
-    Arm64FPRCache::ScopedARM64Reg V0Q = ARM64Reg::INVALID_REG;
-
-    ARM64Reg rounded_c_reg = VC;
-    if (round_c)
-    {
-      V0Q = fpr.GetScopedReg();
-      rounded_c_reg = reg_encoder(V0Q);
-    }
-
-    ARM64Reg result_reg = VD;
-    ARM64Reg nonfused_reg = VD;
-    if (error_free_transformation)
-    {
-      result_reg = reg_encoder(ARM64Reg::Q0);
-      nonfused_reg = reg_encoder(ARM64Reg::Q0);
-
-      if (nonfused && V0Q == ARM64Reg::INVALID_REG)
-        V0Q = fpr.GetScopedReg();
-    }
-    else
-    {
-      const bool preserve_d =
-          m_accurate_nans && (VD == VA || (use_b && VD == VB) || (use_c && VD == VC));
-      if (preserve_d)
-      {
-        if (V0Q == ARM64Reg::INVALID_REG)
-          V0Q = fpr.GetScopedReg();
-        result_reg = reg_encoder(V0Q);
-        nonfused_reg = reg_encoder(V0Q);
-      }
-      else if (fma && nonfused && VD == VB)
-      {
-        if (V0Q == ARM64Reg::INVALID_REG)
-          V0Q = fpr.GetScopedReg();
-        nonfused_reg = reg_encoder(V0Q);
-      }
-    }
-
-    if (round_c)
-    {
-      ASSERT_MSG(DYNA_REC, !single, "Tried to apply 25-bit precision to single");
-      Force25BitPrecision(rounded_c_reg, VC);
-    }
-
-    switch (op5)
-    {
-    case 18:
-      m_float_emit.FDIV(result_reg, VA, VB);
-      break;
-    case 20:
-      m_float_emit.FSUB(result_reg, VA, VB);
-      break;
-    case 21:
-      m_float_emit.FADD(result_reg, VA, VB);
-      break;
-    case 25:
-      m_float_emit.FMUL(result_reg, VA, rounded_c_reg);
-      break;
-    // While it may seem like PowerPC's nmadd/nmsub map to AArch64's nmadd/msub [sic],
-    // the subtly different definitions affect how signed zeroes are handled.
-    // Also, PowerPC's nmadd/nmsub perform rounding before the final negation.
-    // So, we negate using a separate FNEG instruction instead of using AArch64's nmadd/msub.
-    case 28:  // fmsub: "D = A*C - B" vs "Vd = (-Va) + Vn*Vm"
-    case 30:  // fnmsub: "D = -(A*C - B)" vs "Vd = -((-Va) + Vn*Vm)"
-      if (nonfused)
-      {
-        m_float_emit.FMUL(nonfused_reg, VA, rounded_c_reg);
-        m_float_emit.FSUB(result_reg, nonfused_reg, VB);
-      }
-      else
-      {
-        m_float_emit.FNMSUB(result_reg, VA, rounded_c_reg, VB);
-      }
-      break;
-    case 29:  // fmadd: "D = A*C + B" vs "Vd = Va + Vn*Vm"
-    case 31:  // fnmadd: "D = -(A*C + B)" vs "Vd = -(Va + Vn*Vm)"
-      if (nonfused)
-      {
-        m_float_emit.FMUL(nonfused_reg, VA, rounded_c_reg);
-        m_float_emit.FADD(result_reg, nonfused_reg, VB);
-      }
-      else
-      {
-        m_float_emit.FMADD(result_reg, VA, rounded_c_reg, VB);
-      }
-      break;
-    default:
-      ASSERT_MSG(DYNA_REC, 0, "fp_arith");
-      break;
-    }
-
-    Common::SmallVector<FixupBranch, 4> nan_fixups;
-    std::optional<FixupBranch> nan_early_fixup;
-    if (m_accurate_nans)
-    {
-      // Check if we need to handle NaNs
-      m_float_emit.FCMP(result_reg);
-      FixupBranch no_nan = B(CCFlags::CC_VC);
-      FixupBranch nan = B();
-      SetJumpTarget(no_nan);
-
-      SwitchToFarCode();
-      SetJumpTarget(nan);
-
-      Common::SmallVector<ARM64Reg, 3> inputs;
-      inputs.push_back(VA);
-      if (use_b && VA != VB)
-        inputs.push_back(VB);
-      if (use_c && VA != VC && (!use_b || VB != VC))
-        inputs.push_back(VC);
-
-      // If any inputs are NaNs, pick the first NaN of them and set its quiet bit.
-      // However, we can skip checking the last input, because if exactly one input is NaN, AArch64
-      // arithmetic instructions automatically pick that NaN and make it quiet, just like we want.
-      for (size_t i = 0; i < inputs.size() - 1; ++i)
-      {
-        const ARM64Reg input = inputs[i];
-
-        m_float_emit.FCMP(input);
-        FixupBranch skip = B(CCFlags::CC_VC);
-
-        // Make the NaN quiet
-        m_float_emit.FADD(VD, input, input);
-
-        nan_fixups.push_back(B());
-
-        SetJumpTarget(skip);
-      }
-
-      if (negate_result)
-      {
-        // If we have a NaN, we must not execute FNEG.
-        if (result_reg != VD)
-          m_float_emit.MOV(EncodeRegToDouble(VD), EncodeRegToDouble(result_reg));
-        nan_fixups.push_back(B());
-      }
-      else
-      {
-        nan_early_fixup = B();
-      }
-
-      SwitchToNearCode();
-    }
-
-    // Read the comment in the interpreter function NI_madd_msub to find out what's going on here
-    if (error_free_transformation)
-    {
-      // We've calculated s := a + b (with a = VA * rounded_c_reg, b = negate_b ? -VB : VB)
-
-      // a' := s - b
-      if (negate_b)
-        m_float_emit.FADD(ARM64Reg::D1, result_reg, VB);
-      else
-        m_float_emit.FSUB(ARM64Reg::D1, result_reg, VB);
-
-      // b' := s - a'
-      m_float_emit.FSUB(ARM64Reg::D2, result_reg, ARM64Reg::D1);
-
-      // da := a - a'
-      if (nonfused)
-      {
-        m_float_emit.FMUL(EncodeRegToDouble(V0Q), VA, rounded_c_reg);
-        m_float_emit.FSUB(ARM64Reg::D1, EncodeRegToDouble(V0Q), ARM64Reg::D1);
-      }
-      else
-      {
-        m_float_emit.FNMSUB(ARM64Reg::D1, VA, rounded_c_reg, ARM64Reg::D1);
-      }
-
-      // db := b - b'
-      // (Transformed into -db := b' - b)
-      if (negate_b)
-        m_float_emit.FADD(ARM64Reg::D2, ARM64Reg::D2, VB);
-      else
-        m_float_emit.FSUB(ARM64Reg::D2, ARM64Reg::D2, VB);
-
-      BL(GetAsmRoutines()->fmadds_eft);
-    }
-
-    if (nan_early_fixup)
-      SetJumpTarget(*nan_early_fixup);
-
-    // PowerPC's nmadd/nmsub perform rounding before the final negation, which is not the case
-    // for any of AArch64's FMA instructions, so we negate using a separate instruction.
-    if (negate_result)
-      m_float_emit.FNEG(VD, result_reg);
-    else if (result_reg != VD)
-      m_float_emit.MOV(EncodeRegToDouble(VD), EncodeRegToDouble(result_reg));
-
-    for (FixupBranch fixup : nan_fixups)
-      SetJumpTarget(fixup);
-  }
-
-  if (output_is_single)
-  {
-    ASSERT_MSG(DYNA_REC, single == inputs_are_singles_func(),
-               "Register allocation turned singles into doubles in the middle of fp_arith");
-
-    fpr.FixSinglePrecision(d);
-  }
-
-  if (error_free_transformation)
-    gpr.Unlock(ARM64Reg::W0, ARM64Reg::W1, ARM64Reg::W30);
-
-  SetFPRFIfNeeded(output_is_single, VD);
-
-  if (error_free_transformation)
-    fpr.Unlock(ARM64Reg::Q0, ARM64Reg::Q1, ARM64Reg::Q2);
+  EmitFPArith(inst);
 }
 
 void JitArm64::fp_logic(UGeckoInstruction inst)

@@ -195,10 +195,21 @@ constexpr std::array<Jit64OpTemplate, 92> s_table31{{
     {983, &Jit64::stfiwx},  // stfiwx
 }};
 
-// G6-x FP arithmetic (fadds, fsubs, fmuls, fdivs, fmadds, fmsubs, fnmadds, fnmsubs, fres,
-// fsqrts) stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/FI/FR/ClearFIFR, VE=1/ZE=1 fD
-// preservation), -0.0 fres ZX, and Rc=1 parity require interpreter semantics (fsqrts unimplemented).
-constexpr std::array<Jit64OpTemplate, 0> s_table59{};
+// Single-precision FP arithmetic (fadds, fsubs, fmuls, fdivs, fmadds, fmsubs, fnmadds, fnmsubs,
+// fsqrts) uses a guarded native fast path for Rc=0 finite inputs and results inside the normal
+// single range (FMA support required for the fused ops) and falls back to the interpreter
+// otherwise. fres stays on fallback: exact FPSCR and -0.0 ZX parity require interpreter semantics.
+constexpr std::array<Jit64OpTemplate, 9> s_table59{{
+    {18, &Jit64::fp_arith_single},  // fdivsx
+    {20, &Jit64::fp_arith_single},  // fsubsx
+    {21, &Jit64::fp_arith_single},  // faddsx
+    {22, &Jit64::fp_arith_single},  // fsqrtsx
+    {25, &Jit64::fp_arith_single},  // fmulsx
+    {28, &Jit64::fp_arith_single},  // fmsubsx
+    {29, &Jit64::fp_arith_single},  // fmaddsx
+    {30, &Jit64::fp_arith_single},  // fnmsubsx
+    {31, &Jit64::fp_arith_single},  // fnmaddsx
+}};
 
 // fcmpu/fcmpo run natively unless an operand is a NaN (VXSNAN/VXVC). frsp runs natively for zero
 // and finite operands that are not below the smallest single normal (an overflow rounds natively
