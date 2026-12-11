@@ -195,10 +195,21 @@ constexpr std::array<JitArm64OpTemplate, 92> s_table31{{
     {983, &JitArm64::stfXX},  // stfiwx
 }};
 
-// G6-a FP arithmetic (fadds, fsubs, fmuls, fdivs, fmadds, fmsubs, fnmadds, fnmsubs, fres,
-// fsqrts) stays on fallback: exact FPSCR (VX*/ZX/FX/VX/FEX/ClearFIFR, VE=1/ZE=1 fD preservation)
-// and Rc=1 parity require interpreter semantics.
-constexpr std::array<JitArm64OpTemplate, 0> s_table59{};
+// fdivs, fsubs, fadds, fsqrts, fmuls, fmsubs, fmadds, fnmsubs, and fnmadds (Rc=0) run via the same
+// guarded native fast path as their double-precision forms, with interpreter fallback for results
+// outside the normal single range and fused-multiply-add rounding ties. fres stays on fallback:
+// exact FPSCR and Rc=1 parity require interpreter semantics.
+constexpr std::array<JitArm64OpTemplate, 9> s_table59{{
+    {18, &JitArm64::fp_arith},  // fdivs
+    {20, &JitArm64::fp_arith},  // fsubs
+    {21, &JitArm64::fp_arith},  // fadds
+    {22, &JitArm64::fp_arith},  // fsqrts
+    {25, &JitArm64::fp_arith},  // fmuls
+    {28, &JitArm64::fp_arith},  // fmsubs
+    {29, &JitArm64::fp_arith},  // fmadds
+    {30, &JitArm64::fp_arith},  // fnmsubs
+    {31, &JitArm64::fp_arith},  // fnmadds
+}};
 
 // fcmpu/fcmpo run natively unless an operand is a NaN (VXSNAN/VXVC). frsp runs natively for zero
 // and finite operands that are not below the smallest single normal (an overflow rounds natively
