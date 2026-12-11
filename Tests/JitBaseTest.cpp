@@ -13,6 +13,7 @@
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/CPUContext.h"
 #include "Core/PowerPC/CodeProtection.h"
+#include "Core/PowerPC/JitCommon/ColdHits.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 
@@ -256,6 +257,61 @@ void TestProtectCode()
   CHECK_EQ(IsCodeReadOnly(0xffffffff), false);
   CHECK_EQ(IsCodeReadOnly(0x2000), false);
 }
+
+// The counts are per word, saturate, are forgotten by a range that touches the word's bytes, and
+// stay within MAX_PAGES tables whatever is counted and forgotten.
+void TestColdHits()
+{
+  ColdHits hits;
+  CHECK_EQ(hits.Hit(0x1000), 1u);
+  CHECK_EQ(hits.Hit(0x1000), 2u);
+  CHECK_EQ(hits.Hit(0x1004), 1u);
+  CHECK_EQ(hits.Hit(0x1ffc), 1u);
+  hits.Forget(0x1002, 1);  // a byte of the word at 0x1000
+  CHECK_EQ(hits.Hit(0x1000), 1u);
+  CHECK_EQ(hits.Hit(0x1004), 2u);
+  hits.Forget(0x1000, 0);
+  CHECK_EQ(hits.Hit(0x1004), 3u);
+  hits.Forget(0x1004, 0x1000);  // to the next page's first word
+  CHECK_EQ(hits.Hit(0x1004), 1u);
+  CHECK_EQ(hits.Hit(0x1ffc), 1u);
+  CHECK_EQ(hits.Hit(0x1000), 2u);
+  hits.Forget(0x0ffc, 8);  // the last word before the page, and its first
+  CHECK_EQ(hits.Hit(0x1000), 1u);
+
+  for (int i = 0; i < 300; i++)
+    hits.Hit(0x2000);
+  CHECK_EQ(hits.Hit(0x2000), 255u);
+
+  // Every page of the range is forgotten, and a table that is emptied entirely goes
+  hits.Clear();
+  for (u32 page = 0; page < 8; page++)
+    hits.Hit(page << 12);
+  CHECK_EQ(hits.PageCount(), size_t{8});
+  hits.Forget(0x1000, 0x3000);
+  CHECK_EQ(hits.PageCount(), size_t{5});
+  CHECK_EQ(hits.Hit(0x1000), 1u);
+  CHECK_EQ(hits.Hit(0x3000), 1u);
+  CHECK_EQ(hits.Hit(0x4000), 2u);
+  // A range wider than the tables that exist walks them, and the top of the address space
+  hits.Forget(0, 0xffffffff);
+  CHECK_EQ(hits.PageCount(), size_t{0});
+  CHECK_EQ(hits.Hit(0x4000), 1u);
+  hits.Forget(0, 0xffffffff);
+  hits.Hit(0xfffff000);
+  hits.Hit(0xfffffffc);
+  hits.Forget(0xfffffffc, 0xffffffff);
+  CHECK_EQ(hits.Hit(0xfffffffc), 1u);
+  CHECK_EQ(hits.Hit(0xfffff000), 2u);
+
+  // Bounded: more pages than MAX_PAGES forget the counts instead of growing
+  hits.Clear();
+  for (u32 page = 0; page < 5 * ColdHits::MAX_PAGES; page++)
+  {
+    hits.Hit(page << 12);
+    CHECK_EQ(hits.PageCount() <= ColdHits::MAX_PAGES, true);
+  }
+}
 }  // namespace
 
 int main()
@@ -263,6 +319,7 @@ int main()
   TestBlockCache();
   TestTopOfAddressSpace();
   TestProtectCode();
+  TestColdHits();
   if (s_failures != 0)
   {
     std::fprintf(stderr, "%d check(s) failed\n", s_failures);

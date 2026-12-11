@@ -268,6 +268,7 @@ public:
   // target (a stub that is rewritten and called) would drop the block that calls it every time.
   // 0 translates at once. The counts saturate, so a setting above MAX_INTERPRETED_HITS would never
   // translate: SetInterpretedHits refuses it (false, nothing changes).
+  static constexpr u32 DEFAULT_INTERPRETED_HITS = 3;
   static constexpr u32 MAX_INTERPRETED_HITS = ColdHits::SATURATED - 1;
   [[nodiscard]] bool SetInterpretedHits(u32 hits);
   u32 GetInterpretedHits() const { return m_interpreted_hits; }

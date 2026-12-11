@@ -40,7 +40,7 @@ bool CodeSpaceAvailable(size_t code_size)
   return true;
 }
 
-std::atomic<u32> g_default_interpreted_hits{0};
+std::atomic<u32> g_default_interpreted_hits{JitBase::DEFAULT_INTERPRETED_HITS};
 
 void ReportFallback(const char* what)
 {

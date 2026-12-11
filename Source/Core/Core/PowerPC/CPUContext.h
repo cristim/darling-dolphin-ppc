@@ -73,7 +73,7 @@ public:
   [[nodiscard]] bool SetInterpretedHits(u32 hits);
   // What SetInterpretedHits set on a core that uses it, 0 otherwise
   u32 GetInterpretedHits() const;
-  // The setting of the contexts made from now on (0 until set); refuses what SetInterpretedHits does
+  // The setting of the contexts made from now on (3 until set); refuses what SetInterpretedHits does
   [[nodiscard]] static bool SetDefaultInterpretedHits(u32 hits);
   // The blocks that a block-based core holds, 0 on the interpreter
   size_t GetBlockCount() const;
