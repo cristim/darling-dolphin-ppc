@@ -204,18 +204,24 @@ constexpr std::array<JitArm64OpTemplate, 0> s_table59{};
 // and finite operands that are not below the smallest single normal (an overflow rounds natively
 // and sets no OX, as in the interpreter, which never sets OX/UX for frsp), and fctiw/fctiwz for
 // zero and normal operands of magnitude below 2^31 - 1. Every other operand falls back before any
-// state changes (VXSNAN/VXCVI, NI flushing). mtfsb0/1, mtfsfi, mtfsf and mcrfs stay on fallback.
-constexpr std::array<JitArm64OpTemplate, 10> s_table63{{
+// state changes (VXSNAN/VXCVI, NI flushing). The FPSCR instructions recompute VX and FEX and keep
+// the reserved bit clear exactly as the interpreter does.
+constexpr std::array<JitArm64OpTemplate, 15> s_table63{{
     {0, &JitArm64::fcmpX},      // fcmpu
     {12, &JitArm64::frspx},     // frsp
     {14, &JitArm64::fctiwx},    // fctiw
     {15, &JitArm64::fctiwx},    // fctiwz
     {32, &JitArm64::fcmpX},     // fcmpo
+    {38, &JitArm64::mtfsb1x},   // mtfsb1
     {40, &JitArm64::fp_logic},  // fneg
+    {64, &JitArm64::mcrfs},     // mcrfs
+    {70, &JitArm64::mtfsb0x},   // mtfsb0
     {72, &JitArm64::fp_logic},  // fmr
+    {134, &JitArm64::mtfsfix},  // mtfsfi
     {136, &JitArm64::fp_logic}, // fnabs
     {264, &JitArm64::fp_logic}, // fabs
     {583, &JitArm64::mffsx},    // mffs
+    {711, &JitArm64::mtfsfx},   // mtfsf
 }};
 
 // fdiv, fsub, fadd, fsqrt, fmul, fmsub, fmadd, fnmsub, and fnmadd (Rc=0) run via a guarded

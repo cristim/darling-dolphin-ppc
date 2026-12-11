@@ -657,12 +657,22 @@ void JitArm64::mcrfs(UGeckoInstruction inst)
 
   if (mask != 0)
   {
-    const u32 inverted_mask = ~mask;
-    AND(WA, WA, LogicalImm(inverted_mask, GPRSize::B32));
-
-    UpdateFPExceptionSummary(WA);
-    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
+    // The bits of a field are not always a logical immediate (FX and OX, for one)
+    if (const LogicalImm inverted = LogicalImm(~mask, GPRSize::B32))
+    {
+      AND(WA, WA, inverted);
+    }
+    else
+    {
+      auto WB = gpr.GetScopedReg();
+      MOVI2R(WB, mask);
+      BIC(WA, WA, WB);
+    }
   }
+
+  // The interpreter recomputes VX and FEX even when no bit was cleared
+  UpdateFPExceptionSummary(WA);
+  STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
 
   MOVP2R(XA, PowerPC::ConditionRegister::s_crTable.data());
   LDR(CR, XA, ArithOption(CR, true));
@@ -694,18 +704,16 @@ void JitArm64::mtfsb0x(UGeckoInstruction inst)
   const u32 mask = 0x80000000 >> inst.CRBD;
   const u32 inverted_mask = ~mask;
 
-  if (mask == FPSCR_FEX || mask == FPSCR_VX)
-    return;
-
   {
     auto WA = gpr.GetScopedReg();
 
     LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
 
-    AND(WA, WA, LogicalImm(inverted_mask, GPRSize::B32));
+    // VX and FEX are recomputed below
+    if (mask != FPSCR_FEX && mask != FPSCR_VX)
+      AND(WA, WA, LogicalImm(inverted_mask, GPRSize::B32));
 
-    if ((mask & (FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
-      UpdateFPExceptionSummary(WA);
+    UpdateFPExceptionSummary(WA);
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
   }
 
@@ -722,25 +730,25 @@ void JitArm64::mtfsb1x(UGeckoInstruction inst)
 
   const u32 mask = 0x80000000 >> inst.CRBD;
 
-  if (mask == FPSCR_FEX || mask == FPSCR_VX)
-    return;
-
   {
     auto WA = gpr.GetScopedReg();
 
     LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
 
-    if ((mask & FPSCR_ANY_X) != 0)
+    // VX and FEX are recomputed below, and the reserved bit cannot be set
+    if (mask != FPSCR_FEX && mask != FPSCR_VX && (mask & UReg_FPSCR::mask) != 0)
     {
-      auto WB = gpr.GetScopedReg();
-      TST(WA, LogicalImm(mask, GPRSize::B32));
-      ORR(WB, WA, LogicalImm(1 << 31, GPRSize::B32));
-      CSEL(WA, WA, WB, CCFlags::CC_NEQ);
+      if ((mask & FPSCR_ANY_X) != 0)
+      {
+        auto WB = gpr.GetScopedReg();
+        TST(WA, LogicalImm(mask, GPRSize::B32));
+        ORR(WB, WA, LogicalImm(FPSCR_FX, GPRSize::B32));
+        CSEL(WA, WA, WB, CCFlags::CC_NEQ);
+      }
+      ORR(WA, WA, LogicalImm(mask, GPRSize::B32));
     }
-    ORR(WA, WA, LogicalImm(mask, GPRSize::B32));
 
-    if ((mask & (FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
-      UpdateFPExceptionSummary(WA);
+    UpdateFPExceptionSummary(WA);
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
   }
 
@@ -758,30 +766,29 @@ void JitArm64::mtfsfix(UGeckoInstruction inst)
   u8 imm = (inst.hex >> (31 - 19)) & 0xF;
   u8 shift = 28 - 4 * inst.CRFD;
   u32 mask = 0xF << shift;
+  u32 or_mask = (imm << shift) & UReg_FPSCR::mask;
 
   {
     auto WA = gpr.GetScopedReg();
 
     LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
 
-    if (imm == 0xF)
+    AND(WA, WA, LogicalImm(~mask, GPRSize::B32));
+    if (or_mask != 0)
     {
-      ORR(WA, WA, LogicalImm(mask, GPRSize::B32));
-    }
-    else if (imm == 0x0)
-    {
-      const u32 inverted_mask = ~mask;
-      AND(WA, WA, LogicalImm(inverted_mask, GPRSize::B32));
-    }
-    else
-    {
-      auto WB = gpr.GetScopedReg();
-      MOVZ(WB, imm);
-      BFI(WA, WB, shift, 4);
+      if (const LogicalImm imm_or = LogicalImm(or_mask, GPRSize::B32))
+      {
+        ORR(WA, WA, imm_or);
+      }
+      else
+      {
+        auto WB = gpr.GetScopedReg();
+        MOVI2R(WB, or_mask);
+        ORR(WA, WA, WB);
+      }
     }
 
-    if ((mask & (FPSCR_FEX | FPSCR_VX | FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
-      UpdateFPExceptionSummary(WA);
+    UpdateFPExceptionSummary(WA);
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
   }
 
@@ -803,18 +810,20 @@ void JitArm64::mtfsfx(UGeckoInstruction inst)
     if (inst.FM & (1 << i))
       mask |= 0xFU << (4 * i);
   }
+  mask &= UReg_FPSCR::mask;
 
-  if (mask == 0xFFFFFFFF)
+  if (mask == UReg_FPSCR::mask)
   {
     ARM64Reg VB = fpr.R(inst.FB, RegType::LowerPair);
     auto WA = gpr.GetScopedReg();
 
     m_float_emit.FMOV(WA, EncodeRegToSingle(VB));
+    AND(WA, WA, LogicalImm(mask, GPRSize::B32));
 
     UpdateFPExceptionSummary(WA);
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
   }
-  else if (mask != 0)
+  else
   {
     ARM64Reg VB = fpr.R(inst.FB, RegType::LowerPair);
     auto WA = gpr.GetScopedReg();
@@ -824,25 +833,27 @@ void JitArm64::mtfsfx(UGeckoInstruction inst)
       LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
       m_float_emit.FMOV(WB, EncodeRegToSingle(VB));
 
-      if (LogicalImm imm = LogicalImm(mask, GPRSize::B32))
+      if (mask != 0)
       {
-        const u32 inverted_mask = ~mask;
-        AND(WA, WA, LogicalImm(inverted_mask, GPRSize::B32));
-        AND(WB, WB, imm);
-      }
-      else
-      {
-        auto WC = gpr.GetScopedReg();
+        if (LogicalImm imm = LogicalImm(mask, GPRSize::B32))
+        {
+          const u32 inverted_mask = ~mask;
+          AND(WA, WA, LogicalImm(inverted_mask, GPRSize::B32));
+          AND(WB, WB, imm);
+        }
+        else
+        {
+          auto WC = gpr.GetScopedReg();
 
-        MOVI2R(WC, mask);
-        BIC(WA, WA, WC);
-        AND(WB, WB, WC);
+          MOVI2R(WC, mask);
+          BIC(WA, WA, WC);
+          AND(WB, WB, WC);
+        }
+        ORR(WA, WA, WB);
       }
-      ORR(WA, WA, WB);
     }
 
-    if ((mask & (FPSCR_FEX | FPSCR_VX | FPSCR_ANY_X | FPSCR_ANY_E)) != 0)
-      UpdateFPExceptionSummary(WA);
+    UpdateFPExceptionSummary(WA);
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
   }
 
