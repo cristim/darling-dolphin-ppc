@@ -547,7 +547,7 @@ void Jit64::isync(UGeckoInstruction inst)
 
   // A linked exit skips dispatcher_no_check, so isync drains pending invalidations before
   // continuing (plan section 3).
-  MOV(64, R(RSCRATCH), ImmPtr(&GetPendingInvalidationsFlag()));
+  MOV(64, R(RSCRATCH), PPCSTATE(pending_invalidations));
   CMP(8, MatR(RSCRATCH), Imm8(0));
   FixupBranch pending = J_CC(CC_NE, Jump::Near);
 
@@ -633,6 +633,7 @@ bool Jit64::Poll(Jit64& jit)
     interpreter.TakeInterrupt();
   if (!frame.stop && ppc_state.downcount <= 0)
     jit.RefillDowncount(frame);
+  jit.PublishDispatchPointers();
   frame.in_block = true;
   return frame.stop;
 }

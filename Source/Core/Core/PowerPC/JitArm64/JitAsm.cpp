@@ -75,8 +75,11 @@ void JitArm64::GenerateAsm()
 
   dispatcher_no_check = GetCodePtr();
 
+  static_assert(PPCSTATE_OFF(pending_invalidations) <= 32760 &&
+                    PPCSTATE_OFF(fast_block_map) <= 32760,
+                "LDR(64bit) can't reach the dispatcher's pointers");
   // The invalidations that other threads queued are applied between blocks (plan section 3)
-  MOVP2R(ARM64Reg::X8, &GetPendingInvalidationsFlag());
+  LDR(IndexType::Unsigned, ARM64Reg::X8, PPC_REG, PPCSTATE_OFF(pending_invalidations));
   LDRB(IndexType::Unsigned, ARM64Reg::W8, ARM64Reg::X8, 0);
   FixupBranch drain = CBNZ(ARM64Reg::W8);
 
@@ -94,7 +97,7 @@ void JitArm64::GenerateAsm()
       ARM64Reg entry = ARM64Reg::X14;
 
       // iCache[(address >> 2) & iCache_Mask];
-      MOVP2R(cache_base, GetBlockCache()->GetFastBlockMapFallback());
+      LDR(IndexType::Unsigned, cache_base, PPC_REG, PPCSTATE_OFF(fast_block_map));
       // The index is (pc >> 2) & FAST_BLOCK_MAP_FALLBACK_MASK, as in JitBaseBlockCache::Dispatch
       UBFX(pc_masked, DISPATCHER_PC, 2,
            MathUtil::IntLog2(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_ELEMENTS));

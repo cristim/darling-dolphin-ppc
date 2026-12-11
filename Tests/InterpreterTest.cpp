@@ -36,6 +36,7 @@
 #include "Core/PowerPC/HostFault.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#include "Core/PowerPC/JitCommon/JitBase.h"
 #ifdef _M_X86_64
 #include "Core/PowerPC/Jit64/Jit.h"
 #endif
@@ -135,11 +136,18 @@ public:
     interrupts++;
     interrupt_pc = ppc_state.pc;
     interrupt_npc = ppc_state.npc;
+    interrupt_r3 = ppc_state.gpr[3];
     if (interrupt_target != 0)
       ppc_state.npc = interrupt_target;
   }
 
-  u64 TimeBase() override { return 0x0000000123456789ull; }
+  u64 TimeBase() override
+  {
+    // Called from inside the block of an mftb, so no poll comes between the request and the loop
+    if (interrupt_on_time_base)
+      context->GetInterpreter().RequestInterrupt();
+    return 0x0000000123456789ull;
+  }
 
   void InvalidateInstructionCache(u32 address) override
   {
@@ -152,6 +160,8 @@ public:
   u32 interrupt_pc = 0;
   u32 interrupt_npc = 0;
   u32 interrupt_target = 0;
+  u32 interrupt_r3 = 0;
+  bool interrupt_on_time_base = false;
   u32 stop_pc = 0;
   int icbis = 0;
   u32 icbi_address = 0;
@@ -473,6 +483,27 @@ void TestInterrupt()
   CHECK_EQ(m.state.gpr[4], 7u);
   CHECK_EQ(m.state.gpr[3] > 0, true);
   CHECK_EQ(m.state.pc, HANDLER + 4);
+}
+
+// An interrupt requested from inside a block, before a loop that never leaves its block, is taken
+// within a bounded number of guest cycles: at the next slice poll of a block-based core
+void TestInterruptLatency()
+{
+  constexpr u32 HANDLER = CODE + 0x100;
+  Machine m;
+  m.Load({li(3, 0), mftb(5, SPR_TL), addi(3, 3, 1), b(-4)});
+  m.context.InvalidateCode(HANDLER, 8);
+  m.mmu.Write<u32>(SC, HANDLER);
+  m.host.interrupt_target = HANDLER;
+  m.host.stop_pc = HANDLER;
+  m.host.interrupt_on_time_base = true;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(m.host, 0) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(m.host.interrupts, 1);
+  // An iteration is two instructions of at least one cycle each. The bound is a literal, so that a
+  // longer slice has to be a decision made here too.
+  constexpr u32 MAX_CYCLES_TO_INTERRUPT = 16384;
+  CHECK_EQ(m.host.interrupt_r3 <= MAX_CYCLES_TO_INTERRUPT / 2 + 1, true);
 }
 
 // A request made before the run is served first, at the start pc, and the guest's registers are the
@@ -1687,6 +1718,71 @@ void TestCPUContext()
   CHECK_EQ(second.syscalls, 1);
 }
 
+// A host that gives a context the state of another one, as a clone does: the dispatcher's pointers
+// that the state holds are the context's own again by the next system call
+class StateCopyHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    syscalls++;
+    if (syscalls == 1)
+    {
+      own_invalidations = ppc_state.pending_invalidations;
+      own_map = ppc_state.fast_block_map;
+      const u32 pc = ppc_state.pc, npc = ppc_state.npc;
+      u8* const stack_pointer = ppc_state.stored_stack_pointer;
+      const int downcount = ppc_state.downcount;
+      PowerPC::CopyState(ppc_state, *donor);
+      ppc_state.pc = pc;
+      ppc_state.npc = npc;
+      ppc_state.stored_stack_pointer = stack_pointer;
+      ppc_state.downcount = downcount;
+    }
+    else
+    {
+      invalidations = ppc_state.pending_invalidations;
+      map = ppc_state.fast_block_map;
+      context->Stop();
+    }
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  const PowerPC::PowerPCState* donor = nullptr;
+  int syscalls = 0;
+  const std::atomic<bool>* own_invalidations = nullptr;
+  const std::atomic<bool>* invalidations = nullptr;
+  JitBlock** own_map = nullptr;
+  JitBlock** map = nullptr;
+};
+
+void TestDispatchPointersAfterStateCopy()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  Machine m;
+  Machine donor(m);
+  donor.Run({li(3, 1)});
+  CHECK_EQ(donor.state.fast_block_map != nullptr, true);
+  CHECK_EQ(donor.state.pending_invalidations != nullptr, true);
+
+  StateCopyHost host;
+  host.context = &m.context;
+  host.donor = &donor.state;
+  m.Load({SC, li(3, 3), SC});
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.syscalls, 2);
+  CHECK_EQ(host.own_map != nullptr && host.own_map != donor.state.fast_block_map, true);
+  CHECK_EQ(host.map == host.own_map, true);
+  CHECK_EQ(host.invalidations == host.own_invalidations, true);
+  CHECK_EQ(host.invalidations != donor.state.pending_invalidations, true);
+  CHECK_EQ(m.state.gpr[3], 3u);
+}
+
 // What the alternate signal stack of a thread was when its thread_locals were destroyed
 std::atomic<void*> g_stack_at_exit = nullptr;
 struct StackAtExit
@@ -1807,7 +1903,8 @@ void TestInstructionBudget()
 void TestBudgetCount()
 {
   constexpr u32 START = 1000000;
-  for (const int budget : {1, 2, 999, 1000, 1001, 2000, 2500, 3017})
+  constexpr int S = JitBase::DOWNCOUNT_SLICE;
+  for (const int budget : {1, 2, 999, 1000, 1001, 2000, 2500, 3017, S - 1, S, S + 1, 2 * S + 17})
   {
     Machine m;
     m.Load({bdnz(0)});
@@ -2775,6 +2872,7 @@ int main()
       {"SystemCallLevel", TestSystemCallLevel},
       {"SystemCallState", TestSystemCallState},
       {"Interrupt", TestInterrupt},
+      {"InterruptLatency", TestInterruptLatency},
       {"InterruptBeforeRun", TestInterruptBeforeRun},
       {"UnknownInstruction", TestUnknownInstruction},
       {"PrivilegedInstructions", TestPrivilegedInstructions},
@@ -2808,6 +2906,7 @@ int main()
       {"RetryBudget", TestRetryBudget},
       {"NestedBudget", TestNestedBudget},
       {"CPUContext", TestCPUContext},
+      {"DispatchPointersAfterStateCopy", TestDispatchPointersAfterStateCopy},
       {"TimeBaseInBlock", TestTimeBaseInBlock},
       {"CollidingBlocks", TestCollidingBlocks},
       {"TopOfAddressSpace", TestTopOfAddressSpace},
