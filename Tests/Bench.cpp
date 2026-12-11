@@ -121,6 +121,19 @@ Kernel FloatLoop()
           {}};
 }
 
+// fcmpu and a branch on it, frsp and fctiwz of an inexact value: 5 instructions per iteration, with
+// f1 = 2.0, f2 = 1.0 and f3 = 1/3
+Kernel FloatConvLoop()
+{
+  return {"fpconv",
+          {mtspr(SPR_CTR, 3), li(4, FP_DATA), lfd(1, 0, 4), lfd(2, 8, 4), lfd(3, 16, 4),
+           fcmpu(0, 1, 2), beq(8), frsp(6, 3), fctiwz(7, 3), bdnz(-16), SC},
+          10,
+          [](u64 n) { return 5 + 5 * n; },
+          [](u64 n) { return n; },
+          {}};
+}
+
 // A lock taken with lwarx and stwcx. and released with a store, with an isync after the acquire
 // (the idiom that decides what an isync costs): 8 instructions per iteration
 Kernel IsyncLoop()
@@ -180,6 +193,8 @@ struct Machine
       context.GetMMU().Write<u32>(i * 0x9e3779b9u, SRC + i * 4);
     context.GetMMU().Write<u32>(0x40000000, FP_DATA);      // 2.0
     context.GetMMU().Write<u32>(0x3ff00000, FP_DATA + 8);  // 1.0
+    context.GetMMU().Write<u32>(0x3fd55555, FP_DATA + 16);  // 1/3
+    context.GetMMU().Write<u32>(0x55555555, FP_DATA + 20);
     context.GetPPCState().pc = CODE;
   }
 
@@ -385,7 +400,7 @@ int main(int argc, char** argv)
   }
 
   const std::vector<Kernel> kernels = {IntegerLoop(), CopyLoop(), CallLoop(),
-                                       FloatLoop(),   IcbiLoop(), IsyncLoop()};
+                                       FloatLoop(),   FloatConvLoop(), IcbiLoop(), IsyncLoop()};
   std::printf("%-6s %-12s %-9s %12s %10s %9s %8s %8s %9s\n", "kernel", "core", "mode",
               "guest insns", "time ms", "MIPS", "speedup", "blocks", "verified");
   for (const Kernel& kernel : kernels)

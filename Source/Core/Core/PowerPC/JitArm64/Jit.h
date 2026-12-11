@@ -352,6 +352,11 @@ protected:
   void SetFPRFIfNeeded(bool single, Arm64Gen::ARM64Reg reg);
   void Force25BitPrecision(Arm64Gen::ARM64Reg output, Arm64Gen::ARM64Reg input);
   void EmitDoubleFPArith(UGeckoInstruction inst);
+  void EmitConversionGuard(UGeckoInstruction inst, Arm64Gen::ARM64Reg x_in,
+                           Arm64Gen::ARM64Reg x_tmp, Arm64Gen::ARM64Reg x_range,
+                           Arm64Gen::ARM64Reg w_scratch, u64 first_exponent, u64 exclusive_limit);
+  void EmitUpdateFIFR(Arm64Gen::ARM64Reg x_result, Arm64Gen::ARM64Reg x_in,
+                      Arm64Gen::ARM64Reg w_fpscr, Arm64Gen::ARM64Reg w_tmp);
   void EmitInterpreterFallback(UGeckoInstruction inst, Arm64Gen::FixupBranch& slow,
                                Arm64Gen::ARM64Reg scratch);
 
