@@ -200,9 +200,17 @@ constexpr std::array<Jit64OpTemplate, 92> s_table31{{
 // preservation), -0.0 fres ZX, and Rc=1 parity require interpreter semantics (fsqrts unimplemented).
 constexpr std::array<Jit64OpTemplate, 0> s_table59{};
 
-// fcmpu/fcmpo, frsp, and fctiw/fctiwz stay on fallback: exact FPSCR (VXSNAN/VXVC/VXCVI/
-// FI/FR/XX/OX/UX, FPRF, VE=1 untouched fD) and fctiw -0.0 0xfff80001 parity.
-constexpr std::array<Jit64OpTemplate, 10> s_table63{{
+// fcmpu/fcmpo run natively unless an operand is a NaN (VXSNAN/VXVC). frsp runs natively for zero
+// and finite operands that are not below the smallest single normal (an overflow rounds natively
+// and sets no OX, as in the interpreter, which never sets OX/UX for frsp), and fctiw/fctiwz for
+// zero and normal operands of magnitude below 2^31 - 1. Every other operand falls back before any
+// state changes (VXSNAN/VXCVI, NI flushing, VE=1 untouched fD).
+constexpr std::array<Jit64OpTemplate, 15> s_table63{{
+    {0, &Jit64::fcmpX},     // fcmpu
+    {12, &Jit64::frspx},    // frspx
+    {14, &Jit64::fctiwx},   // fctiwx
+    {15, &Jit64::fctiwx},   // fctiwzx
+    {32, &Jit64::fcmpX},    // fcmpo
     {38, &Jit64::mtfsb1x},  // mtfsb1x
     {40, &Jit64::fsign},    // fnegx
     {64, &Jit64::mcrfs},    // mcrfs

@@ -200,25 +200,40 @@ constexpr std::array<JitArm64OpTemplate, 92> s_table31{{
 // and Rc=1 parity require interpreter semantics.
 constexpr std::array<JitArm64OpTemplate, 0> s_table59{};
 
-// fcmpu/fcmpo, frsp, fctiw/fctiwz, and mtfs*/mcrfs stay on fallback: exact FPSCR
-// (VXSNAN/VXVC/VXCVI/FI/FR/XX/OX/UX, reserved bit 20, FEX/VX) or fctiw -0.0 0xfff80001 parity.
-constexpr std::array<JitArm64OpTemplate, 5> s_table63{{
+// fcmpu/fcmpo run natively unless an operand is a NaN (VXSNAN/VXVC). frsp runs natively for zero
+// and finite operands that are not below the smallest single normal (an overflow rounds natively
+// and sets no OX, as in the interpreter, which never sets OX/UX for frsp), and fctiw/fctiwz for
+// zero and normal operands of magnitude below 2^31 - 1. Every other operand falls back before any
+// state changes (VXSNAN/VXCVI, NI flushing). The FPSCR instructions recompute VX and FEX and keep
+// the reserved bit clear exactly as the interpreter does.
+constexpr std::array<JitArm64OpTemplate, 15> s_table63{{
+    {0, &JitArm64::fcmpX},      // fcmpu
+    {12, &JitArm64::frspx},     // frsp
+    {14, &JitArm64::fctiwx},    // fctiw
+    {15, &JitArm64::fctiwx},    // fctiwz
+    {32, &JitArm64::fcmpX},     // fcmpo
+    {38, &JitArm64::mtfsb1x},   // mtfsb1
     {40, &JitArm64::fp_logic},  // fneg
+    {64, &JitArm64::mcrfs},     // mcrfs
+    {70, &JitArm64::mtfsb0x},   // mtfsb0
     {72, &JitArm64::fp_logic},  // fmr
+    {134, &JitArm64::mtfsfix},  // mtfsfi
     {136, &JitArm64::fp_logic}, // fnabs
     {264, &JitArm64::fp_logic}, // fabs
     {583, &JitArm64::mffsx},    // mffs
+    {711, &JitArm64::mtfsfx},   // mtfsf
 }};
 
 // fdiv, fsub, fadd, fsqrt, fmul, fmsub, fmadd, fnmsub, and fnmadd (Rc=0) run via a guarded
 // native fast path with interpreter fallback for non-finite inputs, fdiv by +-0.0, fsqrt < 0.0,
-// and Rc=1. fsel and frsqrte stay on fallback: exact FPSCR and FPCR.AH (fsel with NI=1) require
-// interpreter semantics.
-constexpr std::array<JitArm64OpTemplate, 9> s_table63_2{{
+// and Rc=1. fsel runs natively when FPSCR.NI=0 (FPCR.FZ would flush a denormal selector).
+// frsqrte stays on fallback: exact FPSCR requires interpreter semantics.
+constexpr std::array<JitArm64OpTemplate, 10> s_table63_2{{
     {18, &JitArm64::fp_arith},  // fdiv
     {20, &JitArm64::fp_arith},  // fsub
     {21, &JitArm64::fp_arith},  // fadd
     {22, &JitArm64::fp_arith},  // fsqrt
+    {23, &JitArm64::fselx},     // fsel
     {25, &JitArm64::fp_arith},  // fmul
     {28, &JitArm64::fp_arith},  // fmsub
     {29, &JitArm64::fp_arith},  // fmadd

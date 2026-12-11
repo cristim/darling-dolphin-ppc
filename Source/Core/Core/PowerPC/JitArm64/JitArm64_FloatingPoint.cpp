@@ -73,6 +73,34 @@ void JitArm64::Force25BitPrecision(ARM64Reg output, ARM64Reg input)
   }
 }
 
+// Runs the interpreter for this instruction from far code and leaves the block. The registers are
+// flushed at the branch, so the guard must be taken before the instruction touches any state.
+void JitArm64::EmitInterpreterFallback(UGeckoInstruction inst, FixupBranch& slow, ARM64Reg scratch)
+{
+  SwitchToFarCode();
+  SetJumpTarget(slow);
+
+  gpr.Flush(FlushMode::MaintainState, scratch, IgnoreDiscardedRegisters::Yes);
+  fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
+
+  const ARM64Reg wscratch = EncodeRegTo32(scratch);
+  MOVI2R(wscratch, js.compilerPC);
+  STR(IndexType::Unsigned, wscratch, PPC_REG, PPCSTATE_OFF(pc));
+  ADD(wscratch, wscratch, 4);
+  STR(IndexType::Unsigned, wscratch, PPC_REG, PPCSTATE_OFF(npc));
+
+  ABI_CallFunction(Interpreter::GetInterpreterOp(inst), &m_context.GetInterpreter(), inst.hex);
+
+  LDR(IndexType::Unsigned, wscratch, PPC_REG, PPCSTATE_OFF(Exceptions));
+  FixupBranch no_exception = CBZ(wscratch);
+  WriteExceptionExit(js.compilerPC);
+  SetJumpTarget(no_exception);
+
+  WriteExit(js.compilerPC + 4);
+
+  SwitchToNearCode();
+}
+
 void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
 {
   const u32 a = inst.FA;
@@ -144,28 +172,7 @@ void JitArm64::EmitDoubleFPArith(UGeckoInstruction inst)
 
   FixupBranch fast = B(CCFlags::CC_LO);
   FixupBranch slow = B();
-
-  SwitchToFarCode();
-  SetJumpTarget(slow);
-
-  gpr.Flush(FlushMode::MaintainState, WA, IgnoreDiscardedRegisters::Yes);
-  fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG, IgnoreDiscardedRegisters::Yes);
-
-  MOVI2R(WA, js.compilerPC);
-  STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(pc));
-  ADD(WA, WA, 4);
-  STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(npc));
-
-  ABI_CallFunction(Interpreter::GetInterpreterOp(inst), &m_context.GetInterpreter(), inst.hex);
-
-  LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
-  FixupBranch no_exception = CBZ(WA);
-  WriteExceptionExit(js.compilerPC);
-  SetJumpTarget(no_exception);
-
-  WriteExit(js.compilerPC + 4);
-
-  SwitchToNearCode();
+  EmitInterpreterFallback(inst, slow, WA);
   SetJumpTarget(fast);
 
   const ARM64Reg VD = EncodeRegToDouble(fpr.RW(d, RegType::LowerPair));
@@ -535,11 +542,25 @@ void JitArm64::fp_logic(UGeckoInstruction inst)
              "Register allocation turned singles into doubles in the middle of fp_logic");
 }
 
+// FPSCR.NI sets FPCR.FZ, which would flush a denormal selector to zero in FCMPE, so NI=1 runs the
+// interpreter (before any register is touched).
 void JitArm64::fselx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
   JITDISABLE(bJITFloatingPointOff);
   FALLBACK_IF(inst.Rc);
+
+  FlushCarry();
+  {
+    constexpr u32 fpscr_ni = 1U << 2;
+    auto WA = gpr.GetScopedReg();
+    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
+    TST(WA, LogicalImm(fpscr_ni, GPRSize::B32));
+    FixupBranch fast = B(CCFlags::CC_EQ);
+    FixupBranch slow = B();
+    EmitInterpreterFallback(inst, slow, WA);
+    SetJumpTarget(fast);
+  }
 
   const u32 a = inst.FA;
   const u32 b = inst.FB;
@@ -573,6 +594,54 @@ void JitArm64::fselx(UGeckoInstruction inst)
              "Register allocation turned singles into doubles in the middle of fselx");
 }
 
+// Falls back, before any state changes, unless the double in x_in (bits << 1, sign dropped) is
+// zero or has an exponent field of at least first_exponent and a magnitude below exclusive_limit.
+// NaN, Inf, denormal and out-of-range operands raise or flush things the native paths do not model.
+void JitArm64::EmitConversionGuard(UGeckoInstruction inst, ARM64Reg x_in, ARM64Reg x_tmp,
+                                   ARM64Reg x_range, ARM64Reg w_scratch, u64 first_exponent,
+                                   u64 exclusive_limit)
+{
+  MOVI2R(x_tmp, first_exponent << 53);
+  SUB(x_tmp, x_in, x_tmp);
+  MOVI2R(x_range, exclusive_limit - (first_exponent << 53));
+  CMP(x_tmp, x_range);
+  CCMP(x_in, 0, 0b0100, CCFlags::CC_HS);
+  FixupBranch fast = B(CCFlags::CC_EQ);
+  FixupBranch slow = B();
+  EmitInterpreterFallback(inst, slow, w_scratch);
+  SetJumpTarget(fast);
+}
+
+// Sets FPSCR.FI/FR for a conversion whose result's magnitude is x_result (bits << 1, sign dropped)
+// against the input's x_in, as the interpreter does: clear both if exact, otherwise FI=1,
+// FR=|result| > |input|, XX=1, FX=1 if XX was clear, and recompute VX and FEX. MSR.FE0/FE1 are
+// never set in user mode, so no program exception can follow.
+void JitArm64::EmitUpdateFIFR(ARM64Reg x_result, ARM64Reg x_in, ARM64Reg w_fpscr, ARM64Reg w_tmp)
+{
+  constexpr u32 fpscr_fi = 1U << 17;
+  constexpr u32 fpscr_fr = 1U << 18;
+
+  LDR(IndexType::Unsigned, w_fpscr, PPC_REG, PPCSTATE_OFF(fpscr));
+  AND(w_fpscr, w_fpscr, LogicalImm(~(fpscr_fi | fpscr_fr), GPRSize::B32));
+  CMP(x_result, x_in);
+  FixupBranch exact = B(CCFlags::CC_EQ);
+
+  CSET(w_tmp, CCFlags::CC_HI);
+  ORR(w_fpscr, w_fpscr, w_tmp, ArithOption(w_tmp, ShiftType::LSL, 18));
+  ORR(w_fpscr, w_fpscr, LogicalImm(fpscr_fi, GPRSize::B32));
+  TST(w_fpscr, LogicalImm(FPSCR_XX, GPRSize::B32));
+  ORR(w_tmp, w_fpscr, LogicalImm(FPSCR_FX, GPRSize::B32));
+  CSEL(w_fpscr, w_fpscr, w_tmp, CCFlags::CC_NEQ);
+  ORR(w_fpscr, w_fpscr, LogicalImm(FPSCR_XX, GPRSize::B32));
+  UpdateFPExceptionSummary(w_fpscr);
+
+  SetJumpTarget(exact);
+  STR(IndexType::Unsigned, w_fpscr, PPC_REG, PPCSTATE_OFF(fpscr));
+}
+
+// Guarded fast path for frsp: zero and finite doubles whose magnitude is a normal single or larger
+// (an overflow rounds to Inf or FLT_MAX in the host's mode, as the interpreter's cast does). A NaN,
+// Inf or operand below the smallest single normal (which NI=1 flushes) falls back.
 void JitArm64::frspx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -583,125 +652,99 @@ void JitArm64::frspx(UGeckoInstruction inst)
   const u32 b = inst.FB;
   const u32 d = inst.FD;
 
-  const bool single = fpr.IsSingle(b, true);
-  if (single && js.fpr_is_store_safe[b])
+  FlushCarry();
+
+  const ARM64Reg VB = EncodeRegToDouble(fpr.R(b, RegType::LowerPair));
+
+  auto WA = gpr.GetScopedReg();
+  auto WB = gpr.GetScopedReg();
+  auto WC = gpr.GetScopedReg();
+  const ARM64Reg XA = EncodeRegTo64(WA);
+  const ARM64Reg XB = EncodeRegTo64(WB);
+  const ARM64Reg XC = EncodeRegTo64(WC);
+
+  m_float_emit.FMOV(XA, VB);
+  LSL(XB, XA, 1);
+  EmitConversionGuard(inst, XB, XA, XC, WA, 0x381, 0x7ffULL << 53);
+
+  const ARM64Reg VD = fpr.RW(d, RegType::DuplicatedSingle);
+  m_float_emit.FCVT(32, 64, EncodeRegToDouble(VD), VB);
+
   {
-    // Source is already in single precision, so no need to do anything but to copy to PSR1.
-    const ARM64Reg VB = fpr.R(b, RegType::LowerPairSingle);
-    const ARM64Reg VD = fpr.RW(d, RegType::DuplicatedSingle);
-
-    if (b != d)
-      m_float_emit.FMOV(EncodeRegToSingle(VD), EncodeRegToSingle(VB));
-
-    ASSERT_MSG(DYNA_REC, fpr.IsSingle(b, true),
-               "Register allocation turned singles into doubles in the middle of frspx");
-
-    SetFPRFIfNeeded(true, VD);
+    const auto V0 = fpr.GetScopedReg();
+    m_float_emit.FCVT(64, 32, EncodeRegToDouble(V0), EncodeRegToSingle(VD));
+    m_float_emit.FMOV(XA, EncodeRegToDouble(V0));
+    LSL(XA, XA, 1);
   }
-  else
-  {
-    const ARM64Reg VB = fpr.R(b, RegType::LowerPair);
-    const ARM64Reg VD = fpr.RW(d, RegType::DuplicatedSingle);
+  EmitUpdateFIFR(XA, XB, WC, WA);
 
-    m_float_emit.FCVT(32, 64, EncodeRegToDouble(VD), EncodeRegToDouble(VB));
+  WC.Unlock();
+  WB.Unlock();
+  WA.Unlock();
 
-    SetFPRFIfNeeded(true, VD);
-  }
+  SetFPRFIfNeeded(true, VD);
 }
 
+// Guarded fast path for fcmpu and fcmpo: a NaN operand (which sets VXSNAN or VXVC in the
+// interpreter) leaves through EmitInterpreterFallback before CR or FPSCR is touched. Without a NaN
+// neither instruction raises anything, so the result is only the CR field and FPSCR.FPCC. With NI=1
+// FCMP flushes denormal doubles, as the interpreter's own compare does on this host.
 void JitArm64::FloatCompare(UGeckoInstruction inst)
 {
-  const bool fprf = m_fprf && js.op->wantsFPRF;
-
   const u32 a = inst.FA;
   const u32 b = inst.FB;
   const int crf = inst.CRFD;
 
-  // On the GC/Wii CPU, outputs are flushed to zero if FPSCR.NI is set, and inputs are never
-  // flushed to zero. Ideally we would emulate FPSCR.NI by setting FPCR.FZ and FPCR.AH, but
-  // unfortunately FPCR.AH is a very new feature that we can't rely on (as of 2021). For CPUs
-  // without FPCR.AH, the best we can do (without killing the performance by explicitly flushing
-  // outputs using bitwise operations) is to only set FPCR.FZ, which flushes both inputs and
-  // outputs. This may cause problems in some cases, and one such case is Pokémon Battle Revolution,
-  // which does not progress past the title screen if a denormal single compares equal to zero.
-  // Workaround: Perform the comparison using a double operation instead. This ensures that denormal
-  // singles behave correctly in comparisons, but we still have a problem with denormal doubles.
-  const bool input_ftz_workaround =
-      !m_host_afp && (!js.fpr_is_store_safe[a] || !js.fpr_is_store_safe[b]);
+  FlushCarry();
 
-  const bool singles = fpr.IsSingle(a, true) && fpr.IsSingle(b, true) && !input_ftz_workaround;
-  const RegType lower_type = singles ? RegType::LowerPairSingle : RegType::LowerPair;
-  const auto reg_encoder = singles ? EncodeRegToSingle : EncodeRegToDouble;
+  const ARM64Reg VA = EncodeRegToDouble(fpr.R(a, RegType::LowerPair));
+  const ARM64Reg VB = EncodeRegToDouble(fpr.R(b, RegType::LowerPair));
 
-  ARM64Reg VA = reg_encoder(fpr.R(a, lower_type));
-  ARM64Reg VB = reg_encoder(fpr.R(b, lower_type));
-
+  // Allocate scratch GPRs before branching so far-code flushing never evicts cached GPRs.
+  auto WA = gpr.GetScopedReg();
+  auto WB = gpr.GetScopedReg();
+  auto WC = gpr.GetScopedReg();
   gpr.BindCRToRegister(crf, false);
-  const ARM64Reg XA = gpr.CR(crf);
-
-  Arm64GPRCache::ScopedARM64Reg fpscr_reg = ARM64Reg::INVALID_REG;
-  if (fprf)
-  {
-    fpscr_reg = gpr.GetScopedReg();
-    LDR(IndexType::Unsigned, fpscr_reg, PPC_REG, PPCSTATE_OFF(fpscr));
-    AND(fpscr_reg, fpscr_reg, LogicalImm(~FPCC_MASK, GPRSize::B32));
-  }
+  const ARM64Reg XCR = gpr.CR(crf);
 
   m_float_emit.FCMP(VA, VB);
 
-  FixupBranch pNaN, pLesser, pGreater;
-  FixupBranch continue1, continue2, continue3;
+  FixupBranch fast = B(CCFlags::CC_VC);
+  FixupBranch slow = B();
+  EmitInterpreterFallback(inst, slow, WA);
+  SetJumpTarget(fast);
 
-  if (a != b)
+  // FCMP leaves GT for a > b, MI for a < b and EQ otherwise (the unordered case has left).
+  MOVI2R(EncodeRegTo64(WA), 1);
+  MOVI2R(EncodeRegTo64(WB), ~(1ULL << PowerPC::CR_EMU_SO_BIT));
+  CSEL(XCR, EncodeRegTo64(WA), ARM64Reg::ZR, CCFlags::CC_GT);
+  CSEL(XCR, EncodeRegTo64(WB), XCR, CCFlags::CC_MI);
+
+  if (!m_fprf)
+    return;
+
+  MOVI2R(WA, PowerPC::CR_GT << FPRF_SHIFT);
+  MOVI2R(WB, PowerPC::CR_EQ << FPRF_SHIFT);
+  CSEL(WA, WA, WB, CCFlags::CC_GT);
+  MOVI2R(WB, PowerPC::CR_LT << FPRF_SHIFT);
+  CSEL(WA, WB, WA, CCFlags::CC_MI);
+
+  LDR(IndexType::Unsigned, WB, PPC_REG, PPCSTATE_OFF(fpscr));
+  std::optional<FixupBranch> skip_fprf;
+  if (!js.op->wantsFPRF)
   {
-    // if B > A goto Greater's jump target
-    pGreater = B(CC_GT);
-    // if B < A, goto Lesser's jump target
-    pLesser = B(CC_MI);
+    // A later FL_SET_FPRF op preserves FPRF when VE=1 or ZE=1 suppresses its write.
+    MOVI2R(WC, FPSCR_VE | FPSCR_ZE);
+    TST(WB, WC);
+    skip_fprf = B(CCFlags::CC_EQ);
   }
 
-  pNaN = B(CC_VS);
+  AND(WB, WB, LogicalImm(~FPCC_MASK, GPRSize::B32));
+  ORR(WB, WB, WA);
+  STR(IndexType::Unsigned, WB, PPC_REG, PPCSTATE_OFF(fpscr));
 
-  // A == B
-  MOVI2R(XA, 0);
-  if (fprf)
-    ORR(fpscr_reg, fpscr_reg, LogicalImm(PowerPC::CR_EQ << FPRF_SHIFT, GPRSize::B32));
-
-  continue1 = B();
-
-  SetJumpTarget(pNaN);
-  MOVI2R(XA, ~(1ULL << PowerPC::CR_EMU_LT_BIT));
-  if (fprf)
-    ORR(fpscr_reg, fpscr_reg, LogicalImm(PowerPC::CR_SO << FPRF_SHIFT, GPRSize::B32));
-
-  if (a != b)
-  {
-    continue2 = B();
-
-    SetJumpTarget(pGreater);
-    MOVI2R(XA, 1);
-    if (fprf)
-      ORR(fpscr_reg, fpscr_reg, LogicalImm(PowerPC::CR_GT << FPRF_SHIFT, GPRSize::B32));
-
-    continue3 = B();
-
-    SetJumpTarget(pLesser);
-    MOVI2R(XA, ~(1ULL << PowerPC::CR_EMU_SO_BIT));
-    if (fprf)
-      ORR(fpscr_reg, fpscr_reg, LogicalImm(PowerPC::CR_LT << FPRF_SHIFT, GPRSize::B32));
-
-    SetJumpTarget(continue2);
-    SetJumpTarget(continue3);
-  }
-  SetJumpTarget(continue1);
-
-  ASSERT_MSG(DYNA_REC, singles == (fpr.IsSingle(a, true) && fpr.IsSingle(b, true)),
-             "Register allocation turned singles into doubles in the middle of fcmpX");
-
-  if (fprf)
-  {
-    STR(IndexType::Unsigned, fpscr_reg, PPC_REG, PPCSTATE_OFF(fpscr));
-  }
+  if (skip_fprf)
+    SetJumpTarget(*skip_fprf);
 }
 
 void JitArm64::fcmpX(UGeckoInstruction inst)
@@ -713,6 +756,8 @@ void JitArm64::fcmpX(UGeckoInstruction inst)
   FloatCompare(inst);
 }
 
+// Guarded fast path for fctiw and fctiwz: zero and normal doubles of magnitude below 2^31 - 1, where
+// the result is in range whatever the rounding mode. NaN, Inf, denormals and larger values fall back.
 void JitArm64::fctiwx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -722,69 +767,53 @@ void JitArm64::fctiwx(UGeckoInstruction inst)
 
   const u32 b = inst.FB;
   const u32 d = inst.FD;
-
-  const bool single = fpr.IsSingle(b, true);
   const bool is_fctiwzx = inst.SUBOP10 == 15;
 
-  const ARM64Reg VB = fpr.R(b, single ? RegType::LowerPairSingle : RegType::LowerPair);
-  const ARM64Reg VD = fpr.RW(d, RegType::LowerPair);
+  FlushCarry();
 
-  // TODO: The upper 32 bits of the result are set to 0xfff80000, except for -0.0 where should be
-  // set to 0xfff80001 (TODO).
+  const ARM64Reg VB = EncodeRegToDouble(fpr.R(b, RegType::LowerPair));
 
-  if (single)
+  auto WA = gpr.GetScopedReg();
+  auto WB = gpr.GetScopedReg();
+  auto WC = gpr.GetScopedReg();
+  auto WD = gpr.GetScopedReg();
+  const ARM64Reg XA = EncodeRegTo64(WA);
+  const ARM64Reg XB = EncodeRegTo64(WB);
+  const ARM64Reg XC = EncodeRegTo64(WC);
+  const ARM64Reg XD = EncodeRegTo64(WD);
+
+  m_float_emit.FMOV(XA, VB);
+  LSL(XB, XA, 1);
+  EmitConversionGuard(inst, XB, XC, XD, WC, 1, 0x41dfffffffc00000ULL << 1);
+
+  const auto V0 = fpr.GetScopedReg();
+  const ARM64Reg D0 = EncodeRegToDouble(V0);
+
+  if (is_fctiwzx)
   {
-    const auto V0 = fpr.GetScopedReg();
-
-    m_float_emit.FCMP(EncodeRegToSingle(VB));
-
-    if (is_fctiwzx)
-    {
-      m_float_emit.FCVTS(EncodeRegToSingle(VD), EncodeRegToSingle(VB), RoundingMode::Z);
-    }
-    else
-    {
-      m_float_emit.FRINTI(EncodeRegToSingle(VD), EncodeRegToSingle(VB));
-      m_float_emit.FCVTS(EncodeRegToSingle(VD), EncodeRegToSingle(VD), RoundingMode::Z);
-    }
-
-    // For NaN, select 0x80000000
-    m_float_emit.MOVI(32, EncodeRegToSingle(V0), 0x80, 24);
-    m_float_emit.FCSEL(EncodeRegToSingle(VD), EncodeRegToSingle(V0), EncodeRegToSingle(VD), CC_VS);
-
-    // Generate 0xFFF8'0000'0000'0000ULL
-    m_float_emit.MOVI(64, EncodeRegToDouble(V0), 0xFFFF'0000'0000'0000ULL);
-    m_float_emit.BIC(16, EncodeRegToDouble(V0), 0x7);
-
-    m_float_emit.ORR(EncodeRegToDouble(VD), EncodeRegToDouble(VD), EncodeRegToDouble(V0));
+    m_float_emit.FCVTS(WC, VB, RoundingMode::Z);
   }
   else
   {
-    const auto WA = gpr.GetScopedReg();
-    const auto WB = gpr.GetScopedReg();
-
-    m_float_emit.FCMP(EncodeRegToDouble(VB));
-
-    if (is_fctiwzx)
-    {
-      m_float_emit.FCVTS(WA, EncodeRegToDouble(VB), RoundingMode::Z);
-    }
-    else
-    {
-      m_float_emit.FRINTI(EncodeRegToDouble(VD), EncodeRegToDouble(VB));
-      m_float_emit.FCVTS(WA, EncodeRegToDouble(VD), RoundingMode::Z);
-    }
-
-    // For NaN, select 0x80000000
-    MOVI2R(WB, 0x80000000);
-    CSEL(WA, WB, WA, CC_VS);
-
-    ORR(EncodeRegTo64(WA), EncodeRegTo64(WA), LogicalImm(0xFFF8'0000'0000'0000ULL, GPRSize::B64));
-    m_float_emit.FMOV(EncodeRegToDouble(VD), EncodeRegTo64(WA));
+    m_float_emit.FRINTI(D0, VB);
+    m_float_emit.FCVTS(WC, D0, RoundingMode::Z);
   }
 
-  ASSERT_MSG(DYNA_REC, b == d || single == fpr.IsSingle(b, true),
-             "Register allocation turned singles into doubles in the middle of fctiwzx");
+  m_float_emit.SCVTF(D0, WC);
+  m_float_emit.FMOV(XD, D0);
+  LSL(XD, XD, 1);
+
+  // The upper word is 0xfff80000, or 0xfff80001 when the integer is 0 and the input's sign is set
+  CMP(WC, 0);
+  CCMP(XA, 0, 0b0000, CCFlags::CC_EQ);
+  CSET(XA, CCFlags::CC_MI);
+  ORR(XC, XC, LogicalImm(0xFFF8'0000'0000'0000ULL, GPRSize::B64));
+  ORR(XC, XC, XA, ArithOption(XA, ShiftType::LSL, 32));
+
+  const ARM64Reg VD = EncodeRegToDouble(fpr.RW(d, RegType::LowerPair));
+  m_float_emit.FMOV(VD, XC);
+
+  EmitUpdateFIFR(XD, XB, WA, WC);
 }
 
 void JitArm64::fresx(UGeckoInstruction inst)
