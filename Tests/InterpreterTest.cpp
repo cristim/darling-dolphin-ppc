@@ -2894,7 +2894,6 @@ void TestCollidingBlocks()
   context.SetHost(&host);
   PowerPC::PowerPCState& state = context.GetPPCState();
   PowerPC::MMU& mmu = context.GetMMU();
-  constexpr u32 BCTR = 0x4e800420;
   // A and B jump to each other through CTR, so that each is a block of its own
   mmu.Write<u32>(addi(3, 3, 1), A);
   mmu.Write<u32>(mtspr(SPR_CTR, 5), A + 4);
