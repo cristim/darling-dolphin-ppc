@@ -3,6 +3,8 @@
 
 #include "Core/PowerPC/CPUContext.h"
 
+#include <atomic>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -37,6 +39,8 @@ bool CodeSpaceAvailable(size_t code_size)
   munmap(probe, size);
   return true;
 }
+
+std::atomic<u32> g_default_interpreted_hits{0};
 
 void ReportFallback(const char* what)
 {
@@ -85,6 +89,13 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
       m_core = CoreType::Interpreter;
       ReportFallback("JIT");
     }
+    else
+    {
+      // SetDefaultInterpretedHits checked it
+      const bool ok = m_jit_core->SetInterpretedHits(g_default_interpreted_hits);
+      assert(ok);
+      static_cast<void>(ok);
+    }
     break;
 #else
     std::fprintf(stderr, "CPUContext: there is no JIT core for this host yet\n");
@@ -118,6 +129,29 @@ void CPUContext::InvalidateCode(u32 address, u32 length)
 {
   if (m_jit_core)
     m_jit_core->InvalidateCode(address, length);
+}
+
+bool CPUContext::SetDefaultInterpretedHits(u32 hits)
+{
+  if (hits > JitBase::MAX_INTERPRETED_HITS)
+    return false;
+  g_default_interpreted_hits = hits;
+  return true;
+}
+
+bool CPUContext::SetInterpretedHits(u32 hits)
+{
+  if (hits > JitBase::MAX_INTERPRETED_HITS)
+    return false;
+  // The cached interpreter never runs RunCold, and a branch filter would keep its blocks short
+  if (m_core == CoreType::JIT && m_jit_core)
+    return m_jit_core->SetInterpretedHits(hits);
+  return true;
+}
+
+u32 CPUContext::GetInterpretedHits() const
+{
+  return m_jit_core ? m_jit_core->GetInterpretedHits() : 0;
 }
 
 size_t CPUContext::GetBlockCount() const

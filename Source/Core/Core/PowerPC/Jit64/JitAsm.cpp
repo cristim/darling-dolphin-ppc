@@ -171,11 +171,14 @@ void Jit64AsmRoutineManager::Generate()
   ABI_CallFunction(JitTrampoline);
   ABI_PopRegistersAndAdjustStack({}, 0);
 
-  // If the first instruction could not be read, the ISI is pending for the host, at pc
+  // If the first instruction could not be read, or an interpreted start raised an exception, it is
+  // pending for the host, at pc
   CMP(32, PPCSTATE(Exceptions), Imm32(0));
   FixupBranch exception_pending = J_CC(CC_NE, Jump::Near);
 
-  JMP(dispatcher_no_check);
+  // A start that ran on the interpreter spent cycles
+  CMP(32, PPCSTATE(downcount), Imm8(0));
+  JMP(dispatcher);
 
   SetJumpTarget(drain);
   ABI_PushRegistersAndAdjustStack({}, 0);
