@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include "Common/BitSet.h"
@@ -179,6 +181,11 @@ public:
   void ClearOption(AnalystOption option) { m_options &= ~(option); }
   bool HasOption(AnalystOption option) const { return !!(m_options & option); }
   void SetBranchFollowingEnabled(bool enabled) { m_enable_branch_following = enabled; }
+  // Asked before a direct branch is followed: false ends the block at the branch instead
+  void SetBranchFollowFilter(std::function<bool(u32 target)> filter)
+  {
+    m_branch_follow_filter = std::move(filter);
+  }
   void SetFloatExceptionsEnabled(bool enabled) { m_enable_float_exceptions = enabled; }
   void SetDivByZeroExceptionsEnabled(bool enabled) { m_enable_div_by_zero_exceptions = enabled; }
   u32 Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer, std::size_t max_block_size) const;
@@ -203,6 +210,7 @@ private:
   u32 m_options = 0;
 
   bool m_enable_branch_following = false;
+  std::function<bool(u32)> m_branch_follow_filter;
   bool m_enable_float_exceptions = false;
   bool m_enable_div_by_zero_exceptions = false;
 };

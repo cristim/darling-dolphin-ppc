@@ -20,6 +20,7 @@
 #include "Core/PowerPC/CodeInvalidation.h"
 #include "Core/PowerPC/CodeProtection.h"
 #include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/JitCommon/ColdHits.h"
 #include "Core/PowerPC/JitCommon/JitAsmCommon.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -228,6 +229,9 @@ public:
   {
     jit.InvalidateCode(address & ~0x1fu, 32);
   }
+  // An icbi (inst is its word) run on the interpreter: drops the line, then tells the host, from the
+  // registers in memory.
+  static void IcbiFromJIT(JitBase& jit, u32 inst);
 
   // Stores this context's dispatcher pointers in its PowerPCState, where the emitted dispatcher and
   // isync read them. Called by every poll, after the host's calls: those may replace the state.
@@ -263,6 +267,26 @@ public:
   void CountCacheClear() { m_translation_counts.cache_clears++; }
   PowerPC::TranslationCounts GetTranslationCounts() const { return m_translation_counts; }
 
+  // A block start that is entered without a block is interpreted, up to its first `hits` entries,
+  // before it is translated: startup code that runs once and code that is rewritten and invalidated
+  // before it runs twice are never compiled. The counts live in ColdHits and are forgotten when the
+  // code at the address is invalidated, or a block that starts there is dropped for that. A block
+  // does not follow a branch to a start that is still below the count, or an invalidation of the
+  // target (a stub that is rewritten and called) would drop the block that calls it every time.
+  // 0 translates at once. The counts saturate, so a setting above MAX_INTERPRETED_HITS would never
+  // translate: SetInterpretedHits refuses it (false, nothing changes).
+  static constexpr u32 DEFAULT_INTERPRETED_HITS = 3;
+  static constexpr u32 MAX_INTERPRETED_HITS = ColdHits::SATURATED - 1;
+  [[nodiscard]] bool SetInterpretedHits(u32 hits);
+  u32 GetInterpretedHits() const { return m_interpreted_hits; }
+  // What the dispatcher calls before Jit: if the start at `em_address` is still cold, runs a block's
+  // worth of instructions on the interpreter and returns true (pc, the downcount and the pending
+  // exceptions are those of the block that would have run). False if the block is to be translated.
+  bool RunCold(u32 em_address);
+  // Starts the counts again for the words of [address, address + length). The block cache calls it
+  // for the start of each block that its code change or failed verification drops.
+  void ForgetColdHits(u32 address, u32 length) { m_cold_hits.Forget(address, length); }
+
   virtual void EraseSingleBlock(const JitBlock& block) = 0;
 
   // Memory region name, free size, and fragmentation ratio
@@ -286,6 +310,8 @@ public:
 
 private:
   PowerPC::InvalidationQueue m_invalidations;
+  ColdHits m_cold_hits;
+  u32 m_interpreted_hits = 0;
   PowerPC::TranslationCounts m_translation_counts;
   // The thread this context runs on (plan section 3: one context per host thread).
   const std::thread::id m_thread = std::this_thread::get_id();

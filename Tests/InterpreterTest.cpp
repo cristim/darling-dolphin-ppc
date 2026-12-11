@@ -40,6 +40,7 @@
 #ifdef _M_X86_64
 #include "Core/PowerPC/Jit64/Jit.h"
 #endif
+#include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "PPCEncoding.h"
@@ -90,6 +91,19 @@ static_assert(OFFSET(ps) < 520, "AArch64 reaches ps with a scaled immediate");
     }                                                                                              \
   } while (0)
 
+// What the contexts made from now on interpret before they translate (CPUContext); main sets it for
+// each run of the tests, and a test of the translated code or of what the core translates sets 0.
+u32 g_interpreted_hits = 0;
+class TranslateAtOnce
+{
+public:
+  TranslateAtOnce() { CHECK_EQ(PowerPC::CPUContext::SetDefaultInterpretedHits(0), true); }
+  ~TranslateAtOnce()
+  {
+    CHECK_EQ(PowerPC::CPUContext::SetDefaultInterpretedHits(g_interpreted_hits), true);
+  }
+};
+
 constexpr u32 SC1 = 0x44000022;
 constexpr u32 TRAP = 0x7fe00008;
 constexpr u32 SPR_VRSAVE = 256;
@@ -107,6 +121,7 @@ public:
     if (stop_pc != 0 && ppc_state.pc == stop_pc)
     {
       ppc_state.npc = stop_pc;
+      stop_downcount = ppc_state.downcount;
       context->Stop();
       return;
     }
@@ -166,6 +181,7 @@ public:
   int icbis = 0;
   u32 icbi_address = 0;
   int syscalls = 0;
+  int stop_downcount = 0;
   u32 last_sc = 0;
   u32 last_r0 = 0;
   // The state as the host saw it in its last SystemCall
@@ -1501,6 +1517,7 @@ void TestClearCacheInNestedRun()
 // that block, runs it on its own registers, and the outer run goes on with its own.
 void TestNestedSharedBlock()
 {
+  const TranslateAtOnce translate_at_once;
   NestedHost host;
   host.nested_pc = 0;
   host.nested_r6_in = 100;
@@ -1660,6 +1677,7 @@ public:
 // outer run goes on, translates that block again and ends with its own registers.
 void TestTinyCodeSpace()
 {
+  const TranslateAtOnce translate_at_once;
   Machine m(MEMORY_SIZE, CODE, 128 * 1024);
   m.Load({addi(7, 7, 1), SC, b(-8)});
   for (u32 i = 0; i < u32(FillHost::BLOCKS); i++)
@@ -2242,6 +2260,333 @@ void TestVerifiedCode()
   }
 }
 
+// A change to any word of a verified block is seen, whichever way the check reads it: blocks of
+// 1 to 20 words (inline and shared checks, odd and even counts) and one of three runs of words that
+// the core follows branches through. Each word that adds is rewritten to add more, each other word
+// to a branch to a tail that adds 50, with no invalidation, and back.
+void TestVerifyEveryWord()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 TAIL = CODE + 0x1c0;
+  struct Word
+  {
+    u32 address;
+    u32 hex;
+    bool adds;
+  };
+  std::vector<std::vector<Word>> layouts;
+  for (u32 length = 1; length <= 20; length++)
+  {
+    std::vector<Word> words;
+    for (u32 i = 0; i + 1 < length; i++)
+      words.push_back({FUNCTION + 4 * i, addi(3, 3, 1), true});
+    words.push_back({FUNCTION + 4 * (length - 1), BLR, false});
+    layouts.push_back(words);
+  }
+  {
+    std::vector<Word> words;
+    constexpr u32 lengths[] = {3, 2, 4};
+    for (u32 segment = 0; segment < 3; segment++)
+    {
+      const u32 start = FUNCTION + 0x40 * segment;
+      for (u32 i = 0; i + 1 < lengths[segment]; i++)
+        words.push_back({start + 4 * i, addi(3, 3, 1), true});
+      const u32 last = start + 4 * (lengths[segment] - 1);
+      const u32 hex = segment == 2 ? BLR : b(0x40 - 4 * (lengths[segment] - 1));
+      words.push_back({last, hex, false});
+    }
+    layouts.push_back(words);
+  }
+  for (const std::vector<Word>& words : layouts)
+  {
+    Machine m;
+    m.mmu.Write<u32>(addi(3, 3, 50), TAIL);
+    m.mmu.Write<u32>(BLR, TAIL + 4);
+    u32 expected = 0;
+    for (const Word& word : words)
+    {
+      m.mmu.Write<u32>(word.hex, word.address);
+      expected += word.adds;
+    }
+    CHECK_EQ(CallFunction(m, FUNCTION), expected);
+    u32 added_before = 0;
+    for (const Word& word : words)
+    {
+      m.mmu.Write<u32>(word.adds ? addi(3, 3, 10) : b(s32(TAIL - word.address)), word.address);
+      CHECK_EQ(CallFunction(m, FUNCTION), word.adds ? expected + 9 : added_before + 50);
+      m.mmu.Write<u32>(word.hex, word.address);
+      CHECK_EQ(CallFunction(m, FUNCTION), expected);
+      added_before += word.adds;
+    }
+  }
+}
+
+// A start that was entered fewer times than the JIT's setting is interpreted and never translated,
+// however often its code is rewritten and invalidated, because invalidating starts the count again;
+// the entry that reaches the setting translates. The driver calls the function k times.
+void TestColdStart()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 HITS = 3;
+  Machine m;
+  CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+  const auto call_function_times = [&](u32 times) {
+    std::vector<u32> driver;
+    for (u32 i = 0; i < times; i++)
+      driver.push_back(bl(s32(FUNCTION - (CODE + 4 * i))));
+    m.state.gpr[3] = 0;
+    m.Load(driver);
+    m.RunLoaded(driver.size(), 1000);
+    return m.state.gpr[3];
+  };
+
+  for (u32 round = 1; round <= 5; round++)
+  {
+    m.mmu.Write<u32>(addi(3, 3, s32(round)), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    m.context.InvalidateCode(FUNCTION, 8);
+    CHECK_EQ(call_function_times(HITS - 1), (HITS - 1) * round);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 0u);
+  }
+
+  m.context.InvalidateCode(FUNCTION, 8);
+  CHECK_EQ(call_function_times(HITS), HITS * 5);
+  CHECK_EQ(m.context.GetTranslationCounts().blocks, 0u);
+  m.context.InvalidateCode(FUNCTION, 8);
+  CHECK_EQ(call_function_times(HITS + 1), (HITS + 1) * 5);
+  CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+  CHECK_EQ(m.context.GetBlockCount(), size_t{1});
+
+  m.context.InvalidateCode(FUNCTION, 8);
+  CHECK_EQ(m.context.GetBlockCount(), size_t{0});
+  CHECK_EQ(call_function_times(1), 5u);
+  CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+}
+
+// A loop that is interpreted for its first entries and then translated ends in the interpreter's
+// state, whichever entry is the first to translate (or none, or the first).
+void TestColdLoop()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  constexpr u32 ITERATIONS = 12;
+  const std::vector<u32> code = {
+      li(7, ITERATIONS),
+      mtspr(SPR_CTR, 7),
+      li(8, DATA),
+      addi(3, 3, 3),
+      add(4, 4, 3),
+      stw(4, 0, 8),
+      lwz(5, 0, 8),
+      add(6, 6, 5),
+      cmpwi(0, 6, 100),
+      bge(8),
+      addi(9, 9, 1),
+      bdnz(-32),
+      SC,
+  };
+  struct EndState
+  {
+    u32 pc;
+    u32 gpr[32];
+    u32 cr;
+    u32 ctr;
+  } end_states[2];
+  int translated_downcount = 0;
+  for (const u32 hits : {u32(0), u32(1), u32(2), u32(3), u32(4), u32(13)})
+  {
+    for (const PowerPC::CoreType core : {PowerPC::CoreType::Interpreter, PowerPC::CoreType::JIT})
+    {
+      std::vector<u8> memory(MEMORY_SIZE);
+      PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()), core);
+      CHECK_EQ(context.SetInterpretedHits(hits), true);
+      TestHost host;
+      host.context = &context;
+      host.stop_pc = CODE + u32(code.size() - 1) * 4;
+      context.SetHost(&host);
+      for (size_t i = 0; i < code.size(); i++)
+        context.GetMMU().Write<u32>(code[i], CODE + u32(i) * 4);
+      context.GetPPCState().pc = CODE;
+      CHECK_EQ(context.Run(host, 10000) == PowerPC::RunEnd::Stop, true);
+      const PowerPC::PowerPCState& ppc_state = context.GetPPCState();
+      EndState& end = end_states[core == PowerPC::CoreType::JIT];
+      end.pc = ppc_state.pc;
+      std::memcpy(end.gpr, ppc_state.gpr, sizeof end.gpr);
+      end.cr = ppc_state.cr.Get();
+      end.ctr = ppc_state.spr[SPR_CTR];
+      // Cycles are the same however many entries were interpreted first
+      if (core == PowerPC::CoreType::JIT)
+      {
+        if (hits == 0)
+          translated_downcount = host.stop_downcount;
+        CHECK_EQ(host.stop_downcount, translated_downcount);
+      }
+    }
+    const EndState& want = end_states[0];
+    const EndState& got = end_states[1];
+    CHECK_EQ(got.pc, want.pc);
+    CHECK_EQ(std::memcmp(got.gpr, want.gpr, sizeof got.gpr), 0);
+    CHECK_EQ(got.cr, want.cr);
+    CHECK_EQ(got.ctr, want.ctr);
+    CHECK_EQ(want.gpr[3], 3 * ITERATIONS);
+  }
+}
+
+// Calls the function at `function` (it returns with blr) `times` times in a row from a driver of
+// bl instructions at CODE, and returns the r3 it adds up.
+u32 CallFunctionTimes(Machine& m, u32 function, u32 times)
+{
+  std::vector<u32> driver;
+  for (u32 i = 0; i < times; i++)
+    driver.push_back(bl(s32(function - (CODE + 4 * i))));
+  m.state.gpr[3] = 0;
+  m.Load(driver);
+  m.RunLoaded(driver.size(), 100000);
+  return m.state.gpr[3];
+}
+
+// Each way that a start's count is forgotten is needed: when the count is not forgotten, the start
+// translates one entry early, which the translation and block counts show.
+void TestColdForgets()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  constexpr u32 FUNCTION = CODE + 0x800;
+  constexpr u32 TARGET = CODE + 0x900;
+  constexpr u32 HITS = 3;
+
+  // Another context invalidated the start: this one forgets its count when it drains the range
+  {
+    Machine invalidator;
+    Machine m(invalidator);
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS), HITS);
+    invalidator.context.InvalidateCode(FUNCTION, 8);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 1u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 0u);
+  }
+
+  // A change to a later word of a translated block drops the block, whose start counts again
+  {
+    Machine m;
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION + 4);
+    m.mmu.Write<u32>(BLR, FUNCTION + 8);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS + 1), 2 * (HITS + 1));
+    CHECK_EQ(m.context.GetBlockCount(), size_t{1});
+    m.mmu.Write<u32>(addi(3, 3, 5), FUNCTION + 4);
+    m.context.InvalidateCode(FUNCTION + 4, 4);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{0});
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 6u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{0});
+  }
+
+  // A block whose code changed without an invalidation fails its verification and is dropped; its
+  // start counts again
+  {
+    Machine m;
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS + 1), HITS + 1);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    m.mmu.Write<u32>(addi(3, 3, 5), FUNCTION);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 5u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{0});
+  }
+
+  // A block follows a branch to a start that is not cold, and not to one that is: invalidating
+  // the target drops the first block, and leaves the second
+  for (const bool target_hot : {false, true})
+  {
+    Machine m;
+    CHECK_EQ(m.context.SetInterpretedHits(HITS), true);
+    m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+    m.mmu.Write<u32>(b(s32(TARGET - (FUNCTION + 4))), FUNCTION + 4);
+    m.mmu.Write<u32>(addi(3, 3, 2), TARGET);
+    m.mmu.Write<u32>(BLR, TARGET + 4);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, HITS), 3 * HITS);
+    if (!target_hot)
+      m.context.InvalidateCode(TARGET, 8);
+    CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 3u);
+    CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+    CHECK_EQ(m.context.GetBlockCount(), size_t{1});
+    m.context.InvalidateCode(TARGET, 8);
+    CHECK_EQ(m.context.GetBlockCount(), target_hot ? size_t{0} : size_t{1});
+  }
+}
+
+// A setting that could never translate (the counts saturate) is refused, by the context and by the
+// default; a core that does not translate on demand ignores a valid one. The highest setting
+// translates on its next entry.
+void TestInterpretedHitsLimit()
+{
+  const bool jit = g_core == PowerPC::CoreType::JIT;
+  constexpr u32 MAX = JitBase::MAX_INTERPRETED_HITS;
+  Machine m;
+  const u32 before = jit ? g_interpreted_hits : 0;
+  CHECK_EQ(m.context.GetInterpretedHits(), before);
+  CHECK_EQ(m.context.SetInterpretedHits(MAX + 1), false);
+  CHECK_EQ(m.context.SetInterpretedHits(0xffffffff), false);
+  CHECK_EQ(PowerPC::CPUContext::SetDefaultInterpretedHits(MAX + 1), false);
+  CHECK_EQ(m.context.GetInterpretedHits(), before);
+  CHECK_EQ(m.context.SetInterpretedHits(2), true);
+  CHECK_EQ(m.context.GetInterpretedHits(), jit ? 2u : 0u);
+  if (!jit)
+    return;
+
+  constexpr u32 FUNCTION = CODE + 0x800;
+  CHECK_EQ(m.context.SetInterpretedHits(MAX), true);
+  m.mmu.Write<u32>(addi(3, 3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  CHECK_EQ(CallFunctionTimes(m, FUNCTION, MAX), MAX);
+  CHECK_EQ(m.context.GetTranslationCounts().blocks, 0u);
+  CHECK_EQ(CallFunctionTimes(m, FUNCTION, 1), 1u);
+  CHECK_EQ(m.context.GetTranslationCounts().blocks, 1u);
+}
+
+// A loop over more code pages than ColdHits holds tables for still translates what it runs: a start
+// that cannot be counted is translated at once, and the others keep their counts.
+void TestColdOverCapacity()
+{
+  if (g_core != PowerPC::CoreType::JIT)
+    return;
+  constexpr u32 PAGES = u32(ColdHits::MAX_PAGES) + 8;
+  constexpr u32 FIRST = 0x10000;
+  constexpr u32 HITS = 3;
+  std::vector<u8> memory(FIRST + PAGES * 0x1000);
+  PowerPC::CPUContext context(reinterpret_cast<uintptr_t>(memory.data()), g_core);
+  CHECK_EQ(context.SetInterpretedHits(HITS), true);
+  TestHost host;
+  host.context = &context;
+  context.SetHost(&host);
+  const u32 end = CODE + 4 * PAGES;
+  host.stop_pc = end;
+  for (u32 page = 0; page < PAGES; page++)
+  {
+    const u32 function = FIRST + page * 0x1000;
+    context.GetMMU().Write<u32>(addi(3, 3, 1), function);
+    context.GetMMU().Write<u32>(BLR, function + 4);
+    context.GetMMU().Write<u32>(bl(s32(function - (CODE + 4 * page))), CODE + 4 * page);
+  }
+  context.GetMMU().Write<u32>(SC, end);
+  for (u32 round = 0; round <= HITS; round++)
+  {
+    context.GetPPCState().gpr[3] = 0;
+    context.GetPPCState().pc = CODE;
+    CHECK_EQ(context.Run(host, 1000000) == PowerPC::RunEnd::Stop, true);
+    CHECK_EQ(context.GetPPCState().gpr[3], PAGES);
+  }
+  CHECK_EQ(context.GetBlockCount() >= PAGES, true);
+}
+
 // What a block verifies follows what ProtectCode reported about its pages: a block of read-only
 // pages does not, and one that reaches a page not known to be read-only does. Each case runs a
 // function that crosses from the page at CODE into the next, which makes two blocks: the function
@@ -2250,6 +2595,7 @@ void TestUnverifiedCode()
 {
   if (!BlockBased())
     return;
+  const TranslateAtOnce translate_at_once;
   constexpr int RX = PROT_READ | PROT_EXEC;
   constexpr int RWX = PROT_READ | PROT_WRITE | PROT_EXEC;
   constexpr u32 NEXT = CODE + 0x1000;
@@ -2368,7 +2714,9 @@ void TestVerifyMismatchCharge()
 // A block of code that is unmapped, with no invalidation, is verified: the read of its words
 // faults, which is not the guest's DSI, and the block is translated again. It runs the words that are
 // still mapped and takes the ISI at the first that is not. The interpreter does the same on fetch.
-void TestUnmappedCode()
+// Started at the last word before the page, the first two words of the block are on both sides of
+// the boundary, which one 64-bit read of them crosses.
+void UnmappedCodeFrom(u32 start_offset)
 {
   constexpr u32 BLOCK = 0x4000;
   CHECK_EQ(sysconf(_SC_PAGESIZE) <= BLOCK, true);
@@ -2392,14 +2740,14 @@ void TestUnmappedCode()
   context.GetMMU().Write<u32>(li(3, 7), BLOCK - 8);
   context.GetMMU().Write<u32>(li(4, 8), BLOCK - 4);
   context.GetMMU().Write<u32>(b(0), BLOCK);  // spins until the budget ends
-  state.pc = BLOCK - 8;
+  state.pc = BLOCK - start_offset;
   CHECK_EQ(context.Run(host, 10) == PowerPC::RunEnd::Budget, true);
-  CHECK_EQ(state.gpr[3], 7u);
+  CHECK_EQ(state.gpr[3], start_offset == 8 ? 7u : 0u);
 
   CHECK_EQ(mprotect(memory + BLOCK, BLOCK, PROT_NONE), 0);
   state.gpr[3] = 0;
   state.gpr[4] = 0;
-  state.pc = BLOCK - 8;
+  state.pc = BLOCK - start_offset;
   context.Run(host, 10);
   sigaction(SIGSEGV, &old_segv, nullptr);
   sigaction(SIGBUS, &old_bus, nullptr);
@@ -2409,9 +2757,15 @@ void TestUnmappedCode()
     CHECK_EQ(host.exceptions[0], u32(EXCEPTION_ISI));
     CHECK_EQ(host.pcs[0], BLOCK);
   }
-  CHECK_EQ(state.gpr[3], 7u);
+  CHECK_EQ(state.gpr[3], start_offset == 8 ? 7u : 0u);
   CHECK_EQ(state.gpr[4], 8u);
   munmap(memory, 2 * BLOCK);
+}
+
+void TestUnmappedCode()
+{
+  UnmappedCodeFrom(8);
+  UnmappedCodeFrom(4);
 }
 
 // A mapping that is unmapped and mapped again at the same address with other code, and invalidated,
@@ -2632,6 +2986,7 @@ void TestInvalidationOverflow()
 {
   if (!BlockBased())
     return;
+  const TranslateAtOnce translate_at_once;
   constexpr u32 FUNCTION = CODE + 0x100;
   PowerPC::ProtectCode(CODE, 0x1000, PROT_READ | PROT_EXEC);
   Machine invalidator;
@@ -2933,21 +3288,38 @@ int main()
       {"InvalidationOverflow", TestInvalidationOverflow},
       {"LinkedIsyncDrain", TestLinkedIsyncDrain},
       {"VerifiedCode", TestVerifiedCode},
+      {"VerifyEveryWord", TestVerifyEveryWord},
+      {"ColdStart", TestColdStart},
+      {"ColdLoop", TestColdLoop},
+      {"ColdForgets", TestColdForgets},
+      {"InterpretedHitsLimit", TestInterpretedHitsLimit},
+      {"ColdOverCapacity", TestColdOverCapacity},
       {"UnverifiedCode", TestUnverifiedCode},
       {"UnmappedCode", TestUnmappedCode},
       {"VerifyRaceBudget", TestVerifyRaceBudget},
       {"VerifyMismatchCharge", TestVerifyMismatchCharge},
   };
-  const std::pair<PowerPC::CoreType, const char*> cores[] = {
-      {PowerPC::CoreType::Interpreter, "interpreter"},
-      {PowerPC::CoreType::CachedInterpreter, "cached"},
+  // The JIT runs twice: translating at once, which the tests of the translated code need, and
+  // interpreting the first entries of every start, as it does by default
+  struct CoreRun
+  {
+    PowerPC::CoreType core;
+    const char* name;
+    u32 interpreted_hits;
+  };
+  const CoreRun cores[] = {
+      {PowerPC::CoreType::Interpreter, "interpreter", 0},
+      {PowerPC::CoreType::CachedInterpreter, "cached", 0},
 #if defined(_M_ARM_64) || defined(_M_X86_64)
-      {PowerPC::CoreType::JIT, "jit"},
+      {PowerPC::CoreType::JIT, "jit", 0},
+      {PowerPC::CoreType::JIT, "jit-cold", JitBase::DEFAULT_INTERPRETED_HITS},
 #endif
   };
-  for (const auto& [core, core_name] : cores)
+  for (const auto& [core, core_name, interpreted_hits] : cores)
   {
     g_core = core;
+    g_interpreted_hits = interpreted_hits;
+    CHECK_EQ(PowerPC::CPUContext::SetDefaultInterpretedHits(interpreted_hits), true);
     for (const auto& [name, test] : tests)
     {
       const int before = s_failures;

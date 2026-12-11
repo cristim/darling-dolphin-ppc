@@ -143,11 +143,15 @@ void JitArm64::GenerateAsm()
   ResetStack();
   ABI_CallFunction(&JitTrampoline, this, DISPATCHER_PC);
 
-  // If the first instruction could not be read, the ISI is pending for the host, at DISPATCHER_PC
+  // A start that ran on the interpreter moved pc and spent cycles. If the first instruction could
+  // not be read, or an interpreted one raised an exception, it is pending for the host, at pc.
+  LDR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
   LDR(IndexType::Unsigned, ARM64Reg::W8, PPC_REG, PPCSTATE_OFF(Exceptions));
   FixupBranch exception_pending = CBNZ(ARM64Reg::W8);
 
-  B(dispatcher_no_check);
+  LDR(IndexType::Unsigned, ARM64Reg::W8, PPC_REG, PPCSTATE_OFF(downcount));
+  CMP(ARM64Reg::W8, 0);
+  B(dispatcher);
 
   SetJumpTarget(drain);
   ABI_CallFunction(&JitBase::DrainInvalidations, static_cast<JitBase*>(this));

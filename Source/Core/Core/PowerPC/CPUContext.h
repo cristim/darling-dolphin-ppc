@@ -66,6 +66,15 @@ public:
   // own thread, after the new code is written. For a page that becomes writable, call ProtectCode
   // first: a context that drained the range at once would otherwise translate the page unverified.
   void InvalidateCode(u32 address, u32 length);
+  // How many times a JIT interprets a block's start before it translates the block (a start entered
+  // without a block counts as a hit; invalidating its code starts the count again). 0 translates at
+  // once. Cores that do not translate on demand, and the interpreter, ignore it. A setting above
+  // JitBase::MAX_INTERPRETED_HITS would never translate: false, and nothing changes.
+  [[nodiscard]] bool SetInterpretedHits(u32 hits);
+  // What SetInterpretedHits set on a core that uses it, 0 otherwise
+  u32 GetInterpretedHits() const;
+  // The setting of the contexts made from now on (3 until set); refuses what SetInterpretedHits does
+  [[nodiscard]] static bool SetDefaultInterpretedHits(u32 hits);
   // The blocks that a block-based core holds, 0 on the interpreter
   size_t GetBlockCount() const;
 
