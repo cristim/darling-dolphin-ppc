@@ -298,7 +298,6 @@ protected:
   void GenerateConvertDoubleToSingle();
   void GenerateConvertSingleToDouble();
   void GenerateFPRF(bool single);
-  void GenerateFmaddsEft();
 
   void EmitUpdateMembase();
 
