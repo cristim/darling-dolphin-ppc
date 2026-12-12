@@ -212,11 +212,10 @@ constexpr std::array<JitArm64OpTemplate, 9> s_table59{{
 }};
 
 // fcmpu/fcmpo run natively unless an operand is a NaN (VXSNAN/VXVC). frsp runs natively for zero
-// and finite operands that are not below the smallest single normal (an overflow rounds natively
-// and sets no OX, as in the interpreter, which never sets OX/UX for frsp), and fctiw/fctiwz for
-// zero and normal operands of magnitude below 2^31 - 1. Every other operand falls back before any
-// state changes (VXSNAN/VXCVI, NI flushing). The FPSCR instructions recompute VX and FEX and keep
-// the reserved bit clear exactly as the interpreter does.
+// and finite operands from the smallest single normal up to below 2^127 (no OX or UX possible),
+// and fctiw/fctiwz for zero and normal operands of magnitude below 2^31 - 1. Every other operand
+// falls back before any state changes (VXSNAN/VXCVI, NI flushing). The FPSCR instructions
+// recompute VX and FEX and keep the reserved bit clear exactly as the interpreter does.
 constexpr std::array<JitArm64OpTemplate, 15> s_table63{{
     {0, &JitArm64::fcmpX},      // fcmpu
     {12, &JitArm64::frspx},     // frsp
