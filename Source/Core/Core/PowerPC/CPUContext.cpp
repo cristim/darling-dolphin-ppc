@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 #include <sys/mman.h>
@@ -28,23 +30,45 @@ namespace
 // is at least as large as every region a core asks for (the near code, far code, routines and
 // constants together stay below 1.5 times the code size plus a few MiB). A host that has none to
 // spare (a low address space limit, or a policy that forbids executable memory) runs the
-// interpreter instead of ending the guest.
-bool CodeSpaceAvailable(size_t code_size)
+// interpreter instead of ending the guest. When the mapping fails, `error` is the errno of mmap and
+// `requested` the size that was asked for.
+bool CodeSpaceAvailable(size_t code_size, int* error, size_t* requested)
 {
   const size_t size = code_size + code_size / 2 + 8 * 1024 * 1024;
+  *requested = size;
   void* const probe = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                            MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
   if (probe == MAP_FAILED)
+  {
+    *error = errno;
     return false;
+  }
   munmap(probe, size);
   return true;
 }
 
 std::atomic<u32> g_default_interpreted_hits{JitBase::DEFAULT_INTERPRETED_HITS};
 
-void ReportFallback(const char* what)
+// The interpreter runs the guest about ten times slower than the translating core, so a fallback is
+// said plainly, with what is known of the reason: the errno of the failed mapping and the size asked
+// for, or that the core itself did not start. Dolphin's log (Common::Log) goes to the same stream,
+// and the host process (mldr) has no other log of its own.
+void ReportFallback(const char* what, bool mapping_failed, int error, size_t requested, size_t code_size)
 {
-  std::fprintf(stderr, "CPUContext: the %s failed to start, running the interpreter\n", what);
+  if (mapping_failed)
+  {
+    std::fprintf(stderr,
+                 "CPUContext: the %s failed to start, running the interpreter (about ten times "
+                 "slower): the executable code space of %zu bytes could not be mapped: %s (errno %d)\n",
+                 what, requested, std::strerror(error), error);
+  }
+  else
+  {
+    std::fprintf(stderr,
+                 "CPUContext: the %s failed to start, running the interpreter (about ten times "
+                 "slower): the core did not initialise with a code size of %zu bytes\n",
+                 what, code_size);
+  }
 }
 }  // namespace
 
@@ -64,18 +88,27 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
   case CoreType::Interpreter:
     break;
   case CoreType::CachedInterpreter:
-    if (CodeSpaceAvailable(code_size))
+  {
+    int error = 0;
+    size_t requested = 0;
+    const bool space = CodeSpaceAvailable(code_size, &error, &requested);
+    if (space)
       m_jit_core = std::make_unique<CachedInterpreter>(*this, code_size);
     if (!m_jit_core || !m_jit_core->Init())
     {
       m_jit_core.reset();
       m_core = CoreType::Interpreter;
-      ReportFallback("cached interpreter");
+      ReportFallback("cached interpreter", !space, error, requested, code_size);
     }
     break;
+  }
   case CoreType::JIT:
 #if defined(_M_ARM_64) || defined(_M_X86_64)
-    if (CodeSpaceAvailable(code_size))
+  {
+    int error = 0;
+    size_t requested = 0;
+    const bool space = CodeSpaceAvailable(code_size, &error, &requested);
+    if (space)
     {
 #ifdef _M_ARM_64
       m_jit_core = std::make_unique<JitArm64>(*this, code_size);
@@ -87,7 +120,7 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
     {
       m_jit_core.reset();
       m_core = CoreType::Interpreter;
-      ReportFallback("JIT");
+      ReportFallback("JIT", !space, error, requested, code_size);
     }
     else
     {
@@ -97,6 +130,7 @@ CPUContext::CPUContext(uintptr_t mmu_base, CoreType core, size_t code_size)
       static_cast<void>(ok);
     }
     break;
+  }
 #else
     std::fprintf(stderr, "CPUContext: there is no JIT core for this host yet\n");
     std::abort();
