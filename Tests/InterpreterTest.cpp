@@ -2061,6 +2061,7 @@ void TestNestedBudget()
 struct ChildResult
 {
   int signal = 0;
+  int exit_code = 0;
   std::string output;
 };
 
@@ -2076,8 +2077,9 @@ ChildResult RunInChild(void (*function)())
     dup2(pipe_fds[1], STDERR_FILENO);
     close(pipe_fds[0]);
     close(pipe_fds[1]);
+    s_failures = 0;
     function();
-    _exit(0);
+    _exit(s_failures != 0 ? 1 : 0);
   }
   close(pipe_fds[1]);
   ChildResult result;
@@ -2089,6 +2091,7 @@ ChildResult RunInChild(void (*function)())
   int status = 0;
   CHECK_EQ(waitpid(pid, &status, 0), pid);
   result.signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+  result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
   return result;
 }
 
@@ -2161,6 +2164,155 @@ void TestTimeBaseInBlock()
     CHECK_EQ(result.signal, SIGABRT);
     CHECK_EQ(result.output.find(message) != std::string::npos, true);
   }
+}
+
+// The accesses that straddle the top of the 4 GiB space wrap to address 0, byte by byte, as the
+// address arithmetic does. The caller keeps the host page after base + 2^32 inaccessible, and the
+// fastmem access that reaches it falls back to the slow path. Runs in a child with the host fault
+// handler: where the wrap is missing the access reads or writes host memory, or ends the process.
+constexpr u32 STRADDLE_BLOCK = 0x4000;  // a multiple of every host page up to 16 KiB
+
+struct StraddleCase
+{
+  const char* name;
+  u32 ea;
+  u32 size;
+  bool store;
+  bool fp;
+  bool constant_ea;  // the address is built in the block, so the JIT knows it
+};
+
+void RunTopOfMemoryStraddle()
+{
+  // Created before the context, which reads the setting
+  const TranslateAtOnce translate_at_once;
+  constexpr u64 FOUR_GIB = u64(1) << 32;
+  // Three mappings at an address of our own: the guest's first block, its last block and the
+  // inaccessible block after base + 2^32. The 4 GiB between them stay unmapped.
+  uintptr_t base = 0;
+  for (uintptr_t candidate = uintptr_t(1) << 44; candidate < (uintptr_t(1) << 45);
+       candidate += 2 * FOUR_GIB)
+  {
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    void* const low = mmap(reinterpret_cast<void*>(candidate), STRADDLE_BLOCK,
+                           PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (low == MAP_FAILED)
+      continue;
+    void* const top = mmap(reinterpret_cast<void*>(candidate + FOUR_GIB - STRADDLE_BLOCK),
+                           STRADDLE_BLOCK, PROT_READ | PROT_WRITE, flags, -1, 0);
+    void* const guard = mmap(reinterpret_cast<void*>(candidate + FOUR_GIB), STRADDLE_BLOCK,
+                             PROT_NONE, flags, -1, 0);
+    if (top != MAP_FAILED && guard != MAP_FAILED && low == reinterpret_cast<void*>(candidate) &&
+        top == reinterpret_cast<void*>(candidate + FOUR_GIB - STRADDLE_BLOCK) &&
+        guard == reinterpret_cast<void*>(candidate + FOUR_GIB))
+    {
+      base = candidate;
+      break;
+    }
+    munmap(low, STRADDLE_BLOCK);
+    if (top != MAP_FAILED)
+      munmap(top, STRADDLE_BLOCK);
+    if (guard != MAP_FAILED)
+      munmap(guard, STRADDLE_BLOCK);
+  }
+  CHECK_EQ(base != 0, true);
+  if (base == 0)
+    return;
+
+  struct sigaction action = {};
+  action.sa_sigaction = HostFaultHandler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, nullptr);
+  sigaction(SIGBUS, &action, nullptr);
+
+  const StraddleCase cases[] = {
+      {"lwz at -2", 0xfffffffe, 4, false, false, false},
+      {"lwz at -3", 0xfffffffd, 4, false, false, false},
+      {"lhz at -1", 0xffffffff, 2, false, false, false},
+      {"sth at -1", 0xffffffff, 2, true, false, false},
+      {"stw at -2", 0xfffffffe, 4, true, false, false},
+      {"lfd at -4", 0xfffffffc, 8, false, true, false},
+      {"stfd at -4", 0xfffffffc, 8, true, true, false},
+      {"lwz at constant -2", 0xfffffffe, 4, false, false, true},
+  };
+  constexpr u32 CODE_AT = 0x100;
+  constexpr u64 STORED = 0x0102030405060708;
+  const auto byte_at = [&](u32 address) -> u8& { return *reinterpret_cast<u8*>(base + address); };
+
+  for (const StraddleCase& c : cases)
+  {
+    // The last 8 and the first 8 bytes of memory hold a pattern, the same for every case
+    u8 before[16];
+    for (u32 i = 0; i < 16; i++)
+    {
+      before[i] = u8((i < 8 ? 0xa0 : 0xb0 - 8) + i);
+      byte_at(i < 8 ? 0xfffffff8 + i : i - 8) = before[i];
+    }
+
+    PowerPC::CPUContext context(base, g_core);
+    PowerPC::PowerPCState& state = context.GetPPCState();
+    PowerPC::MMU& mmu = context.GetMMU();
+    SnapshotHost host;
+    host.context = &context;
+    // The address comes from a register the state sets, so a JIT emits a fastmem access
+    u32 inst;
+    if (c.fp)
+      inst = c.store ? stfd(5, 0, 9) : lfd(3, 0, 9);
+    else if (c.size == 2)
+      inst = c.store ? sth(5, 0, 9) : lhz(3, 0, 9);
+    else
+      inst = c.store ? stw(5, 0, 9) : lwz(3, 0, 9);
+    std::vector<u32> code;
+    if (c.constant_ea)
+      code = {addis(9, 0, s32(s16(c.ea >> 16))), ori(9, 9, c.ea & 0xffff)};
+    code.push_back(inst);
+    code.push_back(SC);
+    for (size_t i = 0; i < code.size(); i++)
+      mmu.Write<u32>(code[i], CODE_AT + u32(i) * 4);
+    state.gpr[9] = c.ea;
+    state.gpr[5] = u32(STORED >> 32);
+    state.ps[5].SetPS0(STORED);
+    state.pc = CODE_AT;
+    context.Run(host);
+
+    // What the access reads or writes: the bytes at ea + k, each wrapped to 32 bits
+    u8 expected[16];
+    std::memcpy(expected, before, sizeof(expected));
+    u64 loaded = 0;
+    for (u32 k = 0; k < c.size; k++)
+    {
+      const u32 address = c.ea + k;
+      const u32 index = address >= 0xfffffff8 ? address - 0xfffffff8 : 8 + address;
+      if (c.store)
+        expected[index] = u8((c.fp ? STORED : u64(u32(STORED >> 32))) >> (8 * (c.size - 1 - k)));
+      else
+        loaded = (loaded << 8) | before[index];
+    }
+    if (!c.store)
+      CHECK_EQ(c.fp ? state.ps[3].PS0AsU64() : u64(state.gpr[3]), loaded);
+    for (u32 i = 0; i < 16; i++)
+    {
+      const u32 address = i < 8 ? 0xfffffff8 + i : i - 8;
+      if (byte_at(address) != expected[i])
+        std::printf("%s: byte at 0x%x is 0x%x, expected 0x%x\n", c.name, address,
+                    unsigned(byte_at(address)), unsigned(expected[i]));
+      CHECK_EQ(byte_at(address), expected[i]);
+    }
+    CHECK_EQ(host.exceptions.size(), size_t(0));
+  }
+}
+
+void TestTopOfMemoryStraddle()
+{
+  CHECK_EQ(sysconf(_SC_PAGESIZE) <= STRADDLE_BLOCK, true);
+  if (sysconf(_SC_PAGESIZE) > STRADDLE_BLOCK)
+    return;
+  const ChildResult result = RunInChild(RunTopOfMemoryStraddle);
+  if (result.signal != 0 || result.exit_code != 0)
+    std::printf("straddle child: signal %d, exit %d\n", result.signal, result.exit_code);
+  CHECK_EQ(result.signal, 0);
+  CHECK_EQ(result.exit_code, 0);
 }
 
 // Calls the function at `function` (it returns with blr) and returns its r3. The sc at `end` ends
@@ -3257,6 +3409,7 @@ int main()
       {"DsiInBlock", TestDsiInBlock},
       {"StoreToPcIsDsi", TestStoreToPcIsDsi},
       {"EffectiveAddressWrap", TestEffectiveAddressWrap},
+      {"TopOfMemoryStraddle", TestTopOfMemoryStraddle},
       {"DcbzFault", TestDcbzFault},
       {"DcbzBounds", TestDcbzBounds},
       {"InvalidUpdateForms", TestInvalidUpdateForms},

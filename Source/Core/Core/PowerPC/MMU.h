@@ -43,12 +43,25 @@ public:
   PowerPCState& GetPPCState() const { return m_ppc_state; }
   u8* HostAddress(u32 address) const { return reinterpret_cast<u8*>(m_base + address); }
 
+  // An access that ends past 4 GiB wraps to address 0, byte by byte, as the address arithmetic does
+  // (upstream Dolphin's software path does the same). A store that wraps onto an inaccessible
+  // address 0 writes the top bytes and then raises the DSI, with DAR = 0.
   template <typename T>
   T Read(u32 address) const
   {
     static_assert(std::is_unsigned_v<T>);
     T value;
-    std::memcpy(&value, HostAddress(address), sizeof(T));
+    if (u64(address) + sizeof(T) > (u64(1) << 32)) [[unlikely]]
+    {
+      u8 bytes[sizeof(T)];
+      for (size_t i = 0; i < sizeof(T); i++)
+        bytes[i] = *HostAddress(address + u32(i));
+      std::memcpy(&value, bytes, sizeof(T));
+    }
+    else
+    {
+      std::memcpy(&value, HostAddress(address), sizeof(T));
+    }
     return FromBigEndian(value);
   }
 
@@ -57,7 +70,17 @@ public:
   {
     static_assert(std::is_unsigned_v<T>);
     value = FromBigEndian(value);
-    std::memcpy(HostAddress(address), &value, sizeof(T));
+    if (u64(address) + sizeof(T) > (u64(1) << 32)) [[unlikely]]
+    {
+      u8 bytes[sizeof(T)];
+      std::memcpy(bytes, &value, sizeof(T));
+      for (size_t i = 0; i < sizeof(T); i++)
+        *HostAddress(address + u32(i)) = bytes[i];
+    }
+    else
+    {
+      std::memcpy(HostAddress(address), &value, sizeof(T));
+    }
   }
 
   // The instruction at `address`. Never 0 for a fetch that worked: 0 is not a valid instruction.
