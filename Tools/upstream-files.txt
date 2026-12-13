@@ -53,7 +53,6 @@ Source/Core/Common/x64ABI.h 76e82e47800bee8af637a7468fc0beb4378cd720
 Source/Core/Common/x64CPUDetect.cpp d1e9d53273fe6a2d65a71401390a24a7a5264f5c
 Source/Core/Common/x64Emitter.cpp f9a8a015f929fa5638986f7597485bd67a431e33
 Source/Core/Common/x64Emitter.h 35d88a46bceb163d16dad5bb7e022cfad36fb8b9
-Source/Core/Common/x64FPURoundMode.cpp fdd13d9cf440dc1a1f033dedc17cf7bd25eed59b
 Source/Core/Common/x64Reg.h c3597384296cede4324178faec468a026c049164
 Source/Core/Core/MachineContext.h 8d93cf3f3fffa8508a05b0368bbf84ae714f81ae
 Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp 8dcac6dbdeff146c36f84bea9494c1ccca2bf0e4

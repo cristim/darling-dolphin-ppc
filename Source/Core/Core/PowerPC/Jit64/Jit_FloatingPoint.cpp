@@ -242,10 +242,14 @@ void Jit64::EmitDoubleFiniteGuard(const OpArg& rx, bool nonzero,
     MOV(64, R(RSCRATCH), rx);
 
   SHL(64, R(RSCRATCH), Imm8(1));
-  if (nonzero)
-    cold_fixups.push_back(J_CC(CC_Z, Jump::Near));
   CMP(64, R(RSCRATCH), R(RSCRATCH2));
   cold_fixups.push_back(J_CC(CC_AE, Jump::Near));
+  if (nonzero)
+  {
+    // A zero or denormal exponent: under FPSCR.NI=1 the host (DAZ) reads a denormal as zero too
+    SHR(64, R(RSCRATCH), Imm8(53));
+    cold_fixups.push_back(J_CC(CC_Z, Jump::Near));
+  }
 }
 
 const u8* Jit64::EmitDoubleColdFallback(UGeckoInstruction inst,

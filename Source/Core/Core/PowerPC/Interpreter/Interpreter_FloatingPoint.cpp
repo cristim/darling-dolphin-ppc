@@ -558,8 +558,9 @@ void Interpreter::fresx(Interpreter& interpreter, UGeckoInstruction inst)
     SetFPException(ppc_state, FPSCR_ZX);
     ppc_state.fpscr.ClearFIFR();
 
+    // Under NI a denormal compares equal to zero; the result must come from the signed zero
     if (ppc_state.fpscr.ZE == 0)
-      compute_result(b);
+      compute_result(std::copysign(0.0, b));
   }
   else if (Common::IsSNAN(b))
   {
@@ -605,8 +606,9 @@ void Interpreter::frsqrtex(Interpreter& interpreter, UGeckoInstruction inst)
     SetFPException(ppc_state, FPSCR_ZX);
     ppc_state.fpscr.ClearFIFR();
 
+    // Under NI a denormal compares equal to zero; the result must come from the signed zero
     if (ppc_state.fpscr.ZE == 0)
-      compute_result(b);
+      compute_result(std::copysign(0.0, b));
   }
   else if (Common::IsSNAN(b))
   {

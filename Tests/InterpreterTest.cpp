@@ -737,6 +737,125 @@ void TestRoundingModes()
   Common::FPU::LoadDefaultSIMDState();
 }
 
+// Non-IEEE mode treats a denormal operand as zero (750CL manual, Table 2-24), so the host must
+// flush denormal inputs as well as outputs; AArch64's FZ does and x86's MXCSR needs DAZ for it.
+void TestNonIeeeDenormalInputs()
+{
+  constexpr u32 FSEL = (63u << 26) | (23 << 1);
+  constexpr u32 FMUL = (63u << 26) | (25 << 1);
+  const u64 denormal = 1;  // 2^-1074
+  const double two60 = std::bit_cast<double>(u64(1023 + 60) << 52);
+
+  Machine m;
+  m.mmu.Write<u64>(denormal, DATA);
+  m.mmu.Write<u64>(denormal | (u64(1) << 63), DATA + 8);
+  m.mmu.Write<u64>(std::bit_cast<u64>(0.0), DATA + 16);
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA + 24);
+  m.mmu.Write<u64>(std::bit_cast<u64>(2.0), DATA + 32);
+  m.mmu.Write<u64>(std::bit_cast<u64>(two60), DATA + 40);
+  for (const u32 ni : {0u, 4u})
+  {
+    // f1 = denormal, f2 = -denormal, f3 = 0.0, f4 = 1.0, f5 = 2.0, f6 = 2^60
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), lfd(3, 16, 4), lfd(4, 24, 4), lfd(5, 32, 4),
+           lfd(6, 40, 4), mtfsfi(7, ni), fcmpu(0, 1, 3), mffs(9), stfd(9, 48, 4),
+           FSEL | (7u << 21) | (2u << 16) | (4u << 11) | (5u << 6), stfd(7, 56, 4),
+           FMUL | (8u << 21) | (1u << 16) | (6u << 6), stfd(8, 64, 4)});
+    // The compare is EQ (2) when the denormal reads as zero, else GT (4)
+    CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 48)) >> 12) & 0xf, (ni ? 2u : 4u));
+    // fsel takes frC when the selector is >= -0.0, which -denormal is only once flushed
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 56), (std::bit_cast<u64>(ni ? 2.0 : 1.0)));
+    // 2^-1074 * 2^60 is a normal number unless the denormal operand is zero
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 64), (ni ? u64(0) : u64(9) << 52));
+  }
+
+  // Loads, stores and moves are not arithmetic: NI=1 must not flush a denormal through them
+  constexpr u32 LFS = 48u << 26;
+  constexpr u32 STFS = 52u << 26;
+  constexpr u32 FMR = (63u << 26) | (72 << 1);
+  m.mmu.Write<u32>(0x00400000, DATA);                          // a denormal single
+  m.mmu.Write<u64>(std::bit_cast<u64>(0x1p-130), DATA + 8);  // converts to a denormal single
+  m.Run({li(4, DATA), mtfsfi(7, 4), LFS | (1u << 21) | (4u << 16) | 0, FMR | (2u << 21) | (1u << 11),
+         stfd(2, 16, 4), STFS | (2u << 21) | (4u << 16) | 24, lfd(3, 8, 4),
+         STFS | (3u << 21) | (4u << 16) | 28});
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 16), 0x3800000000000000ull);  // lfs then fmr, exact
+  CHECK_EQ(m.mmu.Read<u32>(DATA + 24), 0x00400000u);            // stfs of the denormal double
+  CHECK_EQ(m.mmu.Read<u32>(DATA + 28), 0x00080000u);            // stfs denormalises 2^-130
+
+  // fres and frsqrte of a denormal under NI=1 read it as a signed zero: ZX and an infinity, with
+  // FPRF +inf (0x5) or -inf (0x9), and no VXSQRT for a negative one
+  constexpr u32 FRES = (59u << 26) | (24 << 1);
+  constexpr u32 FRSQRTE = (63u << 26) | (26 << 1);
+  constexpr u32 FPSCR_ZX_BIT = 1u << (31 - 5);
+  constexpr u32 FPSCR_VXSQRT = 1u << (31 - 22);
+  constexpr u64 INF_BITS = 0x7ff0000000000000ull;
+  constexpr u64 NINF_BITS = 0xfff0000000000000ull;
+  Machine r;
+  r.mmu.Write<u64>(denormal, DATA);
+  r.mmu.Write<u64>(denormal | (u64(1) << 63), DATA + 8);
+  // ZX and VXSQRT are sticky, so each case clears them first (fields 1 and 5)
+  const std::vector<u32> clear = {mtfsfi(1, 0), mtfsfi(5, 0)};
+  std::vector<u32> code = {li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), mtfsfi(7, 4)};
+  u32 offset = 16;
+  for (const u32 op : {FRES, FRSQRTE})
+  {
+    for (const u32 src : {1u, 2u})
+    {
+      code.insert(code.end(), clear.begin(), clear.end());
+      code.insert(code.end(), {op | (3u << 21) | (src << 11), mffs(9), stfd(9, s32(offset), 4),
+                               stfd(3, s32(offset + 8), 4)});
+      offset += 16;
+    }
+  }
+  r.Run(code);
+  const u32 fres_fpscrs[] = {u32(r.mmu.Read<u64>(DATA + 16)), u32(r.mmu.Read<u64>(DATA + 32)),
+                             u32(r.mmu.Read<u64>(DATA + 48)), u32(r.mmu.Read<u64>(DATA + 64))};
+  const u32 expected_fprf[] = {0x5, 0x9, 0x5, 0x9};
+  for (int i = 0; i < 4; i++)
+  {
+    CHECK_EQ(((fres_fpscrs[i] & FPSCR_ZX_BIT) != 0), true);
+    CHECK_EQ(((fres_fpscrs[i] >> 12) & 0x1f), expected_fprf[i]);
+    CHECK_EQ(((fres_fpscrs[i] & FPSCR_VXSQRT) != 0), false);
+  }
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 24), INF_BITS);
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 40), NINF_BITS);
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 56), INF_BITS);
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 72), NINF_BITS);
+
+  // lfs of a negative denormal single and of -0.0f is exact under NI=1, so the sign survives
+  Machine l;
+  l.mmu.Write<u32>(0x80400000, DATA);
+  l.mmu.Write<u32>(0x80000000, DATA + 4);
+  l.Run({li(4, DATA), mtfsfi(7, 4), LFS | (1u << 21) | (4u << 16) | 0, stfd(1, 16, 4),
+         LFS | (2u << 21) | (4u << 16) | 4, stfd(2, 24, 4)});
+  CHECK_EQ(l.mmu.Read<u64>(DATA + 16), 0xB800000000000000ull);
+  CHECK_EQ(l.mmu.Read<u64>(DATA + 24), 0x8000000000000000ull);
+
+  // A denormal divisor is zero under NI=1: x / denormal raises ZX, denormal / denormal is 0 / 0
+  // (VXZDZ, default NaN). Jit64 must not run these natively, where the flags would be lost.
+  constexpr u32 FDIV = (63u << 26) | (18 << 1);
+  constexpr u32 FPSCR_ZX = 1u << (31 - 5);
+  constexpr u32 FPSCR_VXZDZ = 1u << (31 - 10);
+  Machine d;
+  d.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA);
+  d.mmu.Write<u64>(denormal, DATA + 8);
+  d.mmu.Write<u64>(denormal | (u64(1) << 63), DATA + 16);
+  for (const u32 ni : {0u, 4u})
+  {
+    d.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), lfd(3, 16, 4), mtfsfi(7, ni),
+           FDIV | (5u << 21) | (1u << 16) | (2u << 11), mffs(9), stfd(9, 32, 4),
+           stfd(5, 40, 4), mtfsfi(7, ni),
+           FDIV | (6u << 21) | (2u << 16) | (3u << 11), mffs(10), stfd(10, 48, 4), stfd(6, 56, 4)});
+    const u32 zero_divide_fpscr = u32(d.mmu.Read<u64>(DATA + 32));
+    CHECK_EQ(((zero_divide_fpscr & FPSCR_ZX) != 0), (ni != 0));
+    CHECK_EQ(d.mmu.Read<u64>(DATA + 40), 0x7ff0000000000000ull);
+    const u32 zero_by_zero_fpscr = u32(d.mmu.Read<u64>(DATA + 48));
+    CHECK_EQ(((zero_by_zero_fpscr & FPSCR_VXZDZ) != 0), (ni != 0));
+    CHECK_EQ(d.mmu.Read<u64>(DATA + 56), (ni ? 0x7ff8000000000000ull : std::bit_cast<u64>(-1.0)));
+  }
+
+  Common::FPU::LoadDefaultSIMDState();
+}
+
 // The guest idiom lwz; cmpw; bne; isync; lwz is an acquire: a guest thread that reads a flag and
 // then, after the isync, the data the flag guards, must not see data older than the flag. A branch
 // does not order loads on aarch64, so the interpreter's isync has to be a real fence. The writer
@@ -3252,6 +3371,7 @@ int main()
       {"SquareRoot", TestSquareRoot},
       {"FloatCompareReplacesFpcc", TestFloatCompareReplacesFpcc},
       {"RoundingModes", TestRoundingModes},
+      {"NonIeeeDenormalInputs", TestNonIeeeDenormalInputs},
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
       {"DsiInBlock", TestDsiInBlock},
