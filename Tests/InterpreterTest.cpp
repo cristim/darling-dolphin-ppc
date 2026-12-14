@@ -2209,6 +2209,15 @@ void TestTimeBaseInBlock()
 // handler: where the wrap is missing the access reads or writes host memory, or ends the process.
 constexpr u32 STRADDLE_BLOCK = 0x4000;  // a multiple of every host page up to 16 KiB
 
+// Which of the two blocks next to the wrap the child makes inaccessible while the access runs
+enum class StraddleHole
+{
+  NONE,
+  LOW,  // the first block: the bytes that wrap are the ones that fault
+  TOP,  // the last block: the access faults at its own first byte
+};
+StraddleHole g_straddle_hole = StraddleHole::NONE;
+
 struct StraddleCase
 {
   const char* name;
@@ -2280,9 +2289,21 @@ void RunTopOfMemoryStraddle()
       {"stfd at -4", 0xfffffffc, 8, true, true, false},
       {"lwz at constant -2", 0xfffffffe, 4, false, false, true},
   };
-  constexpr u32 CODE_AT = 0x100;
+  // The code is in the block that stays accessible
+  const u32 CODE_AT = g_straddle_hole == StraddleHole::LOW ? 0xffffe000 : 0x100;
   constexpr u64 STORED = 0x0102030405060708;
   const auto byte_at = [&](u32 address) -> u8& { return *reinterpret_cast<u8*>(base + address); };
+  const auto in_hole = [&](u32 address) {
+    return (g_straddle_hole == StraddleHole::LOW && address < STRADDLE_BLOCK) ||
+           (g_straddle_hole == StraddleHole::TOP && address >= 0u - STRADDLE_BLOCK);
+  };
+  const auto set_hole = [&](int prot) {
+    if (g_straddle_hole == StraddleHole::NONE)
+      return;
+    const uintptr_t at =
+        g_straddle_hole == StraddleHole::LOW ? base : base + FOUR_GIB - STRADDLE_BLOCK;
+    CHECK_EQ(mprotect(reinterpret_cast<void*>(at), STRADDLE_BLOCK, prot), 0);
+  };
 
   for (const StraddleCase& c : cases)
   {
@@ -2318,42 +2339,66 @@ void RunTopOfMemoryStraddle()
     state.gpr[5] = u32(STORED >> 32);
     state.ps[5].SetPS0(STORED);
     state.pc = CODE_AT;
+    set_hole(PROT_NONE);
     context.Run(host);
+    set_hole(PROT_READ | PROT_WRITE);
 
-    // What the access reads or writes: the bytes at ea + k, each wrapped to 32 bits
+    // What the access reads or writes: the bytes at ea + k, each wrapped to 32 bits, up to the
+    // first one that is in the hole. That one is the DSI's DAR, and the bytes before it are stored.
     u8 expected[16];
     std::memcpy(expected, before, sizeof(expected));
     u64 loaded = 0;
+    bool faulted = false;
+    u32 dar = 0;
     for (u32 k = 0; k < c.size; k++)
     {
       const u32 address = c.ea + k;
+      if (in_hole(address))
+      {
+        faulted = true;
+        dar = address;
+        break;
+      }
       const u32 index = address >= 0xfffffff8 ? address - 0xfffffff8 : 8 + address;
       if (c.store)
         expected[index] = u8((c.fp ? STORED : u64(u32(STORED >> 32))) >> (8 * (c.size - 1 - k)));
       else
         loaded = (loaded << 8) | before[index];
     }
-    if (!c.store)
-      CHECK_EQ(c.fp ? state.ps[3].PS0AsU64() : u64(state.gpr[3]), loaded);
+    if (!c.store)  // a load that faults leaves its register alone
+      CHECK_EQ(c.fp ? state.ps[3].PS0AsU64() : u64(state.gpr[3]), faulted ? u64(0) : loaded);
     for (u32 i = 0; i < 16; i++)
     {
       const u32 address = i < 8 ? 0xfffffff8 + i : i - 8;
       CHECK_EQ(byte_at(address), expected[i]);
     }
-    CHECK_EQ(host.exceptions.size(), size_t(0));
+    CHECK_EQ(host.exceptions.size(), faulted ? size_t(1) : size_t(0));
+    if (faulted && host.exceptions.size() == 1)
+    {
+      CHECK_EQ(host.exceptions[0], u32(EXCEPTION_DSI));
+      CHECK_EQ(host.dars[0], dar);
+    }
   }
 }
 
+// An access that wraps onto an inaccessible block, or starts in one, is a DSI. Its DAR is the
+// address of the first byte, in ascending order, that is inaccessible: the access's own address when
+// the top is the hole, address 0 when the low block is. The bytes before it are stored.
 void TestTopOfMemoryStraddle()
 {
   CHECK_EQ(sysconf(_SC_PAGESIZE) <= STRADDLE_BLOCK, true);
   if (sysconf(_SC_PAGESIZE) > STRADDLE_BLOCK)
     return;
-  const ChildResult result = RunInChild(RunTopOfMemoryStraddle);
-  if (result.signal != 0 || result.exit_code != 0)
-    std::printf("straddle child: signal %d, exit %d\n", result.signal, result.exit_code);
-  CHECK_EQ(result.signal, 0);
-  CHECK_EQ(result.exit_code, 0);
+  for (const StraddleHole hole : {StraddleHole::NONE, StraddleHole::LOW, StraddleHole::TOP})
+  {
+    g_straddle_hole = hole;
+    const ChildResult result = RunInChild(RunTopOfMemoryStraddle);
+    if (result.signal != 0 || result.exit_code != 0)
+      std::printf("straddle child (hole %d): signal %d, exit %d\n", int(hole), result.signal,
+                  result.exit_code);
+    CHECK_EQ(result.signal, 0);
+    CHECK_EQ(result.exit_code, 0);
+  }
 }
 
 // Calls the function at `function` (it returns with blr) and returns its r3. The sc at `end` ends

@@ -52,7 +52,11 @@ public:
   // instead of reading or writing host memory. The interpreter and the cached core do not need it.
   // An access that ends past 4 GiB wraps to address 0, byte by byte, as the address arithmetic does
   // (upstream Dolphin's software path does the same). A store that wraps onto an inaccessible
-  // address 0 writes the top bytes and then raises the DSI, with DAR = 0.
+  // address 0 writes the top bytes and then raises the DSI. The bytes are accessed in ascending
+  // order, through volatile (the compiler would otherwise reorder or merge them), so the DSI's DAR
+  // is the first inaccessible byte: the access's own address when the top is inaccessible, 0 when
+  // only the low block is. Upstream continues past a faulting byte and reports the last one
+  // instead.
   template <typename T>
   T Read(u32 address) const
   {
@@ -62,7 +66,7 @@ public:
     {
       u8 bytes[sizeof(T)];
       for (size_t i = 0; i < sizeof(T); i++)
-        bytes[i] = *HostAddress(address + u32(i));
+        bytes[i] = *static_cast<volatile u8*>(HostAddress(address + u32(i)));
       std::memcpy(&value, bytes, sizeof(T));
     }
     else
@@ -82,7 +86,7 @@ public:
       u8 bytes[sizeof(T)];
       std::memcpy(bytes, &value, sizeof(T));
       for (size_t i = 0; i < sizeof(T); i++)
-        *HostAddress(address + u32(i)) = bytes[i];
+        *static_cast<volatile u8*>(HostAddress(address + u32(i))) = bytes[i];
     }
     else
     {
