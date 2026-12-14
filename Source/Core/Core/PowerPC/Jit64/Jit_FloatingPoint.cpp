@@ -19,6 +19,7 @@
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Jit64/RegCache/JitRegCache.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
+#include "Core/PowerPC/JitCommon/FPArithWindow.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 
 using namespace Gen;
@@ -143,26 +144,25 @@ void Jit64::EmitSqrtInputGuard(const OpArg& rb, Common::SmallVector<FixupBranch,
   SetJumpTarget(non_neg_finite);
 }
 
-// Falls back (before any state changes) unless the double result in XMM0 has an exponent field in
-// [2, 0x7FD]: field 1 can be a tiny result rounded up to the smallest normal, 0x7FE an overflow
-// rounded toward zero. A zero result is native only when it is exact: when two operands cancel
-// (add, sub; any other zero sum is an NI flush) or when one of the operands is zero (mul, div, fma).
-void Jit64::EmitDoubleResultGuard(const u8* cold_entry, bool operands_cancel,
-                                  std::span<const OpArg> zero_operands)
+// Falls back unless the operand is in the exponent window of FPArithWindow.h, or is zero when that
+// is allowed (a zero operand makes the result exact).
+void Jit64::EmitDoubleRangeGuard(const OpArg& rx, bool zero_ok, JitCommon::FPArithWindow window,
+                                 Common::SmallVector<FixupBranch, 4>& cold_fixups)
 {
-  MOVQ_xmm(R(RSCRATCH), XMM0);
-  MOV(64, R(RSCRATCH2), R(RSCRATCH));
-  SHR(64, R(RSCRATCH), Imm8(52));
-  AND(32, R(RSCRATCH), Imm32(0x7FF));
-  SUB(32, R(RSCRATCH), Imm8(2));
-  CMP(32, R(RSCRATCH), Imm32(0x7FC));
-  FixupBranch in_range = J_CC(CC_B, Jump::Near);
-  SHL(64, R(RSCRATCH2), Imm8(1));
-  FixupBranch zero = J_CC(CC_Z);
-  JMP(cold_entry, true);
-  SetJumpTarget(zero);
-  EmitZeroResultGuard(cold_entry, operands_cancel, zero_operands);
-  SetJumpTarget(in_range);
+  if (rx.IsSimpleReg())
+    MOVQ_xmm(R(RSCRATCH), rx.GetSimpleReg());
+  else
+    MOV(64, R(RSCRATCH), rx);
+  SHL(64, R(RSCRATCH), Imm8(1));
+  std::optional<FixupBranch> zero;
+  if (zero_ok)
+    zero = J_CC(CC_Z, Jump::Near);
+  SHR(64, R(RSCRATCH), Imm8(53));
+  SUB(32, R(RSCRATCH), Imm32(window.lo));
+  CMP(32, R(RSCRATCH), Imm32(window.hi - window.lo + 1));
+  cold_fixups.push_back(J_CC(CC_AE, Jump::Near));
+  if (zero)
+    SetJumpTarget(*zero);
 }
 
 // Falls back unless the zero result is exact: operands that cancel (add, sub; any other zero sum is
@@ -198,8 +198,8 @@ void Jit64::EmitZeroResultGuard(const u8* cold_entry, bool operands_cancel,
     SetJumpTarget(fixup);
 }
 
-// fadd, fsub, fmul and fdiv. The result is computed into XMM0 and range-checked before fD or FPSCR
-// change, so an overflow or underflow runs the interpreter, which sets OX, UX and the rest.
+// fadd, fsub, fmul and fdiv. Operands outside the exponent window of FPArithWindow.h run the
+// interpreter, which sets OX and UX if the result overflows or underflows.
 void Jit64::fp_arith_double(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -219,12 +219,13 @@ void Jit64::fp_arith_double(UGeckoInstruction inst)
     RCOpArg Rarg2_guard = fpr.Use(arg2, RCMode::Read);
     RegCache::Realize(Ra_guard, Rarg2_guard);
     const bool is_div = op5 == 18;
-    // A zero or denormal dividend or divisor (zero under NI=1) is for the interpreter
-    EmitDoubleFiniteGuard(Ra_guard, is_div, cold_fixups, true);
-    if (a != arg2)
-      EmitDoubleFiniteGuard(Rarg2_guard, is_div, cold_fixups, false);
+    const JitCommon::FPArithWindow window = JitCommon::GetFPArithWindow(op5);
+    // A zero divisor is for the interpreter, as is a denormal one (zero under NI=1)
+    EmitDoubleRangeGuard(Ra_guard, true, window, cold_fixups);
+    if (a != arg2 || is_div)
+      EmitDoubleRangeGuard(Rarg2_guard, !is_div, window, cold_fixups);
   }
-  const u8* cold_entry = EmitDoubleColdFallback(inst, cold_fixups);
+  EmitDoubleColdFallback(inst, cold_fixups);
 
   {
     RCOpArg Ra = fpr.Use(a, RCMode::Read);
@@ -250,14 +251,8 @@ void Jit64::fp_arith_double(UGeckoInstruction inst)
       MULSD(XMM0, Rarg2);
       break;
     }
-
-    const std::array<OpArg, 2> zero_operands{Ra, Rarg2};
-    EmitDoubleResultGuard(cold_entry, op5 == 20 || op5 == 21,
-                          std::span(zero_operands).first(op5 == 18 ? 1 : 2));
   }
 
-  // Bind after the last jump to cold_entry: Bind can evict a dirty register, and the cold path
-  // stores the FPR state forked before it.
   RCX64Reg Rd = fpr.Bind(d, RCMode::ReadWrite);
   RegCache::Realize(Rd);
 
@@ -267,8 +262,7 @@ void Jit64::fp_arith_double(UGeckoInstruction inst)
   FinalizeDoubleResult(Rd, R(XMM0));
 }
 
-// fmadd, fmsub, fnmadd and fnmsub, checked as fp_arith_double does. A zero result is native only
-// when frA or frC is zero (it can then only be frB).
+// fmadd, fmsub, fnmadd and fnmsub, checked as fp_arith_double does.
 void Jit64::fmadd_double(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -291,13 +285,14 @@ void Jit64::fmadd_double(UGeckoInstruction inst)
     RCOpArg Rb_guard = fpr.Use(b, RCMode::Read);
     RCOpArg Rc_guard = fpr.Use(c, RCMode::Read);
     RegCache::Realize(Ra_guard, Rb_guard, Rc_guard);
-    EmitDoubleFiniteGuard(Ra_guard, false, cold_fixups, true);
+    const JitCommon::FPArithWindow window = JitCommon::GetFPArithWindow(inst.SUBOP5);
+    EmitDoubleRangeGuard(Ra_guard, true, window, cold_fixups);
     if (b != a)
-      EmitDoubleFiniteGuard(Rb_guard, false, cold_fixups, false);
+      EmitDoubleRangeGuard(Rb_guard, true, window, cold_fixups);
     if (c != a && c != b)
-      EmitDoubleFiniteGuard(Rc_guard, false, cold_fixups, false);
+      EmitDoubleRangeGuard(Rc_guard, true, window, cold_fixups);
   }
-  const u8* cold_entry = EmitDoubleColdFallback(inst, cold_fixups);
+  EmitDoubleColdFallback(inst, cold_fixups);
 
   {
     RCOpArg Ra = fpr.Use(a, RCMode::Read);
@@ -331,12 +326,8 @@ void Jit64::fmadd_double(UGeckoInstruction inst)
     // The result is rounded before the negation, which cannot change its exponent
     if (negate)
       XORPD(XMM0, MConst(psSignBits));
-
-    const std::array<OpArg, 2> zero_operands{Ra, Rc};
-    EmitDoubleResultGuard(cold_entry, false, zero_operands);
   }
 
-  // Bind after the last jump to cold_entry (see fp_arith_double)
   RCX64Reg Rd = fpr.Bind(d, RCMode::ReadWrite);
   RegCache::Realize(Rd);
   FinalizeDoubleResult(Rd, R(XMM0));

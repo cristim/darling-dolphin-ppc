@@ -1237,6 +1237,62 @@ void TestArithOverflowUnderflow()
       {"fmsub cancel RN", FMSUB, TWO_M600, TWO_600, 0, UE, 0, PLUS_ZERO, ONE},
       {"fnmadd cancel RN", FNMADD, TWO_M600, TWO_600, 0, UE, MINUS, MINUS_ZERO, MINUS | ONE},
       {"fnmsub cancel RM", FNMSUB, TWO_M600, TWO_600, 3, 0, 0, PLUS_ZERO, ONE},
+      // The JIT runs these ops natively only for operands that are zero or have an exponent field
+      // in a window per op (FPArithWindow.h): add and sub [53, 0x7FD], mul and fma [512, 1534], div
+      // [512, 1533]. Each pair of rows is just inside, and just outside, an edge of a window.
+      // add and sub, lower edge: operands with exponent field 53 sum to the smallest normal,
+      // those with field 52 to 2^-1023, which is tiny
+      {"fadd e53 UE", ADD, 0x0350000000000001, MINUS | 0x0350000000000000, 0, UE, MIN_NORMAL,
+       PLUS_NORMAL},
+      {"fadd e52 NI", ADD, 0x0340000000000001, MINUS | 0x0340000000000000, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      {"fsub e53 UE", SUB, 0x0350000000000001, 0x0350000000000000, 0, UE, MIN_NORMAL, PLUS_NORMAL},
+      {"fsub e52 NI", SUB, 0x0340000000000001, 0x0340000000000000, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      // Upper edge: the largest operands with field 0x7FD sum to DBL_MAX
+      {"fadd e7FD", ADD, 0x7FDFFFFFFFFFFFFF, 0x7FDFFFFFFFFFFFFF, 0, 0, MAX, PLUS_NORMAL},
+      {"fadd e7FE", ADD, 0x7FE0000000000000, 0x7FE0000000000000, 0, 0, INF,
+       FX | OX | XX | FI | PLUS_INF},
+      {"fsub e7FD", SUB, 0x7FDFFFFFFFFFFFFF, MINUS | 0x7FDFFFFFFFFFFFFF, 0, 0, MAX, PLUS_NORMAL},
+      {"fsub e7FE", SUB, 0x7FE0000000000000, MINUS | 0x7FE0000000000000, 0, 0, INF,
+       FX | OX | XX | FI | PLUS_INF},
+      // mul: field sums 1024 (2^-1022) and 1023 (2^-1023); 2^1022 and 2^1024
+      {"fmul e512 UE", MUL, 0x2000000000000000, 0x2000000000000000, 0, UE, MIN_NORMAL, PLUS_NORMAL},
+      {"fmul e511 NI", MUL, 0x1FF0000000000000, 0x2000000000000000, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      {"fmul e1534", MUL, 0x5FE0000000000000, 0x5FE0000000000000, 0, 0, 0x7FD0000000000000,
+       PLUS_NORMAL},
+      {"fmul e1535 RZ", MUL, TWO_512, TWO_512, 1, 0, MAX, FX | OX | XX | FI | PLUS_NORMAL},
+      // div: 2^-511 / 2^510 is 2^-1021 and passes. 2^-511 / (1.5 * 2^511) and 2^-512 / (1.5 * 2^510)
+      // are tiny: their fields differ by 1022
+      {"fdiv e512/e1533", DIV, 0x2000000000000000, 0x5FD0000000000000, 0, 0, 0x0020000000000000,
+       PLUS_NORMAL},
+      {"fdiv e512/e1534 RZ", DIV, 0x2000000000000000, 0x5FE8000000000000, 1, 0, 0x000AAAAAAAAAAAAA,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fdiv e511/e1533 RZ", DIV, 0x1FF0000000000000, 0x5FD8000000000000, 1, 0, 0x000AAAAAAAAAAAAA,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fdiv e1533/e512", DIV, 0x5FD0000000000000, 0x2000000000000000, 0, 0, 0x7FC0000000000000,
+       PLUS_NORMAL},
+      // fmadd family, as mul with a zero addend
+      {"fmadd e512 UE", FMADD, 0x2000000000000000, 0x2000000000000000, 0, UE, MIN_NORMAL,
+       PLUS_NORMAL},
+      {"fmadd e511 NI", FMADD, 0x1FF0000000000000, 0x2000000000000000, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      {"fmsub e1534", FMSUB, 0x5FE0000000000000, 0x5FE0000000000000, 0, 0, 0x7FD0000000000000,
+       PLUS_NORMAL},
+      {"fnmadd e1535 RN", FNMADD, TWO_512, TWO_512, 0, 0, MINUS | INF,
+       FX | OX | XX | FI | MINUS_INF},
+      {"fnmsub e1535 RZ", FNMSUB, TWO_512, TWO_512, 1, 0, MINUS | MAX,
+       FX | OX | XX | FI | MINUS_NORMAL},
+      // A zero operand is exact and stays native next to an operand in the window; next to one
+      // outside it (a denormal, here) it runs the interpreter
+      {"0+1", ADD, 0, ONE, 0, 0, ONE, PLUS_NORMAL},
+      {"-0*1", MUL, MINUS, ONE, 0, 0, MINUS, MINUS_ZERO},
+      {"0/1", DIV, 0, ONE, 0, 0, 0, PLUS_ZERO},
+      {"fmadd 0*1+1", FMADD, 0, ONE, 0, 0, ONE, PLUS_NORMAL, ONE},
+      {"fmadd 1*1+0", FMADD, ONE, ONE, 0, 0, ONE, PLUS_NORMAL, 0},
+      {"0+denormal UE", ADD, 0, SMALLEST_DENORMAL, 0, UE, ANY, FX | FEX | UX | PLUS_DENORMAL},
+      {"denormal*0 NI", MUL, SMALLEST_DENORMAL, 0, NI, 0, 0, PLUS_ZERO},
   };
   for (const Case& c : cases)
   {

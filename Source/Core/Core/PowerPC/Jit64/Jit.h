@@ -34,6 +34,7 @@
 #include "Core/PowerPC/Jit64Common/Jit64AsmCommon.h"
 #include "Core/PowerPC/Jit64Common/TrampolineCache.h"
 #include "Core/PowerPC/JitCommon/ConstantPropagation.h"
+#include "Core/PowerPC/JitCommon/FPArithWindow.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 
@@ -271,8 +272,8 @@ private:
   void EmitDoubleFiniteGuard(const Gen::OpArg& rx, bool nonzero,
                              Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups,
                              bool load_threshold);
-  void EmitDoubleResultGuard(const u8* cold_entry, bool operands_cancel,
-                             std::span<const Gen::OpArg> zero_operands);
+  void EmitDoubleRangeGuard(const Gen::OpArg& rx, bool zero_ok, JitCommon::FPArithWindow window,
+                            Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
   void EmitZeroResultGuard(const u8* cold_entry, bool operands_cancel,
                            std::span<const Gen::OpArg> zero_operands);
   void EmitSqrtInputGuard(const Gen::OpArg& rb,
