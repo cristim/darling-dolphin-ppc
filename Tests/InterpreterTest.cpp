@@ -921,7 +921,153 @@ void TestNonIeeeDenormalInputs()
     CHECK_EQ(((zero_by_zero_fpscr & FPSCR_VXZDZ) != 0), (ni != 0));
     CHECK_EQ(d.mmu.Read<u64>(DATA + 56), (ni ? 0x7ff8000000000000ull : std::bit_cast<u64>(-1.0)));
   }
+  Common::FPU::LoadDefaultSIMDState();
+}
 
+// fadd/fsub/fmul/fdiv raise OX on an overflow and UX on an underflow (Book I 4.4), judged on the
+// result rounded with an unbounded exponent, with tininess before rounding. A disabled overflow
+// stores +-Inf or +-DBL_MAX by the rounding mode with FR=0; a disabled underflow stores the
+// rounded result and raises UX only when it is inexact. Expected values are worked out by hand.
+// The enabled cases (OE, UE) raise the exception but do not scale the result yet, so they check
+// the flags only.
+void TestArithOverflowUnderflow()
+{
+  constexpr u32 FX = 0x80000000, FEX = 0x40000000, OX = 0x10000000, UX = 0x08000000;
+  constexpr u32 XX = 0x02000000, FR = 0x00040000, FI = 0x00020000, ZX = 0x04000000;
+  constexpr u32 PLUS_INF = 5 << 12, MINUS_INF = 9 << 12, PLUS_NORMAL = 4 << 12;
+  constexpr u32 MINUS_NORMAL = 8 << 12, PLUS_DENORMAL = 0x14 << 12, MINUS_DENORMAL = 0x18 << 12;
+  constexpr u32 PLUS_ZERO = 2 << 12, MINUS_ZERO = 0x12 << 12;
+  constexpr u32 OE = 4, UE = 2, NI = 4;
+  constexpr u64 ANY = ~u64{0};
+  constexpr u64 MAX = 0x7fefffffffffffff, MIN_NORMAL = 0x0010000000000000;
+  constexpr u64 INF = 0x7ff0000000000000, MINUS = 0x8000000000000000;
+  constexpr u64 QUARTER_ULP = 0x7c80000000000000;        // 2^969, a quarter of an ulp of DBL_MAX
+  constexpr u64 THREE_QUARTER_ULP = 0x7c98000000000000;  // 3 * 2^969
+  constexpr u64 TWO_512 = 0x5ff0000000000000, TWO_M600 = 0x1a70000000000000;
+  constexpr u64 TWO_600 = 0x6570000000000000, TWO_M450 = 0x23d0000000000000;
+  constexpr u64 ONE_LESS_2_M53 = 0x3fefffffffffffff, HALF = 0x3fe0000000000000;
+  constexpr u64 ONE = 0x3ff0000000000000;
+  constexpr u64 LARGEST_DENORMAL = 0x000fffffffffffff, SMALLEST_DENORMAL = 1;
+  enum Op
+  {
+    ADD,
+    SUB,
+    MUL,
+    DIV
+  };
+  struct Case
+  {
+    const char* name;
+    Op op;
+    u64 a;
+    u64 b;
+    u32 rn;       // FPSCR[RN], with FPSCR[NI] as bit 2
+    u32 enables;  // FPSCR[VE OE UE ZE], as the field 6 immediate
+    u64 result;
+    u32 fpscr;    // everything but RN, NI and the enable bits
+  };
+  const Case cases[] = {
+      // Overflow, by rounding mode: DBL_MAX plus 3/4 ulp is above the RN tie and above DBL_MAX
+      {"max+3/4ulp RN", ADD, MAX, THREE_QUARTER_ULP, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"max+3/4ulp RZ", ADD, MAX, THREE_QUARTER_ULP, 1, 0, MAX, PLUS_NORMAL},
+      {"max+3/4ulp RP", ADD, MAX, THREE_QUARTER_ULP, 2, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"max+3/4ulp RM", ADD, MAX, THREE_QUARTER_ULP, 3, 0, MAX, PLUS_NORMAL},
+      // Below the tie only RP overflows
+      {"max+1/4ulp RN", ADD, MAX, QUARTER_ULP, 0, 0, MAX, PLUS_NORMAL},
+      {"max+1/4ulp RP", ADD, MAX, QUARTER_ULP, 2, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      // x >= 2^1024: DBL_MAX for the modes that round toward zero
+      {"max+max RN", ADD, MAX, MAX, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"max+max RZ", ADD, MAX, MAX, 1, 0, MAX, FX | OX | XX | FI | PLUS_NORMAL},
+      {"max+max RP", ADD, MAX, MAX, 2, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"max+max RM", ADD, MAX, MAX, 3, 0, MAX, FX | OX | XX | FI | PLUS_NORMAL},
+      {"-max-max RN", SUB, MINUS | MAX, MAX, 0, 0, MINUS | INF, FX | OX | XX | FI | MINUS_INF},
+      {"-max-max RZ", SUB, MINUS | MAX, MAX, 1, 0, MINUS | MAX, FX | OX | XX | FI | MINUS_NORMAL},
+      {"-max-max RP", SUB, MINUS | MAX, MAX, 2, 0, MINUS | MAX, FX | OX | XX | FI | MINUS_NORMAL},
+      {"-max-max RM", SUB, MINUS | MAX, MAX, 3, 0, MINUS | INF, FX | OX | XX | FI | MINUS_INF},
+      {"2^512*2^512 RN", MUL, TWO_512, TWO_512, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"max/0.5 RZ", DIV, MAX, HALF, 1, 0, MAX, FX | OX | XX | FI | PLUS_NORMAL},
+      {"max/0.5 RP", DIV, MAX, HALF, 2, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"max+max OE", ADD, MAX, MAX, 0, OE, ANY, FX | FEX | OX | PLUS_INF},
+      // Infinity from a finite operand over zero is a divide by zero, not an overflow
+      {"1/0", DIV, ONE, 0, 0, 0, INF, FX | ZX | PLUS_INF},
+      // Underflow, by rounding mode: 2^-1200 is below half the smallest denormal
+      {"2^-1200 RN", MUL, TWO_M600, TWO_M600, 0, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"2^-1200 RZ", MUL, TWO_M600, TWO_M600, 1, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"2^-1200 RP", MUL, TWO_M600, TWO_M600, 2, 0, SMALLEST_DENORMAL,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL},
+      {"2^-1200 RM", MUL, TWO_M600, TWO_M600, 3, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"-2^-1200 RN", MUL, MINUS | TWO_M600, TWO_M600, 0, 0, MINUS, FX | UX | XX | FI | MINUS_ZERO},
+      {"-2^-1200 RM", MUL, MINUS | TWO_M600, TWO_M600, 3, 0, MINUS | SMALLEST_DENORMAL,
+       FX | UX | XX | FI | FR | MINUS_DENORMAL},
+      {"2^-600/2^600 RP", DIV, TWO_M600, TWO_600, 2, 0, SMALLEST_DENORMAL,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL},
+      {"2^-1200 UE", MUL, TWO_M600, TWO_M600, 0, UE, ANY, FX | FEX | UX | XX | FI | PLUS_ZERO},
+      // Exact tiny results: no UX with UE=0, UX and no XX with UE=1
+      {"2^-1050 exact", MUL, TWO_M600, TWO_M450, 0, 0, 0x0000000001000000, PLUS_DENORMAL},
+      {"min-2^-1074 exact", ADD, MIN_NORMAL, MINUS | SMALLEST_DENORMAL, 0, 0, LARGEST_DENORMAL,
+       PLUS_DENORMAL},
+      {"min-2^-1074 UE", ADD, MIN_NORMAL, MINUS | SMALLEST_DENORMAL, 0, UE, ANY,
+       FX | FEX | UX | PLUS_DENORMAL},
+      // x - x is an exact zero, not tiny
+      {"x-x UE", SUB, MIN_NORMAL, MIN_NORMAL, 0, UE, 0, PLUS_ZERO},
+      // (1 - 2^-53) * 2^-1022 is a tie below the smallest normal that RN and RP round up to it.
+      // The host reports no underflow there (x86 judges tininess after rounding), so this is also
+      // the canary for the guest and toward-zero runs being reordered or merged.
+      {"round up to min RN", MUL, ONE_LESS_2_M53, MIN_NORMAL, 0, 0, MIN_NORMAL,
+       FX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"round up to min RZ", MUL, ONE_LESS_2_M53, MIN_NORMAL, 1, 0, LARGEST_DENORMAL,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"round up to min RP", MUL, ONE_LESS_2_M53, MIN_NORMAL, 2, 0, MIN_NORMAL,
+       FX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"round up to min RM", MUL, ONE_LESS_2_M53, MIN_NORMAL, 3, 0, LARGEST_DENORMAL,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"round up to min UE", MUL, ONE_LESS_2_M53, MIN_NORMAL, 0, UE, MIN_NORMAL,
+       FX | FEX | UX | XX | FI | FR | PLUS_NORMAL},
+      // NI=1: a denormal result is flushed, which loses accuracy; a denormal operand is zero
+      {"2^-1050 NI", MUL, TWO_M600, TWO_M450, NI, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"min+2^-1074 NI", ADD, MIN_NORMAL, SMALLEST_DENORMAL, NI, 0, MIN_NORMAL, PLUS_NORMAL},
+      {"2^-1074+2^-1074 NI", ADD, SMALLEST_DENORMAL, SMALLEST_DENORMAL, NI, 0, 0, PLUS_ZERO},
+      // NI: a sum that is an exact denormal is flushed, which loses accuracy
+      {"1.5min-min NI", SUB, 0x0018000000000000, MIN_NORMAL, NI, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"1.5min-min", SUB, 0x0018000000000000, MIN_NORMAL, 0, 0, 0x0008000000000000, PLUS_DENORMAL},
+      // NI: tiny before rounding is flushed even when it rounds up to the smallest normal
+      {"round up to min NI", MUL, ONE_LESS_2_M53, MIN_NORMAL, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      // NI: a denormal operand is zero, so this product is an exact zero and not tiny
+      {"denormal*1 NI UE", MUL, SMALLEST_DENORMAL, ONE, NI, UE, 0, PLUS_ZERO},
+      // NI: a denormal divisor is zero
+      {"1/denormal NI", DIV, ONE, SMALLEST_DENORMAL, NI, 0, INF, FX | ZX | PLUS_INF},
+  };
+  for (const Case& c : cases)
+  {
+    Machine m;
+    m.mmu.Write<u64>(c.a, DATA);
+    m.mmu.Write<u64>(c.b, DATA + 8);
+    u32 op;
+    switch (c.op)
+    {
+    case ADD:
+      op = fadd(2, 1, 3);
+      break;
+    case SUB:
+      op = fsub(2, 1, 3);
+      break;
+    case MUL:
+      op = fmul(2, 1, 3);
+      break;
+    default:
+      op = fdiv(2, 1, 3);
+      break;
+    }
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(3, 8, 4), mtfsfi(6, c.enables), mtfsfi(7, c.rn), op,
+           mffs(4), stfd(2, 16, 4), stfd(4, 24, 4)});
+    const int failures = s_failures;
+    if (c.result != ANY)
+      CHECK_EQ(m.mmu.Read<u64>(DATA + 16), c.result);
+    CHECK_EQ(u32(m.mmu.Read<u64>(DATA + 24)) & ~0xffu, c.fpscr);
+    if (s_failures != failures)
+      std::printf("arith case \"%s\"\n", c.name);
+  }
   Common::FPU::LoadDefaultSIMDState();
 }
 
@@ -4054,6 +4200,7 @@ int main()
       {"RoundingModes", TestRoundingModes},
       {"FrspOverflowUnderflow", TestFrspOverflowUnderflow},
       {"NonIeeeDenormalInputs", TestNonIeeeDenormalInputs},
+      {"ArithOverflowUnderflow", TestArithOverflowUnderflow},
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
       {"DsiInBlock", TestDsiInBlock},

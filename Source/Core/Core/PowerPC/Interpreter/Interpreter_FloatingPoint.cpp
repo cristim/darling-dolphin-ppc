@@ -428,11 +428,13 @@ void Interpreter::fmulx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const double result = ForceDouble(ppc_state.fpscr, product.value);
-
-    ppc_state.ps[inst.FD].SetPS0(result);
     ppc_state.fpscr.FI = 0;  // are these flags important?
     ppc_state.fpscr.FR = 0;
+    const double result =
+        CheckOverUnderflow(ppc_state, ArithOp::Mul, a.PS0AsDouble(), c.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, product.value));
+
+    ppc_state.ps[inst.FD].SetPS0(result);
     ppc_state.UpdateFPRFDouble(result);
   }
 
@@ -517,7 +519,9 @@ void Interpreter::faddx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || sum.HasNoInvalidExceptions())
   {
-    const double result = ForceDouble(ppc_state.fpscr, sum.value);
+    const double result =
+        CheckOverUnderflow(ppc_state, ArithOp::Add, a.PS0AsDouble(), b.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, sum.value));
     ppc_state.ps[inst.FD].SetPS0(result);
     ppc_state.UpdateFPRFDouble(result);
   }
@@ -556,7 +560,9 @@ void Interpreter::fdivx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (not_divide_by_zero && not_invalid)
   {
-    const double result = ForceDouble(ppc_state.fpscr, quotient.value);
+    const double result =
+        CheckOverUnderflow(ppc_state, ArithOp::Div, a.PS0AsDouble(), b.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, quotient.value));
     ppc_state.ps[inst.FD].SetPS0(result);
     ppc_state.UpdateFPRFDouble(result);
   }
@@ -851,7 +857,9 @@ void Interpreter::fsubx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || difference.HasNoInvalidExceptions())
   {
-    const double result = ForceDouble(ppc_state.fpscr, difference.value);
+    const double result =
+        CheckOverUnderflow(ppc_state, ArithOp::Sub, a.PS0AsDouble(), b.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, difference.value));
     ppc_state.ps[inst.FD].SetPS0(result);
     ppc_state.UpdateFPRFDouble(result);
   }
