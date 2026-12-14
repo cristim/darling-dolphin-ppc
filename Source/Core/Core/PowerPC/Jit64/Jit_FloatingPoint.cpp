@@ -28,7 +28,6 @@ alignas(16) static const u64 psSignBits2[2] = {0x8000000000000000ULL, 0x80000000
 alignas(16) static const u32 psSingleSignBit[4] = {0x80000000, 0, 0, 0};
 alignas(16) static const u64 psAbsMask[2] = {0x7FFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
 alignas(16) static const u64 psAbsMask2[2] = {0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL};
-alignas(16) static const u64 psGeneratedQNaN[2] = {0x7FF8000000000000ULL, 0x7FF8000000000000ULL};
 
 // We can avoid calculating FPRF if it's not needed; every float operation resets it, so
 // if it's going to be clobbered in a future instruction before being read, we can just
@@ -62,172 +61,12 @@ void Jit64::SetFPRFIfNeeded(const OpArg& input, bool single)
     SetJumpTarget(*skip);
 }
 
-void Jit64::FinalizeSingleResult(X64Reg output, const OpArg& input, bool packed, bool duplicate)
-{
-  // Most games don't need these. Zelda requires it though - some platforms get stuck without them.
-  if (jo.accurateSinglePrecision)
-  {
-    if (packed)
-    {
-      CVTPD2PS(output, input);
-      SetFPRFIfNeeded(R(output), true);
-      CVTPS2PD(output, R(output));
-    }
-    else
-    {
-      CVTSD2SS(output, input);
-      SetFPRFIfNeeded(R(output), true);
-      CVTSS2SD(output, R(output));
-      if (duplicate)
-        MOVDDUP(output, R(output));
-    }
-  }
-  else
-  {
-    if (!input.IsSimpleReg(output))
-    {
-      if (duplicate)
-        MOVDDUP(output, input);
-      else
-        MOVAPD(output, input);
-    }
-
-    SetFPRFIfNeeded(input, false);
-  }
-}
-
 void Jit64::FinalizeDoubleResult(X64Reg output, const OpArg& input)
 {
   if (!input.IsSimpleReg(output))
     MOVSD(output, input);
 
   SetFPRFIfNeeded(input, false);
-}
-
-FixupBranch Jit64::HandleNaNs(UGeckoInstruction inst, X64Reg xmm, X64Reg clobber,
-                              std::optional<OpArg> Ra, std::optional<OpArg> Rb,
-                              std::optional<OpArg> Rc)
-{
-  //                      | PowerPC  | x86
-  // ---------------------+----------+---------
-  // input NaN precedence | 1*3 + 2  | 1*2 + 3
-  // generated QNaN       | positive | negative
-  //
-  // Dragon Ball: Revenge of King Piccolo requires generated NaNs
-  // to be positive, so we'll have to handle them manually.
-
-  if (inst.OPCD != 4)
-  {
-    // not paired-single
-
-    UCOMISD(xmm, R(xmm));
-    FixupBranch handle_nan = J_CC(CC_P, Jump::Near);
-    SwitchToFarCode();
-    SetJumpTarget(handle_nan);
-
-    // If any inputs are NaNs, pick the first NaN of them
-    Common::SmallVector<FixupBranch, 3> fixups;
-    const auto check_input = [&](const OpArg& Rx) {
-      MOVDDUP(xmm, Rx);
-      UCOMISD(xmm, R(xmm));
-      fixups.push_back(J_CC(CC_P));
-    };
-    if (Ra)
-      check_input(*Ra);
-    if (Rb && Ra != Rb)
-      check_input(*Rb);
-    if (Rc && Ra != Rc && Rb != Rc)
-      check_input(*Rc);
-
-    // Otherwise, pick the PPC default NaN (will be finished below)
-    XORPD(xmm, R(xmm));
-
-    // Turn SNaNs into QNaNs (or finish writing the PPC default NaN)
-    for (FixupBranch fixup : fixups)
-      SetJumpTarget(fixup);
-    ORPD(xmm, MConst(psGeneratedQNaN));
-
-    FixupBranch done = J(Jump::Near);
-    SwitchToNearCode();
-    return done;
-  }
-  else
-  {
-    // paired-single
-
-    ASSERT(xmm != clobber);
-
-    if (cpu_info.bSSE4_1)
-    {
-      avx_op(&XEmitter::VCMPPD, &XEmitter::CMPPD, clobber, R(xmm), R(xmm), CMP_UNORD);
-      PTEST(clobber, R(clobber));
-      FixupBranch handle_nan = J_CC(CC_NZ, Jump::Near);
-      SwitchToFarCode();
-      SetJumpTarget(handle_nan);
-
-      // Replace NaNs with PPC default NaN
-      ASSERT_MSG(DYNA_REC, clobber == XMM0, "BLENDVPD implicitly uses XMM0");
-      BLENDVPD(xmm, MConst(psGeneratedQNaN));
-
-      // If any inputs are NaNs, use those instead
-      const auto check_input = [&](const OpArg& Rx) {
-        avx_op(&XEmitter::VCMPPD, &XEmitter::CMPPD, clobber, Rx, Rx, CMP_UNORD);
-        BLENDVPD(xmm, Rx);
-      };
-      if (Rc)
-        check_input(*Rc);
-      if (Rb && Rb != Rc)
-        check_input(*Rb);
-      if (Ra && Ra != Rb && Ra != Rc)
-        check_input(*Ra);
-    }
-    else
-    {
-      // SSE2 fallback
-
-      RCX64Reg tmp = fpr.Scratch();
-      RegCache::Realize(tmp);
-      MOVAPD(clobber, R(xmm));
-      CMPPD(clobber, R(clobber), CMP_UNORD);
-      MOVMSKPD(RSCRATCH, R(clobber));
-      TEST(32, R(RSCRATCH), R(RSCRATCH));
-      FixupBranch handle_nan = J_CC(CC_NZ, Jump::Near);
-      SwitchToFarCode();
-      SetJumpTarget(handle_nan);
-
-      // Replace NaNs with PPC default NaN
-      MOVAPD(tmp, R(clobber));
-      ANDNPD(clobber, R(xmm));
-      ANDPD(tmp, MConst(psGeneratedQNaN));
-      ORPD(tmp, R(clobber));
-      MOVAPD(xmm, tmp);
-
-      // If any inputs are NaNs, use those instead
-      const auto check_input = [&](const OpArg& Rx) {
-        MOVAPD(clobber, Rx);
-        CMPPD(clobber, R(clobber), CMP_ORD);
-        MOVAPD(tmp, R(clobber));
-        ANDNPD(clobber, Rx);
-        ANDPD(xmm, tmp);
-        ORPD(xmm, R(clobber));
-      };
-      if (Rc)
-        check_input(*Rc);
-      if (Rb && Rb != Rc)
-        check_input(*Rb);
-      if (Ra && Ra != Rb && Ra != Rc)
-        check_input(*Ra);
-    }
-
-    // Turn SNaNs into QNaNs
-    avx_op(&XEmitter::VCMPPD, &XEmitter::CMPPD, clobber, R(xmm), R(xmm), CMP_UNORD);
-    ANDPD(clobber, MConst(psGeneratedQNaN));
-    ORPD(xmm, R(clobber));
-
-    FixupBranch done = J(Jump::Near);
-    SwitchToNearCode();
-    return done;
-  }
 }
 
 void Jit64::EmitDoubleFiniteGuard(const OpArg& rx, bool nonzero,
