@@ -233,7 +233,6 @@ public:
   void stfXXX(UGeckoInstruction inst);
   void stfiwx(UGeckoInstruction inst);
 
-  void fmaddXX(UGeckoInstruction inst);
   void fmadd_double(UGeckoInstruction inst);
   void fsign(UGeckoInstruction inst);
   void fselx(UGeckoInstruction inst);
