@@ -123,6 +123,8 @@ enum class ArithOp
   Sub,
   Mul,
   Div,
+  Madd,  // a * b + addend, with one rounding
+  Msub,  // a * b - addend
 };
 
 // The magnitude as an integer, for comparing without the host's FZ: under NI=1, aarch64 compares a
@@ -136,10 +138,11 @@ constexpr u64 kMinNormal = u64{1} << Common::DOUBLE_FRAC_WIDTH;
 
 // The host op on operands and a result that the compiler cannot see through: the tree has no
 // FENV_ACCESS, so a plain expression could be folded or moved across the rounding mode changes.
-inline double RunArithOp(ArithOp op, double a, double b)
+inline double RunArithOp(ArithOp op, double a, double b, double addend)
 {
   volatile double x = a;
   volatile double y = b;
+  volatile double z = addend;
   volatile double r;
   switch (op)
   {
@@ -155,6 +158,12 @@ inline double RunArithOp(ArithOp op, double a, double b)
   case ArithOp::Div:
     r = x / y;
     break;
+  case ArithOp::Madd:
+    r = std::fma(x, y, z);
+    break;
+  case ArithOp::Msub:
+    r = std::fma(x, y, -z);
+    break;
   }
   return r;
 }
@@ -169,11 +178,13 @@ inline double RunArithOp(ArithOp op, double a, double b)
 // the exception is raised but the stored result is not scaled by 2^-1536 or 2^1536 yet; that needs
 // exact per-op rules and is not done.
 //
-// `d` is the host result. Returns the value to store.
+// `d` is the host result. Returns the value to store. For fmadd and fmsub the result is the one
+// before the negation that fnmadd and fnmsub apply, which is done after rounding.
 [[gnu::cold]] [[gnu::noinline]] inline double ResolveOverUnderflow(
-    PowerPC::PowerPCState& ppc_state, ArithOp op, double a, double b, double d)
+    PowerPC::PowerPCState& ppc_state, ArithOp op, double a, double b, double d,
+    double addend = 0.0)
 {
-  if (!std::isfinite(a) || !std::isfinite(b) || std::isnan(d))
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(addend) || std::isnan(d))
     return d;
 
   const UReg_FPSCR fpscr = ppc_state.fpscr;
@@ -186,6 +197,7 @@ inline double RunArithOp(ArithOp op, double a, double b)
   {
     a = flush_denormal(a);
     b = flush_denormal(b);
+    addend = flush_denormal(addend);
   }
 
   // The saved state is local: guest threads run their own interpreters at once. The environment
@@ -194,11 +206,11 @@ inline double RunArithOp(ArithOp op, double a, double b)
   std::fegetenv(&host_env);
   Common::FPU::SetSIMDMode(static_cast<Common::FPU::RoundMode>(fpscr.RN), false);
   std::feclearexcept(FE_ALL_EXCEPT);
-  const double guest = RunArithOp(op, a, b);
+  const double guest = RunArithOp(op, a, b, addend);
   const int guest_flags = std::fetestexcept(FE_ALL_EXCEPT);
   Common::FPU::SetSIMDMode(Common::FPU::ROUND_CHOP, false);
   std::feclearexcept(FE_ALL_EXCEPT);
-  const double chopped = RunArithOp(op, a, b);
+  const double chopped = RunArithOp(op, a, b, addend);
   const int chopped_flags = std::fetestexcept(FE_ALL_EXCEPT);
   std::fesetenv(&host_env);
 
@@ -240,20 +252,22 @@ inline double RunArithOp(ArithOp op, double a, double b)
   return result;
 }
 
-// The result of fadd/fsub/fmul/fdiv that can be an overflow or underflow, and so goes to the
-// resolver: a result with an exponent field of 0 (tiny; a zero only when it is not exact: from a mul
-// or div of non-zero operands, or an add or sub of different magnitudes, which only NI flushing
-// makes zero), 1 (can round up from tiny), 0x7FE (DBL_MAX, an overflow toward zero) or 0x7FF.
+// The result of fadd/fsub/fmul/fdiv/fmadd/fmsub that can be an overflow or underflow, and so goes
+// to the resolver: a result with an exponent field of 0 (tiny; a zero only when it is not exact:
+// from a mul or div of non-zero operands, an add or sub of different magnitudes, which only NI
+// flushing makes zero, or an fma whose product operands are non-zero, which includes an exact
+// cancellation that the resolver finds is not tiny), 1 (can round up from tiny), 0x7FE (DBL_MAX,
+// an overflow toward zero) or 0x7FF.
 inline double CheckOverUnderflow(PowerPC::PowerPCState& ppc_state, ArithOp op, double a, double b,
-                                 double d)
+                                 double d, double addend = 0.0)
 {
   const u64 magnitude = std::bit_cast<u64>(d) & ~Common::DOUBLE_SIGN;
   const u64 exponent = magnitude >> Common::DOUBLE_FRAC_WIDTH;
-  const bool zero_underflows = (op == ArithOp::Mul || op == ArithOp::Div) ?
+  const bool zero_underflows = (op != ArithOp::Add && op != ArithOp::Sub) ?
                                    Magnitude(a) != 0 && Magnitude(b) != 0 :
                                    Magnitude(a) != Magnitude(b);
   if (exponent < 2 ? (magnitude != 0 || zero_underflows) : exponent >= 0x7fe)
-    return ResolveOverUnderflow(ppc_state, op, a, b, d);
+    return ResolveOverUnderflow(ppc_state, op, a, b, d, addend);
   return d;
 }
 

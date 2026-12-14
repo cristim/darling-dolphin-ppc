@@ -62,6 +62,22 @@ constexpr u32 fadd(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (
 constexpr u32 fsub(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (20 << 1); }
 constexpr u32 fmul(u32 fd, u32 fa, u32 fc) { return (63u << 26) | (fd << 21) | (fa << 16) | (fc << 6) | (25 << 1); }
 constexpr u32 fdiv(u32 fd, u32 fa, u32 fb) { return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (18 << 1); }
+constexpr u32 fmsub(u32 fd, u32 fa, u32 fc, u32 fb)
+{
+  return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (28 << 1);
+}
+constexpr u32 fmadd(u32 fd, u32 fa, u32 fc, u32 fb)
+{
+  return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (29 << 1);
+}
+constexpr u32 fnmsub(u32 fd, u32 fa, u32 fc, u32 fb)
+{
+  return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (30 << 1);
+}
+constexpr u32 fnmadd(u32 fd, u32 fa, u32 fc, u32 fb)
+{
+  return (63u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (31 << 1);
+}
 constexpr u32 fadds(u32 fd, u32 fa, u32 fb) { return (59u << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (21 << 1); }
 constexpr u32 fmuls(u32 fd, u32 fa, u32 fc) { return (59u << 26) | (fd << 21) | (fa << 16) | (fc << 6) | (25 << 1); }
 constexpr u32 fmadds(u32 fd, u32 fa, u32 fc, u32 fb)

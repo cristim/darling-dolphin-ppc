@@ -476,7 +476,9 @@ void Interpreter::fmaddx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const double result = ForceDouble(ppc_state.fpscr, product.value);
+    const double result =
+        CheckOverUnderflow(ppc_state, ArithOp::Madd, a.PS0AsDouble(), c.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, product.value), b.PS0AsDouble());
     ppc_state.ps[inst.FD].SetPS0(result);
     ppc_state.UpdateFPRFDouble(result);
   }
@@ -725,7 +727,9 @@ void Interpreter::fmsubx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const double result = ForceDouble(ppc_state.fpscr, product.value);
+    const double result =
+        CheckOverUnderflow(ppc_state, ArithOp::Msub, a.PS0AsDouble(), c.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, product.value), b.PS0AsDouble());
     ppc_state.ps[inst.FD].SetPS0(result);
     ppc_state.UpdateFPRFDouble(result);
   }
@@ -767,7 +771,9 @@ void Interpreter::fnmaddx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const double tmp = ForceDouble(ppc_state.fpscr, product.value);
+    const double tmp =
+        CheckOverUnderflow(ppc_state, ArithOp::Madd, a.PS0AsDouble(), c.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, product.value), b.PS0AsDouble());
     const double result = std::isnan(tmp) ? tmp : -tmp;
 
     ppc_state.ps[inst.FD].SetPS0(result);
@@ -813,7 +819,9 @@ void Interpreter::fnmsubx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const double tmp = ForceDouble(ppc_state.fpscr, product.value);
+    const double tmp =
+        CheckOverUnderflow(ppc_state, ArithOp::Msub, a.PS0AsDouble(), c.PS0AsDouble(),
+                           ForceDouble(ppc_state.fpscr, product.value), b.PS0AsDouble());
     const double result = std::isnan(tmp) ? tmp : -tmp;
 
     ppc_state.ps[inst.FD].SetPS0(result);
