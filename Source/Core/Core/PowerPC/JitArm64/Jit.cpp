@@ -103,9 +103,11 @@ void JitArm64::SetOptimizationEnabled(bool enabled)
 
 bool JitArm64::HandleFault(uintptr_t access_address, SContext* ctx)
 {
-  // Only a fastmem access in a block of this JIT, at a guest address, is backpatched here
+  // Only a fastmem access in a block of this JIT, at a guest address or straddling the top into the
+  // guard page after it, is backpatched here
   const uintptr_t base = m_mmu.GetBase();
-  if (access_address < base || access_address - base > UINT32_MAX)
+  if (access_address < base ||
+      access_address - base >= (uintptr_t(1) << 32) + PowerPC::MMU::MAX_ACCESS)
     return false;
   return HandleFastmemFault(ctx);
 }

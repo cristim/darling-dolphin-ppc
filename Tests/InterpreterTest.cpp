@@ -1350,7 +1350,7 @@ public:
     ctx.CTX_PC = reinterpret_cast<u64>(jit->GetCodePtr() - 16);
     const uintptr_t base = mmu->GetBase();
     below = jit->HandleFault(base - 1, &ctx);
-    above = jit->HandleFault(base + (uintptr_t(1) << 32), &ctx);
+    above = jit->HandleFault(base + (uintptr_t(1) << 32) + PowerPC::MMU::MAX_ACCESS, &ctx);
     return 0;
   }
 

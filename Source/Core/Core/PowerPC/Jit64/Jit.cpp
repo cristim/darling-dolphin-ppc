@@ -110,9 +110,11 @@ Jit64::~Jit64() = default;
 
 bool Jit64::HandleFault(uintptr_t access_address, SContext* ctx)
 {
-  // The guest's accesses are within its 4 GiB; a fault anywhere else is the host's
+  // The guest's accesses are within its 4 GiB, or straddle its top into the guard page after it; a
+  // fault anywhere else is the host's
   const uintptr_t memory_base = m_mmu.GetBase();
-  if (access_address < memory_base || access_address - memory_base > UINT32_MAX)
+  if (access_address < memory_base ||
+      access_address - memory_base >= (uintptr_t(1) << 32) + PowerPC::MMU::MAX_ACCESS)
     return false;
 
   if (HandleFastmemFault(ctx))

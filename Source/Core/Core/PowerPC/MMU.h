@@ -31,6 +31,10 @@ struct TryReadInstResult
 class MMU
 {
 public:
+  // The widest guest access, in bytes (lfd, stfd). A fault at base + 2^32 + n, n < MAX_ACCESS, is a
+  // straddling access's: the JIT's fastmem filters accept it and the slow path wraps it.
+  static constexpr uintptr_t MAX_ACCESS = 8;
+
   // `ppc_state` is the state of the thread that uses this view: the accesses of the JIT's slow path
   // raise a DSI in it when the host faults.
   MMU(uintptr_t base, PowerPCState& ppc_state) : m_base(base), m_ppc_state(ppc_state) {}
@@ -43,6 +47,9 @@ public:
   PowerPCState& GetPPCState() const { return m_ppc_state; }
   u8* HostAddress(u32 address) const { return reinterpret_cast<u8*>(m_base + address); }
 
+  // The caller keeps at least one host page after base + 2^32 inaccessible (PROT_NONE), so that the
+  // JIT's inlined [base + ea] access to a straddling address faults and falls back to this wrap
+  // instead of reading or writing host memory. The interpreter and the cached core do not need it.
   // An access that ends past 4 GiB wraps to address 0, byte by byte, as the address arithmetic does
   // (upstream Dolphin's software path does the same). A store that wraps onto an inaccessible
   // address 0 writes the top bytes and then raises the DSI, with DAR = 0.
