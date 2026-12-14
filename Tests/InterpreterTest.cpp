@@ -948,6 +948,17 @@ void TestArithOverflowUnderflow()
   constexpr u64 ONE_LESS_2_M53 = 0x3fefffffffffffff, HALF = 0x3fe0000000000000;
   constexpr u64 ONE = 0x3ff0000000000000, TWO = 0x4000000000000000;
   constexpr u64 LARGEST_DENORMAL = 0x000fffffffffffff, SMALLEST_DENORMAL = 1;
+  // Single precision, as the doubles that a single register holds
+  constexpr u64 FLT_MAX_BITS = 0x47efffffe0000000, TWO_103 = 0x4660000000000000;
+  constexpr u64 TWO_100 = 0x4630000000000000, TWO_M100 = 0x39b0000000000000;
+  constexpr u64 TWO_M126 = 0x3810000000000000, TWO_M149 = 0x36a0000000000000;
+  constexpr u64 TWO_M180 = 0x34b0000000000000, TWO_M140 = 0x3730000000000000;
+  constexpr u64 TWO_M140_UP = 0x3730080000000000;       // 2^-140 + 2^-149
+  constexpr u64 TWO_M40_PLUS = 0x3d70000020000000;      // 2^-40 * (1 + 2^-23)
+  constexpr u64 ONE_LESS_2_M24 = 0x3fefffffe0000000;    // 1 - 2^-24
+  constexpr u64 LARGEST_SINGLE_DENORMAL = 0x380fffffc0000000;  // 2^-126 - 2^-149
+  constexpr u64 A_18631 = 0x40d231c000000000;  // 18631
+  constexpr u64 C_1801_2_103 = 0x470c240000000000;  // 1801 * 2^103
   enum Op
   {
     ADD,
@@ -955,6 +966,13 @@ void TestArithOverflowUnderflow()
     MUL,
     DIV,
     DIVS,
+    ADDS,
+    SUBS,
+    MULS,
+    FMADDS,
+    FMSUBS,
+    FNMADDS,
+    FNMSUBS,
     FMADD,   // a * b + addend
     FMSUB,   // a * b - addend
     FNMADD,  // -(a * b + addend)
@@ -1049,6 +1067,118 @@ void TestArithOverflowUnderflow()
       // NI: a denormal dividend is zero when the divisor is normal too
       {"denormal/min NI", DIV, LARGEST_DENORMAL, MIN_NORMAL, NI, 0, 0, PLUS_ZERO},
       {"denormal/min NI single", DIVS, LARGEST_DENORMAL, MIN_NORMAL, NI, 0, 0, PLUS_ZERO},
+      // Single precision. Overflow is judged on the result rounded to 24 bits with an unbounded
+      // exponent: FLT_MAX + 2^103 is half an ulp above FLT_MAX, a tie that RN rounds up to 2^128,
+      // while RZ and RM round it down to FLT_MAX without overflow
+      {"fadds max+tie RN", ADDS, FLT_MAX_BITS, TWO_103, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"fadds max+tie RZ", ADDS, FLT_MAX_BITS, TWO_103, 1, 0, FLT_MAX_BITS, PLUS_NORMAL},
+      {"fadds max+tie RP", ADDS, FLT_MAX_BITS, TWO_103, 2, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"fadds max+tie RM", ADDS, FLT_MAX_BITS, TWO_103, 3, 0, FLT_MAX_BITS, PLUS_NORMAL},
+      // 2 * FLT_MAX is above 2^128: RZ and RM clamp to FLT_MAX, with OX
+      {"fadds 2max RN", ADDS, FLT_MAX_BITS, FLT_MAX_BITS, 0, 0, INF,
+       FX | OX | XX | FI | PLUS_INF},
+      {"fadds 2max RZ", ADDS, FLT_MAX_BITS, FLT_MAX_BITS, 1, 0, FLT_MAX_BITS,
+       FX | OX | XX | FI | PLUS_NORMAL},
+      {"fadds 2max RM", ADDS, FLT_MAX_BITS, FLT_MAX_BITS, 3, 0, FLT_MAX_BITS,
+       FX | OX | XX | FI | PLUS_NORMAL},
+      {"fsubs -2max RP", SUBS, MINUS | FLT_MAX_BITS, FLT_MAX_BITS, 2, 0, MINUS | FLT_MAX_BITS,
+       FX | OX | XX | FI | MINUS_NORMAL},
+      {"fsubs -2max RM", SUBS, MINUS | FLT_MAX_BITS, FLT_MAX_BITS, 3, 0, MINUS | INF,
+       FX | OX | XX | FI | MINUS_INF},
+      {"fmuls 2^200 RN", MULS, TWO_100, TWO_100, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"fmuls 2^200 RZ", MULS, TWO_100, TWO_100, 1, 0, FLT_MAX_BITS, FX | OX | XX | FI | PLUS_NORMAL},
+      {"fdivs 2^200 RP", DIVS, TWO_100, TWO_M100, 2, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"fdivs 2^200 RZ", DIVS, TWO_100, TWO_M100, 1, 0, FLT_MAX_BITS, FX | OX | XX | FI | PLUS_NORMAL},
+      {"fmuls 2^200 OE", MULS, TWO_100, TWO_100, 0, OE, ANY, FX | FEX | OX | PLUS_INF},
+      {"fmadds 2max RN", FMADDS, FLT_MAX_BITS, TWO, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
+      {"fmadds 2max RZ", FMADDS, FLT_MAX_BITS, TWO, 1, 0, FLT_MAX_BITS,
+       FX | OX | XX | FI | PLUS_NORMAL},
+      {"fmsubs 2max RM", FMSUBS, FLT_MAX_BITS, TWO, 3, 0, FLT_MAX_BITS,
+       FX | OX | XX | FI | PLUS_NORMAL},
+      {"fnmadds 2max RN", FNMADDS, FLT_MAX_BITS, TWO, 0, 0, MINUS | INF,
+       FX | OX | XX | FI | MINUS_INF},
+      {"fnmadds 2max RM", FNMADDS, FLT_MAX_BITS, TWO, 3, 0, MINUS | FLT_MAX_BITS,
+       FX | OX | XX | FI | MINUS_NORMAL},
+      {"fnmsubs 2max RZ", FNMSUBS, FLT_MAX_BITS, TWO, 1, 0, MINUS | FLT_MAX_BITS,
+       FX | OX | XX | FI | MINUS_NORMAL},
+      // 18631 * 1801 * 2^103 = FLT_MAX + 2^103, a tie to 2^128; minus 1 it is just below the tie, so
+      // the single result is FLT_MAX with no overflow (the double fma alone rounds to the tie)
+      {"fmadds below tie RN", FMADDS, A_18631, C_1801_2_103, 0, 0, FLT_MAX_BITS,
+       FI | PLUS_NORMAL, MINUS | ONE},
+      // fnmadds does not set FI on the ordinary path (known quirk), so none is expected here
+      {"fnmadds below tie RN", FNMADDS, A_18631, C_1801_2_103, 0, 0, MINUS | FLT_MAX_BITS,
+       MINUS_NORMAL, MINUS | ONE},
+      // Underflow: 2^-200 is below half the smallest single denormal, 2^-150
+      {"fmuls 2^-200 RN", MULS, TWO_M100, TWO_M100, 0, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"fmuls 2^-200 RZ", MULS, TWO_M100, TWO_M100, 1, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"fmuls 2^-200 RP", MULS, TWO_M100, TWO_M100, 2, 0, TWO_M149,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL},
+      {"fmuls 2^-200 RM", MULS, TWO_M100, TWO_M100, 3, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"fmuls 2^-200 UE", MULS, TWO_M100, TWO_M100, 0, UE, ANY, FX | FEX | UX | XX | FI | PLUS_ZERO},
+      {"fdivs 2^-200 RP", DIVS, TWO_M100, TWO_100, 2, 0, TWO_M149,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL},
+      {"fmadds 2^-200 RN", FMADDS, TWO_M100, TWO_M100, 0, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"fmsubs 2^-200 RP", FMSUBS, TWO_M100, TWO_M100, 2, 0, TWO_M149,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL},
+      {"fnmadds 2^-200 RN", FNMADDS, TWO_M100, TWO_M100, 0, 0, MINUS,
+       FX | UX | XX | FI | MINUS_ZERO},
+      {"fnmsubs 2^-200 RP", FNMSUBS, TWO_M100, TWO_M100, 2, 0, MINUS | TWO_M149,
+       FX | UX | XX | FI | FR | MINUS_DENORMAL},
+      // 2^-140 * (1 + 2^-23) is exact in double but not in single (the single denormals are
+      // multiples of 2^-149), so UX comes from float(D) != D alone
+      {"fmuls inexact in single RN", MULS, TWO_M100, TWO_M40_PLUS, 0, 0, TWO_M140,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fmuls inexact in single RP", MULS, TWO_M100, TWO_M40_PLUS, 2, 0, TWO_M140_UP,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL},
+      {"fmadds inexact in single RZ", FMADDS, TWO_M100, TWO_M40_PLUS, 1, 0, TWO_M140,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fnmadds inexact in single RP", FNMADDS, TWO_M100, TWO_M40_PLUS, 2, 0, MINUS | TWO_M140_UP,
+       FX | UX | XX | FI | FR | MINUS_DENORMAL},
+      {"fmsubs inexact in single RM", FMSUBS, TWO_M100, TWO_M40_PLUS, 3, 0, TWO_M140,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fnmsubs inexact in single RN", FNMSUBS, TWO_M100, TWO_M40_PLUS, 0, 0, MINUS | TWO_M140,
+       FX | UX | XX | FI | MINUS_DENORMAL},
+      // (1 - 2^-24) * 2^-126 is a tie between the largest denormal and 2^-126, which RN and RP
+      // round up to the smallest normal
+      {"fmuls round up to min RN", MULS, ONE_LESS_2_M24, TWO_M126, 0, 0, TWO_M126,
+       FX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"fmuls round up to min RZ", MULS, ONE_LESS_2_M24, TWO_M126, 1, 0, LARGEST_SINGLE_DENORMAL,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fmuls round up to min RP", MULS, ONE_LESS_2_M24, TWO_M126, 2, 0, TWO_M126,
+       FX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"fmuls round up to min RM", MULS, ONE_LESS_2_M24, TWO_M126, 3, 0, LARGEST_SINGLE_DENORMAL,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fmuls round up to min UE", MULS, ONE_LESS_2_M24, TWO_M126, 0, UE, TWO_M126,
+       FX | FEX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"fmadds round up to min RN", FMADDS, ONE_LESS_2_M24, TWO_M126, 0, 0, TWO_M126,
+       FX | UX | XX | FI | FR | PLUS_NORMAL},
+      // 2^-126 - 2^-180 is below 2^-126, but the double sum is a tie that rounds to 2^-126
+      // itself: the JIT must not take that result as an ordinary normal one
+      {"fadds 2^-126-2^-180 RN", ADDS, TWO_M126, MINUS | TWO_M180, 0, 0, TWO_M126,
+       FX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"fsubs 2^-126-2^-180 RP", SUBS, TWO_M126, TWO_M180, 2, 0, TWO_M126,
+       FX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"fadds 2^-126-2^-180 RZ", ADDS, TWO_M126, MINUS | TWO_M180, 1, 0, LARGEST_SINGLE_DENORMAL,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"fadds 2^-126-2^-180 UE", ADDS, TWO_M126, MINUS | TWO_M180, 0, UE, TWO_M126,
+       FX | FEX | UX | XX | FI | FR | PLUS_NORMAL},
+      // An exact tiny sum: no UX with UE=0, UX and no XX with UE=1
+      {"fadds exact tiny", ADDS, TWO_M126, MINUS | TWO_M149, 0, 0, LARGEST_SINGLE_DENORMAL,
+       PLUS_DENORMAL},
+      {"fsubs exact tiny UE", SUBS, TWO_M126, TWO_M149, 0, UE, ANY, FX | FEX | UX | PLUS_DENORMAL},
+      // x - x is an exact zero, not tiny
+      {"fsubs x-x UE", SUBS, TWO_M126, TWO_M126, 0, UE, 0, PLUS_ZERO},
+      // NI=1: a tiny result is flushed, even when it rounds up to 2^-126 (in the double or the
+      // single), and an exact tiny one loses accuracy by it
+      {"fmuls round up to min NI", MULS, ONE_LESS_2_M24, TWO_M126, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      {"fadds 2^-126-2^-180 NI", ADDS, TWO_M126, MINUS | TWO_M180, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      {"fadds exact tiny NI", ADDS, TWO_M126, MINUS | TWO_M149, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      {"fmuls inexact in single NI", MULS, TWO_M100, TWO_M40_PLUS, NI, 0, 0,
+       FX | UX | XX | FI | PLUS_ZERO},
+      {"fnmadds 2^-200 NI", FNMADDS, TWO_M100, TWO_M100, NI, 0, MINUS, FX | UX | XX | FI | MINUS_ZERO},
       // The fused ops: one rounding of a * b + addend, then the sign of fnm*. Overflow by mode
       {"fmadd 2max RN", FMADD, MAX, TWO, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
       {"fmadd 2max RZ", FMADD, MAX, TWO, 1, 0, MAX, FX | OX | XX | FI | PLUS_NORMAL},
@@ -1131,6 +1261,27 @@ void TestArithOverflowUnderflow()
       break;
     case DIVS:
       op = fdivs(2, 1, 3);
+      break;
+    case ADDS:
+      op = fadds(2, 1, 3);
+      break;
+    case SUBS:
+      op = fsubs(2, 1, 3);
+      break;
+    case MULS:
+      op = fmuls(2, 1, 3);
+      break;
+    case FMADDS:
+      op = fmadds(2, 1, 3, 5);
+      break;
+    case FMSUBS:
+      op = fmsubs(2, 1, 3, 5);
+      break;
+    case FNMADDS:
+      op = fnmadds(2, 1, 3, 5);
+      break;
+    case FNMSUBS:
+      op = fnmsubs(2, 1, 3, 5);
       break;
     case FMADD:
       op = fmadd(2, 1, 3, 5);

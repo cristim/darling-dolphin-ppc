@@ -33,35 +33,6 @@ void SetFI(PowerPC::PowerPCState& ppc_state, u32 FI)
   ppc_state.fpscr.FI = FI;
 }
 
-// A finite nonzero double as m * 2^exponent with m in [1, 2), and m rounded to the 24 bits of a
-// single in the current rounding mode (rounded, which can reach 2). This is the result of frsp
-// with an unbounded exponent range, which Book I rounds before it checks for overflow and
-// underflow.
-struct UnboundedSingle
-{
-  double m;
-  double rounded;
-  int exponent;
-};
-
-UnboundedSingle RoundToSingleUnbounded(double value)
-{
-  const u64 bits = std::bit_cast<u64>(value);
-  const u64 sign = bits & Common::DOUBLE_SIGN;
-  u64 fraction = bits & Common::DOUBLE_FRAC;
-  const int biased = static_cast<int>((bits & Common::DOUBLE_EXP) >> Common::DOUBLE_FRAC_WIDTH);
-  int exponent = biased - 1023;
-  if (biased == 0)
-  {
-    const int top = 63 - std::countl_zero(fraction);
-    exponent = top - 1074;
-    fraction = (fraction << (Common::DOUBLE_FRAC_WIDTH - top)) & Common::DOUBLE_FRAC;
-  }
-  const double m =
-      std::bit_cast<double>(sign | (u64{1023} << Common::DOUBLE_FRAC_WIDTH) | fraction);
-  return {m, static_cast<double>(static_cast<float>(m)), exponent};
-}
-
 double ScaleByPowerOfTwo(double value, int exponent)
 {
   return value * std::bit_cast<double>(u64(1023 + exponent) << Common::DOUBLE_FRAC_WIDTH);
@@ -452,11 +423,13 @@ void Interpreter::fmulsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const float result = ForceSingle(ppc_state.fpscr, product.value);
-
-    ppc_state.ps[inst.FD].Fill(result);
     ppc_state.fpscr.FI = 0;
     ppc_state.fpscr.FR = 0;
+    const float result = ForceSingle(
+        ppc_state.fpscr, CheckOverUnderflow(ppc_state, ArithOp::Mul, a.PS0AsDouble(), c_value,
+                                            product.value, 0.0, true));
+
+    ppc_state.ps[inst.FD].Fill(result);
     ppc_state.UpdateFPRFSingle(result);
   }
 
@@ -499,11 +472,14 @@ void Interpreter::fmaddsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const float result = ForceSingle(ppc_state.fpscr, product.value);
+    ppc_state.fpscr.FI = product.value != ForceSingle(ppc_state.fpscr, product.value);
+    ppc_state.fpscr.FR = 0;
+    const float result = ForceSingle(
+        ppc_state.fpscr,
+        CheckOverUnderflow(ppc_state, ArithOp::Madd, a.PS0AsDouble(), Force25Bit(c.PS0AsDouble()),
+                           product.value, b.PS0AsDouble(), true));
 
     ppc_state.ps[inst.FD].Fill(result);
-    ppc_state.fpscr.FI = product.value != result;
-    ppc_state.fpscr.FR = 0;
     ppc_state.UpdateFPRFSingle(result);
   }
 
@@ -541,7 +517,9 @@ void Interpreter::faddsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || sum.HasNoInvalidExceptions())
   {
-    const float result = ForceSingle(ppc_state.fpscr, sum.value);
+    const float result = ForceSingle(
+        ppc_state.fpscr, CheckOverUnderflow(ppc_state, ArithOp::Add, a.PS0AsDouble(),
+                                            b.PS0AsDouble(), sum.value, 0.0, true));
     ppc_state.ps[inst.FD].Fill(result);
     ppc_state.UpdateFPRFSingle(result);
   }
@@ -585,7 +563,9 @@ void Interpreter::fdivsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (not_divide_by_zero && not_invalid)
   {
-    const float result = ForceSingle(ppc_state.fpscr, quotient.value);
+    const float result = ForceSingle(
+        ppc_state.fpscr, CheckOverUnderflow(ppc_state, ArithOp::Div, a.PS0AsDouble(),
+                                            b.PS0AsDouble(), quotient.value, 0.0, true));
     ppc_state.ps[inst.FD].Fill(result);
     ppc_state.UpdateFPRFSingle(result);
   }
@@ -750,7 +730,10 @@ void Interpreter::fmsubsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const float result = ForceSingle(ppc_state.fpscr, product.value);
+    const float result = ForceSingle(
+        ppc_state.fpscr,
+        CheckOverUnderflow(ppc_state, ArithOp::Msub, a.PS0AsDouble(), Force25Bit(c.PS0AsDouble()),
+                           product.value, b.PS0AsDouble(), true));
     ppc_state.ps[inst.FD].Fill(result);
     ppc_state.UpdateFPRFSingle(result);
   }
@@ -796,7 +779,10 @@ void Interpreter::fnmaddsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const float tmp = ForceSingle(ppc_state.fpscr, product.value);
+    const float tmp = ForceSingle(
+        ppc_state.fpscr,
+        CheckOverUnderflow(ppc_state, ArithOp::Madd, a.PS0AsDouble(), Force25Bit(c.PS0AsDouble()),
+                           product.value, b.PS0AsDouble(), true));
     const float result = std::isnan(tmp) ? tmp : -tmp;
 
     ppc_state.ps[inst.FD].Fill(result);
@@ -844,7 +830,10 @@ void Interpreter::fnmsubsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
   {
-    const float tmp = ForceSingle(ppc_state.fpscr, product.value);
+    const float tmp = ForceSingle(
+        ppc_state.fpscr,
+        CheckOverUnderflow(ppc_state, ArithOp::Msub, a.PS0AsDouble(), Force25Bit(c.PS0AsDouble()),
+                           product.value, b.PS0AsDouble(), true));
     const float result = std::isnan(tmp) ? tmp : -tmp;
 
     ppc_state.ps[inst.FD].Fill(result);
@@ -886,7 +875,9 @@ void Interpreter::fsubsx(Interpreter& interpreter, UGeckoInstruction inst)
 
   if (ppc_state.fpscr.VE == 0 || difference.HasNoInvalidExceptions())
   {
-    const float result = ForceSingle(ppc_state.fpscr, difference.value);
+    const float result = ForceSingle(
+        ppc_state.fpscr, CheckOverUnderflow(ppc_state, ArithOp::Sub, a.PS0AsDouble(),
+                                            b.PS0AsDouble(), difference.value, 0.0, true));
     ppc_state.ps[inst.FD].Fill(result);
     ppc_state.UpdateFPRFSingle(result);
   }
