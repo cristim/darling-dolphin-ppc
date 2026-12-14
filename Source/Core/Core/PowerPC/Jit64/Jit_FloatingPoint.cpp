@@ -304,25 +304,14 @@ void Jit64::fmadd_double(UGeckoInstruction inst)
       MOVAPD(XMM0, Rc);
     else
       MOVSD(XMM0, Rc);
-    if (m_use_fma)
-    {
-      if (Ra.IsSimpleReg())
-        MOVAPD(XMM1, Ra);
-      else
-        MOVSD(XMM1, Ra);
-      if (subtract)
-        VFMSUB213SD(XMM0, XMM1, Rb);
-      else
-        VFMADD213SD(XMM0, XMM1, Rb);
-    }
+    if (Ra.IsSimpleReg())
+      MOVAPD(XMM1, Ra);
     else
-    {
-      MULSD(XMM0, Ra);
-      if (subtract)
-        SUBSD(XMM0, Rb);
-      else
-        ADDSD(XMM0, Rb);
-    }
+      MOVSD(XMM1, Ra);
+    if (subtract)
+      VFMSUB213SD(XMM0, XMM1, Rb);
+    else
+      VFMADD213SD(XMM0, XMM1, Rb);
     // The result is rounded before the negation, which cannot change its exponent
     if (negate)
       XORPD(XMM0, MConst(psSignBits));
