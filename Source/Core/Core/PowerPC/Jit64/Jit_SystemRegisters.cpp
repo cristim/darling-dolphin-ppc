@@ -598,9 +598,10 @@ void Jit64::mffsx(UGeckoInstruction inst)
   MOVSD(Rd, R(XMM0));
 }
 
-// MXCSR = s_fpscr_to_mxcsr[FPSCR & 7]
+// MXCSR = s_fpscr_to_mxcsr[FPSCR & 7]. FPSCR.NI (bit 2) sets FTZ (0x8000) and DAZ (0x40), as
+// Common::FPU::SetSIMDMode does.
 static const u32 s_fpscr_to_mxcsr[8] = {
-    0x1F80, 0x7F80, 0x5F80, 0x3F80, 0x9F80, 0xFF80, 0xDF80, 0xBF80,
+    0x1F80, 0x7F80, 0x5F80, 0x3F80, 0x9FC0, 0xFFC0, 0xDFC0, 0xBFC0,
 };
 
 // Needs value of FPSCR in RSCRATCH.
