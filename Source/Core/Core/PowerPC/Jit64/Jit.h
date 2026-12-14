@@ -214,7 +214,6 @@ public:
 
   void reg_imm(UGeckoInstruction inst);
 
-  void fp_arith(UGeckoInstruction inst);
   void fp_arith_double(UGeckoInstruction inst);
   void fsqrtx(UGeckoInstruction inst);
   void fp_arith_single(UGeckoInstruction inst);
