@@ -747,6 +747,62 @@ void TestRoundingModes()
   Common::FPU::LoadDefaultSIMDState();
 }
 
+// frsp raises OX on an overflow and UX on an underflow (Book I Appendix A.1). With OE or UE
+// clear the result is the cast; with it set, the single-rounded result is scaled by 2^-192 or
+// 2^192 and FEX is set. Expected results are written out by hand, not computed with the code
+// under test.
+void TestFrspOverflowUnderflow()
+{
+  constexpr u32 FX = 0x80000000, FEX = 0x40000000, OX = 0x10000000, UX = 0x08000000;
+  constexpr u32 XX = 0x02000000, FR = 0x00040000, FI = 0x00020000;
+  constexpr u32 PLUS_INF = 5 << 12, MINUS_NORMAL = 8 << 12, PLUS_NORMAL = 4 << 12;
+  constexpr u32 PLUS_DENORMAL = 0x14 << 12, PLUS_ZERO = 2 << 12;
+  constexpr u32 OE = 4, UE = 2, NI = 4;
+  struct Case
+  {
+    const char* name;
+    u64 input;
+    u32 rn;         // FPSCR[RN], with FPSCR[NI] as bit 2
+    u32 enables;    // FPSCR[VE OE UE ZE], as the field 6 immediate
+    u64 result;
+    u32 fpscr;      // everything but RN, NI and the enable bits
+  };
+  const Case cases[] = {
+      {"2^128 RN", 0x47f0000000000000, 0, 0, 0x7ff0000000000000, FX | OX | XX | FR | FI | PLUS_INF},
+      {"2^128 RZ", 0x47f0000000000000, 1, 0, 0x47efffffe0000000, FX | OX | XX | FI | PLUS_NORMAL},
+      {"-2^128 RP", 0xc7f0000000000000, 2, 0, 0xc7efffffe0000000, FX | OX | XX | FI | MINUS_NORMAL},
+      {"FLT_MAX", 0x47efffffe0000000, 0, 0, 0x47efffffe0000000, PLUS_NORMAL},
+      {"below the tie", 0x47efffffefffffff, 0, 0, 0x47efffffe0000000, FX | XX | FI | PLUS_NORMAL},
+      {"the tie", 0x47effffff0000000, 0, 0, 0x7ff0000000000000, FX | OX | XX | FR | FI | PLUS_INF},
+      {"2^128 OE", 0x47f0000000000000, 0, OE, 0x3bf0000000000000, FX | FEX | OX | PLUS_NORMAL},
+      {"inexact OE", 0x47f0000000000001, 0, OE, 0x3bf0000000000000,
+       FX | FEX | OX | XX | FI | PLUS_NORMAL},
+      {"2^-127+ UE=0", 0x3800000000000001, 0, 0, 0x3800000000000000,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"2^-127 UE=0", 0x3800000000000000, 0, 0, 0x3800000000000000, PLUS_DENORMAL},
+      {"2^-127 NI", 0x3800000000000000, NI, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"2^-1074 UE=0", 0x0000000000000001, 0, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"2^-127 UE", 0x3800000000000000, 0, UE, 0x4400000000000000, FX | FEX | UX | PLUS_NORMAL},
+      {"2^-127+ UE", 0x3800000000000001, 0, UE, 0x4400000000000000,
+       FX | FEX | UX | XX | FI | PLUS_NORMAL},
+      {"2^-1074 UE", 0x0000000000000001, 0, UE, 0x08d0000000000000, FX | FEX | UX | PLUS_NORMAL},
+      {"2^-126 UE", 0x3810000000000000, 0, UE, 0x3810000000000000, PLUS_NORMAL},
+  };
+  for (const Case& c : cases)
+  {
+    Machine m;
+    m.mmu.Write<u64>(c.input, DATA);
+    m.Run({li(4, DATA), lfd(1, 0, 4), mtfsfi(6, c.enables), mtfsfi(7, c.rn), frsp(2, 1), mffs(3),
+           stfd(2, 16, 4), stfd(3, 24, 4)});
+    const int failures = s_failures;
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 16), c.result);
+    CHECK_EQ(u32(m.mmu.Read<u64>(DATA + 24)) & ~0xffu, c.fpscr);
+    if (s_failures != failures)
+      std::printf("frsp case \"%s\"\n", c.name);
+  }
+  Common::FPU::LoadDefaultSIMDState();
+}
+
 // The guest idiom lwz; cmpw; bne; isync; lwz is an acquire: a guest thread that reads a flag and
 // then, after the isync, the data the flag guards, must not see data older than the flag. A branch
 // does not order loads on aarch64, so the interpreter's isync has to be a real fence. The writer
@@ -3639,6 +3695,7 @@ int main()
       {"SquareRoot", TestSquareRoot},
       {"FloatCompareReplacesFpcc", TestFloatCompareReplacesFpcc},
       {"RoundingModes", TestRoundingModes},
+      {"FrspOverflowUnderflow", TestFrspOverflowUnderflow},
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
       {"DsiInBlock", TestDsiInBlock},
