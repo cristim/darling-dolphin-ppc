@@ -40,6 +40,9 @@
 #ifdef _M_X86_64
 #include "Core/PowerPC/Jit64/Jit.h"
 #endif
+#ifdef _M_ARM_64
+#include "Core/PowerPC/JitArm64/Jit.h"
+#endif
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "PPCEncoding.h"
@@ -1333,9 +1336,22 @@ void TestInvalidUpdateForms()
   }
 }
 
-#ifdef _M_X86_64
-// The JIT claims a host fault only inside the guest's 4 GiB. One outside it is the host's, even at
-// a pc in the JIT's code: BackPatch would abort for it.
+#if defined(_M_X86_64) || defined(_M_ARM_64)
+#ifdef _M_ARM_64
+// Reaches the protected fault table, to get the pc of a fastmem access the JIT emitted
+struct JitArm64Peek : JitArm64
+{
+  static u8* FirstFastmemSite(JitArm64& jit)
+  {
+    const auto& table = jit.*(&JitArm64Peek::m_fault_to_handler);
+    return table.empty() ? nullptr : table.begin()->second.front().fast_access_start;
+  }
+};
+#endif
+
+// The JIT claims a host fault only inside the guest's 4 GiB and the page after it. One outside it
+// is the host's, even at a pc in the JIT's code: BackPatch would abort for it (x86), or patch the
+// access at the pc (arm64, which the test gives the pc of a real fastmem access).
 class ForeignFaultHost final : public PowerPC::Host
 {
 public:
@@ -1345,12 +1361,22 @@ public:
   // Called from inside a block, where the run's JIT is known
   u64 TimeBase() override
   {
-    Jit64* const jit = static_cast<Jit64*>(Interpreter::RunningJit());
+    JitBase* const jit = Interpreter::RunningJit();
     SContext ctx = {};
-    ctx.CTX_PC = reinterpret_cast<u64>(jit->GetCodePtr() - 16);
+#ifdef _M_X86_64
+    ctx.CTX_PC = reinterpret_cast<u64>(static_cast<Jit64*>(jit)->GetCodePtr() - 16);
+#else
+    const u8* const site = JitArm64Peek::FirstFastmemSite(*static_cast<JitArm64*>(jit));
+    have_site = site != nullptr;
+    ctx.CTX_PC = reinterpret_cast<u64>(site);
+#endif
     const uintptr_t base = mmu->GetBase();
     below = jit->HandleFault(base - 1, &ctx);
     above = jit->HandleFault(base + (uintptr_t(1) << 32) + PowerPC::MMU::MAX_ACCESS, &ctx);
+#ifdef _M_ARM_64
+    // The page right after the guest's 4 GiB is claimed: this backpatches the access at the pc
+    first_page_after = jit->HandleFault(base + (uintptr_t(1) << 32), &ctx);
+#endif
     return 0;
   }
 
@@ -1358,22 +1384,33 @@ public:
   PowerPC::MMU* mmu = nullptr;
   bool below = true;
   bool above = true;
+  bool have_site = true;
+  bool first_page_after = true;
 };
 
 void TestFaultOutsideGuest()
 {
   if (g_core != PowerPC::CoreType::JIT)
     return;
+  // Created before the context, which reads the setting; the block has to be translated
+  const TranslateAtOnce translate_at_once;
   Machine m;
   ForeignFaultHost host;
   host.context = &m.context;
   host.mmu = &m.mmu;
-  m.mmu.Write<u32>(mftb(3, 268), CODE);
-  m.mmu.Write<u32>(SC, CODE + 4);
+  // A fastmem access before the host call gives arm64 a pc the JIT would backpatch
+  m.state.gpr[9] = CODE;
+  m.mmu.Write<u32>(lwz(4, 0, 9), CODE);
+  m.mmu.Write<u32>(mftb(3, 268), CODE + 4);
+  m.mmu.Write<u32>(SC, CODE + 8);
   m.state.pc = CODE;
   m.context.Run(host);
+  CHECK_EQ(host.have_site, true);
   CHECK_EQ(host.below, false);
   CHECK_EQ(host.above, false);
+#ifdef _M_ARM_64
+  CHECK_EQ(host.first_page_after, true);
+#endif
 }
 #else
 void TestFaultOutsideGuest()
@@ -2187,29 +2224,36 @@ void RunTopOfMemoryStraddle()
   // Created before the context, which reads the setting
   const TranslateAtOnce translate_at_once;
   constexpr u64 FOUR_GIB = u64(1) << 32;
-  // Three mappings at an address of our own: the guest's first block, its last block and the
-  // inaccessible block after base + 2^32. The 4 GiB between them stay unmapped.
+  // Three blocks at an address of our own: the guest's first block, its last block and the
+  // inaccessible block after base + 2^32. The 4 GiB between them stay unmapped (a 4 GiB
+  // reservation would not fit the address-space limit the tests run under). The search starts
+  // below where the kernel places mappings, so it works with any virtual address width.
+  void* const probe = mmap(nullptr, STRADDLE_BLOCK, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK_EQ(probe != MAP_FAILED, true);
+  if (probe == MAP_FAILED)
+    return;
+  const uintptr_t start = reinterpret_cast<uintptr_t>(probe) & ~(FOUR_GIB - 1);
+  munmap(probe, STRADDLE_BLOCK);
   uintptr_t base = 0;
-  for (uintptr_t candidate = uintptr_t(1) << 44; candidate < (uintptr_t(1) << 45);
-       candidate += 2 * FOUR_GIB)
+  for (uintptr_t k = 1; k <= 16 && start > k * 2 * FOUR_GIB; k++)
   {
+    const uintptr_t candidate = start - k * 2 * FOUR_GIB;
     const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
     void* const low = mmap(reinterpret_cast<void*>(candidate), STRADDLE_BLOCK,
                            PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (low == MAP_FAILED)
-      continue;
     void* const top = mmap(reinterpret_cast<void*>(candidate + FOUR_GIB - STRADDLE_BLOCK),
                            STRADDLE_BLOCK, PROT_READ | PROT_WRITE, flags, -1, 0);
     void* const guard = mmap(reinterpret_cast<void*>(candidate + FOUR_GIB), STRADDLE_BLOCK,
                              PROT_NONE, flags, -1, 0);
-    if (top != MAP_FAILED && guard != MAP_FAILED && low == reinterpret_cast<void*>(candidate) &&
+    if (low == reinterpret_cast<void*>(candidate) &&
         top == reinterpret_cast<void*>(candidate + FOUR_GIB - STRADDLE_BLOCK) &&
         guard == reinterpret_cast<void*>(candidate + FOUR_GIB))
     {
       base = candidate;
       break;
     }
-    munmap(low, STRADDLE_BLOCK);
+    if (low != MAP_FAILED)
+      munmap(low, STRADDLE_BLOCK);
     if (top != MAP_FAILED)
       munmap(top, STRADDLE_BLOCK);
     if (guard != MAP_FAILED)
@@ -2294,9 +2338,6 @@ void RunTopOfMemoryStraddle()
     for (u32 i = 0; i < 16; i++)
     {
       const u32 address = i < 8 ? 0xfffffff8 + i : i - 8;
-      if (byte_at(address) != expected[i])
-        std::printf("%s: byte at 0x%x is 0x%x, expected 0x%x\n", c.name, address,
-                    unsigned(byte_at(address)), unsigned(expected[i]));
       CHECK_EQ(byte_at(address), expected[i]);
     }
     CHECK_EQ(host.exceptions.size(), size_t(0));
