@@ -638,6 +638,14 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
     op.fprIsSingle = fprIsSingle;
     op.fprIsDuplicated = fprIsDuplicated;
     op.fprIsStoreSafeBeforeInst = fprIsStoreSafe;
+    if (IsMtfs(op.inst))
+    {
+      // Careful: changing the float mode in a block breaks the store-safe optimization,
+      // since a previous float op might have had FTZ off while the later store has FTZ on.
+      // So, discard all information we have. (mtfs* has no frD, so this cannot sit under the
+      // fregOut check below.)
+      fprIsStoreSafe = BitSet32(0);
+    }
     if (op.fregOut >= 0)
     {
       BitSet32 bitexact_inputs;
@@ -673,14 +681,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
         fprIsDuplicated[op.fregOut] = false;
       }
 
-      if (IsMtfs(op.inst))
-      {
-        // Careful: changing the float mode in a block breaks the store-safe optimization,
-        // since a previous float op might have had FTZ off while the later store has FTZ on.
-        // So, discard all information we have.
-        fprIsStoreSafe = BitSet32(0);
-      }
-      else if (bitexact_inputs)
+      if (bitexact_inputs)
       {
         // If the instruction copies bits between registers (without flushing denormals to zero
         // or turning SNaN into QNaN), the output is store-safe if the inputs are.

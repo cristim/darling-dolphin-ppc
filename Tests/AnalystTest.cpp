@@ -435,6 +435,36 @@ void TestIsyncConditionalContinue()
   CHECK_EQ(block.m_broken, false);
   CHECK_EQ(end_next, START + 8);
 }
+
+// An FPSCR move (mtfsb0/mtfsb1/mtfsfi/mtfsf) writes no FPR but changes NI and the rounding mode, so
+// no register stays store-safe across it: the result of an earlier single-precision op was
+// computed under the old mode.
+void TestFpscrMoveForgetsStoreSafe()
+{
+  GuestMemory memory;
+  FaultHandler handler;
+  PowerPC::PowerPCState ppc_state;
+  const PowerPC::MMU mmu(memory.Base(), ppc_state);
+  constexpr u32 START = 0x100;
+  constexpr u32 MTFSB1_29 = 63u << 26 | 29u << 21 | 38u << 1;
+  constexpr u32 MTFSB0_29 = 63u << 26 | 29u << 21 | 70u << 1;
+  constexpr u32 MTFSFI = 63u << 26 | 7u << 23 | 4u << 12 | 134u << 1;
+  constexpr u32 MTFSF = 63u << 26 | 0xffu << 17 | 3u << 11 | 711u << 1;
+
+  for (const u32 mtfs : {MTFSB1_29, MTFSB0_29, MTFSFI, MTFSF})
+  {
+    mmu.Write<u32>(fadds(1, 2, 3), START);
+    mmu.Write<u32>(mtfs, START + 4);
+    mmu.Write<u32>(fadds(4, 2, 3), START + 8);
+    mmu.Write<u32>(BLR, START + 12);
+    const auto analysis = Analyze(mmu, START);
+    CHECK_EQ(analysis->block.m_num_instructions, 4u);
+    CHECK_EQ(analysis->code[1].fprIsStoreSafeBeforeInst[1], true);
+    CHECK_EQ(analysis->code[1].fprIsStoreSafeAfterInst[1], false);
+    CHECK_EQ(analysis->code[2].fprIsStoreSafeBeforeInst[1], false);
+    CHECK_EQ(analysis->code[2].fprIsStoreSafeAfterInst[4], true);
+  }
+}
 }  // namespace
 
 int main()
@@ -449,6 +479,7 @@ int main()
   TestStringInstructionRegisters();
   TestCompareStaysAfterMcrxr();
   TestIsyncConditionalContinue();
+  TestFpscrMoveForgetsStoreSafe();
   if (s_failures != 0)
   {
     std::fprintf(stderr, "%d check(s) failed\n", s_failures);
