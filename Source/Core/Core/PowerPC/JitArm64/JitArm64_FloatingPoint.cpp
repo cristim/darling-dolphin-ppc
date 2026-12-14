@@ -138,18 +138,22 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
   const ARM64Reg XA = EncodeRegTo64(WA);
   const ARM64Reg XB = EncodeRegTo64(WB);
 
+  // The result is computed into a scratch register and range-checked before fD is written. fsqrt
+  // cannot overflow or underflow, so a double one computes in place.
+  const bool use_scratch = single || !is_fsqrt;
   Arm64GPRCache::ScopedARM64Reg WC;
   Arm64FPRCache::ScopedARM64Reg VT;
   Arm64FPRCache::ScopedARM64Reg VT2;
   if (single)
-  {
     WC = gpr.GetScopedReg();
+  if (use_scratch)
+  {
     VT = fpr.GetScopedReg();
-    if (op5 == 29)
+    if (single && op5 == 29)
       VT2 = fpr.GetScopedReg();
   }
   const ARM64Reg XC = single ? EncodeRegTo64(WC) : ARM64Reg::INVALID_REG;
-  const ARM64Reg DT = single ? EncodeRegToDouble(VT) : ARM64Reg::INVALID_REG;
+  const ARM64Reg DT = use_scratch ? EncodeRegToDouble(VT) : ARM64Reg::INVALID_REG;
 
   // Pre-operation guard: fall back before mutating fD or FPSCR on any non-finite input,
   // fdiv non-normal divisor (+-0.0 or denormal, which flushes to 0.0 under FPSCR.NI=1),
@@ -267,6 +271,69 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
     slow_unless(CCFlags::CC_EQ);
   }
 
+  if (!single && !is_fsqrt)
+  {
+    // Overflow and underflow raise OX and UX, which the interpreter sets: a result with an
+    // exponent field outside [2, 0x7FD] falls back (field 1 can be a tiny result rounded up, 0x7FE
+    // an overflow rounded down). A zero is native only when it is exact: for add and sub when the
+    // operands cancel (any other zero sum is an NI flush), for mul, div and fma when an operand is
+    // zero.
+    switch (op5)
+    {
+    case 18:
+      m_float_emit.FDIV(DT, VA, VB);
+      break;
+    case 20:
+      m_float_emit.FSUB(DT, VA, VB);
+      break;
+    case 21:
+      m_float_emit.FADD(DT, VA, VB);
+      break;
+    case 25:
+      m_float_emit.FMUL(DT, VA, VC);
+      break;
+    case 28:  // fmsub: D = A*C - B
+    case 30:  // fnmsub: D = -(A*C - B), rounded before negation
+      m_float_emit.FNMSUB(DT, VA, VC, VB);
+      break;
+    default:  // fmadd, fnmadd
+      m_float_emit.FMADD(DT, VA, VC, VB);
+      break;
+    }
+
+    m_float_emit.FMOV(XA, DT);
+    UBFX(XB, XA, 52, 11);
+    SUB(XB, XB, 2);
+    CMP(XB, 0x7FC);
+    FixupBranch in_range = B(CCFlags::CC_LO);
+    LSL(XA, XA, 1);
+    CMP(XA, ARM64Reg::ZR);
+    slow_unless(CCFlags::CC_EQ);
+    {
+      m_float_emit.FMOV(XA, VA);
+      LSL(XA, XA, 1);
+      if (op5 == 18)
+      {
+        CMP(XA, ARM64Reg::ZR);
+      }
+      else if (op5 == 20 || op5 == 21)
+      {
+        m_float_emit.FMOV(XB, VB);
+        LSL(XB, XB, 1);
+        CMP(XA, XB);
+      }
+      else
+      {
+        m_float_emit.FMOV(XB, VC);
+        LSL(XB, XB, 1);
+        CMP(XA, ARM64Reg::ZR);
+        CCMP(XB, 0, 0b0100, CCFlags::CC_NEQ);
+      }
+      slow_unless(CCFlags::CC_EQ);
+    }
+    SetJumpTarget(in_range);
+  }
+
   EmitInterpreterFallback(inst, slow, WA);
 
   if (single)
@@ -302,47 +369,22 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
 
   const ARM64Reg VD = EncodeRegToDouble(fpr.RW(d, RegType::LowerPair));
 
-  switch (op5)
-  {
-  case 18:
-    m_float_emit.FDIV(VD, VA, VB);
-    break;
-  case 20:
-    m_float_emit.FSUB(VD, VA, VB);
-    break;
-  case 21:
-    m_float_emit.FADD(VD, VA, VB);
-    break;
-  case 22:
+  if (is_fsqrt)
     m_float_emit.FSQRT(VD, VB);
-    break;
-  case 25:
+  else
+    m_float_emit.FMOV(VD, DT);
+
+  if (op5 == 25)
   {
-    m_float_emit.FMUL(VD, VA, VC);
     // Interpreter::fmulx clears FPSCR.FI and FPSCR.FR unconditionally.
     constexpr u32 fpscr_fi_fr = (1U << 17) | (1U << 18);
     LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
     AND(WA, WA, LogicalImm(~fpscr_fi_fr, GPRSize::B32));
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
-    break;
   }
-  case 28:  // fmsub: D = A*C - B
-    m_float_emit.FNMSUB(VD, VA, VC, VB);
-    break;
-  case 29:  // fmadd: D = A*C + B
-    m_float_emit.FMADD(VD, VA, VC, VB);
-    break;
-  case 30:  // fnmsub: D = -(A*C - B), rounded before negation
-    m_float_emit.FNMSUB(VD, VA, VC, VB);
+  else if (op5 >= 30)
+  {
     m_float_emit.FNEG(VD, VD);
-    break;
-  case 31:  // fnmadd: D = -(A*C + B), rounded before negation
-    m_float_emit.FMADD(VD, VA, VC, VB);
-    m_float_emit.FNEG(VD, VD);
-    break;
-  default:
-    ASSERT_MSG(DYNA_REC, 0, "EmitFPArith");
-    break;
   }
 
   WB.Unlock();

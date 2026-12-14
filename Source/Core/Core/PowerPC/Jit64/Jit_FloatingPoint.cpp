@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/Jit64/Jit.h"
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -303,6 +304,196 @@ void Jit64::EmitSqrtInputGuard(const OpArg& rb, Common::SmallVector<FixupBranch,
   SetJumpTarget(non_neg_finite);
 }
 
+// Falls back (before any state changes) unless the double result in XMM0 has an exponent field in
+// [2, 0x7FD]: field 1 can be a tiny result rounded up to the smallest normal, 0x7FE an overflow
+// rounded toward zero. A zero result is native only when it is exact: when two operands cancel
+// (add, sub; any other zero sum is an NI flush) or when one of the operands is zero (mul, div, fma).
+void Jit64::EmitDoubleResultGuard(const u8* cold_entry, bool operands_cancel,
+                                  std::span<const OpArg> zero_operands)
+{
+  MOVQ_xmm(R(RSCRATCH), XMM0);
+  MOV(64, R(RSCRATCH2), R(RSCRATCH));
+  SHR(64, R(RSCRATCH), Imm8(52));
+  AND(32, R(RSCRATCH), Imm32(0x7FF));
+  SUB(32, R(RSCRATCH), Imm8(2));
+  CMP(32, R(RSCRATCH), Imm32(0x7FC));
+  FixupBranch in_range = J_CC(CC_B, Jump::Near);
+  SHL(64, R(RSCRATCH2), Imm8(1));
+  FixupBranch zero = J_CC(CC_Z);
+  JMP(cold_entry, true);
+  SetJumpTarget(zero);
+  Common::SmallVector<FixupBranch, 3> exact;
+  const auto load_shifted = [&](X64Reg reg, const OpArg& operand) {
+    if (operand.IsSimpleReg())
+      MOVQ_xmm(R(reg), operand.GetSimpleReg());
+    else
+      MOV(64, R(reg), operand);
+    SHL(64, R(reg), Imm8(1));
+  };
+  if (operands_cancel)
+  {
+    load_shifted(RSCRATCH, zero_operands[0]);
+    load_shifted(RSCRATCH2, zero_operands[1]);
+    CMP(64, R(RSCRATCH), R(RSCRATCH2));
+    exact.push_back(J_CC(CC_E, Jump::Near));
+  }
+  else
+  {
+    for (const OpArg& operand : zero_operands)
+    {
+      load_shifted(RSCRATCH, operand);
+      exact.push_back(J_CC(CC_Z, Jump::Near));
+    }
+  }
+  JMP(cold_entry, true);
+  for (const FixupBranch& fixup : exact)
+    SetJumpTarget(fixup);
+  SetJumpTarget(in_range);
+}
+
+// fadd, fsub, fmul and fdiv. The result is computed into XMM0 and range-checked before fD or FPSCR
+// change, so an overflow or underflow runs the interpreter, which sets OX, UX and the rest.
+void Jit64::fp_arith_double(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITFloatingPointOff);
+  FALLBACK_IF(inst.Rc);
+  FALLBACK_IF(jo.fp_exceptions || (jo.div_by_zero_exceptions && inst.SUBOP5 == 18));
+
+  const u32 op5 = inst.SUBOP5;
+  const int a = inst.FA;
+  const int d = inst.FD;
+  const int arg2 = op5 == 25 ? inst.FC : inst.FB;
+
+  FlushCarry();
+  Common::SmallVector<FixupBranch, 4> cold_fixups;
+  {
+    RCOpArg Ra_guard = fpr.Use(a, RCMode::Read);
+    RCOpArg Rarg2_guard = fpr.Use(arg2, RCMode::Read);
+    RegCache::Realize(Ra_guard, Rarg2_guard);
+    const bool is_div = op5 == 18;
+    EmitDoubleFiniteGuard(Ra_guard, is_div && a == arg2, cold_fixups, true);
+    if (a != arg2)
+      EmitDoubleFiniteGuard(Rarg2_guard, is_div, cold_fixups, false);
+  }
+  const u8* cold_entry = EmitDoubleColdFallback(inst, cold_fixups);
+
+  {
+    RCOpArg Ra = fpr.Use(a, RCMode::Read);
+    RCOpArg Rarg2 = fpr.Use(arg2, RCMode::Read);
+    RegCache::Realize(Ra, Rarg2);
+
+    if (Ra.IsSimpleReg())
+      MOVAPD(XMM0, Ra);
+    else
+      MOVSD(XMM0, Ra);
+    switch (op5)
+    {
+    case 18:
+      DIVSD(XMM0, Rarg2);
+      break;
+    case 20:
+      SUBSD(XMM0, Rarg2);
+      break;
+    case 21:
+      ADDSD(XMM0, Rarg2);
+      break;
+    default:
+      MULSD(XMM0, Rarg2);
+      break;
+    }
+
+    const std::array<OpArg, 2> zero_operands{Ra, Rarg2};
+    EmitDoubleResultGuard(cold_entry, op5 == 20 || op5 == 21,
+                          std::span(zero_operands).first(op5 == 18 ? 1 : 2));
+  }
+
+  // Bind after the last jump to cold_entry: Bind can evict a dirty register, and the cold path
+  // stores the FPR state forked before it.
+  RCX64Reg Rd = fpr.Bind(d, RCMode::ReadWrite);
+  RegCache::Realize(Rd);
+
+  // Interpreter::fmulx clears FI and FR
+  if (op5 == 25)
+    AND(32, PPCSTATE(fpscr), Imm32(~0x00060000u));
+  FinalizeDoubleResult(Rd, R(XMM0));
+}
+
+// fmadd, fmsub, fnmadd and fnmsub, checked as fp_arith_double does. A zero result is native only
+// when frA or frC is zero (it can then only be frB).
+void Jit64::fmadd_double(UGeckoInstruction inst)
+{
+  INSTRUCTION_START
+  JITDISABLE(bJITFloatingPointOff);
+  FALLBACK_IF(inst.Rc);
+  FALLBACK_IF(jo.fp_exceptions);
+  FALLBACK_IF(!cpu_info.bFMA);
+
+  const int a = inst.FA;
+  const int b = inst.FB;
+  const int c = inst.FC;
+  const int d = inst.FD;
+  const bool subtract = inst.SUBOP5 == 28 || inst.SUBOP5 == 30;  // msub, nmsub
+  const bool negate = inst.SUBOP5 == 30 || inst.SUBOP5 == 31;    // nmsub, nmadd
+
+  FlushCarry();
+  Common::SmallVector<FixupBranch, 4> cold_fixups;
+  {
+    RCOpArg Ra_guard = fpr.Use(a, RCMode::Read);
+    RCOpArg Rb_guard = fpr.Use(b, RCMode::Read);
+    RCOpArg Rc_guard = fpr.Use(c, RCMode::Read);
+    RegCache::Realize(Ra_guard, Rb_guard, Rc_guard);
+    EmitDoubleFiniteGuard(Ra_guard, false, cold_fixups, true);
+    if (b != a)
+      EmitDoubleFiniteGuard(Rb_guard, false, cold_fixups, false);
+    if (c != a && c != b)
+      EmitDoubleFiniteGuard(Rc_guard, false, cold_fixups, false);
+  }
+  const u8* cold_entry = EmitDoubleColdFallback(inst, cold_fixups);
+
+  {
+    RCOpArg Ra = fpr.Use(a, RCMode::Read);
+    RCOpArg Rb = fpr.Use(b, RCMode::Read);
+    RCOpArg Rc = fpr.Use(c, RCMode::Read);
+    RegCache::Realize(Ra, Rb, Rc);
+
+    if (Rc.IsSimpleReg())
+      MOVAPD(XMM0, Rc);
+    else
+      MOVSD(XMM0, Rc);
+    if (m_use_fma)
+    {
+      if (Ra.IsSimpleReg())
+        MOVAPD(XMM1, Ra);
+      else
+        MOVSD(XMM1, Ra);
+      if (subtract)
+        VFMSUB213SD(XMM0, XMM1, Rb);
+      else
+        VFMADD213SD(XMM0, XMM1, Rb);
+    }
+    else
+    {
+      MULSD(XMM0, Ra);
+      if (subtract)
+        SUBSD(XMM0, Rb);
+      else
+        ADDSD(XMM0, Rb);
+    }
+    // The result is rounded before the negation, which cannot change its exponent
+    if (negate)
+      XORPD(XMM0, MConst(psSignBits));
+
+    const std::array<OpArg, 2> zero_operands{Ra, Rc};
+    EmitDoubleResultGuard(cold_entry, false, zero_operands);
+  }
+
+  // Bind after the last jump to cold_entry (see fp_arith_double)
+  RCX64Reg Rd = fpr.Bind(d, RCMode::ReadWrite);
+  RegCache::Realize(Rd);
+  FinalizeDoubleResult(Rd, R(XMM0));
+}
+
 void Jit64::fp_arith(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -315,23 +506,6 @@ void Jit64::fp_arith(UGeckoInstruction inst)
   int c = inst.FC;
   int d = inst.FD;
   int arg2 = inst.SUBOP5 == 25 ? c : b;
-
-  const bool guarded_double = inst.OPCD == 63;
-  if (guarded_double)
-  {
-    FlushCarry();
-    Common::SmallVector<FixupBranch, 4> cold_fixups;
-    {
-      RCOpArg Ra_guard = fpr.Use(a, RCMode::Read);
-      RCOpArg Rarg2_guard = fpr.Use(arg2, RCMode::Read);
-      RegCache::Realize(Ra_guard, Rarg2_guard);
-      const bool is_div = inst.SUBOP5 == 18;
-      EmitDoubleFiniteGuard(Ra_guard, is_div && a == arg2, cold_fixups, true);
-      if (a != arg2)
-        EmitDoubleFiniteGuard(Rarg2_guard, is_div, cold_fixups, false);
-    }
-    EmitDoubleColdFallback(inst, cold_fixups);
-  }
 
   bool single = inst.OPCD == 4 || inst.OPCD == 59;
   // If both the inputs are known to have identical top and bottom halves, we can skip the MOVDDUP
@@ -352,7 +526,7 @@ void Jit64::fp_arith(UGeckoInstruction inst)
   switch (inst.SUBOP5)
   {
   case 18:
-    preserve_inputs = m_accurate_nans && !guarded_double;
+    preserve_inputs = m_accurate_nans;
     avxOp = packed ? &XEmitter::VDIVPD : &XEmitter::VDIVSD;
     sseOp = packed ? &XEmitter::DIVPD : &XEmitter::DIVSD;
     break;
@@ -361,14 +535,14 @@ void Jit64::fp_arith(UGeckoInstruction inst)
     sseOp = packed ? &XEmitter::SUBPD : &XEmitter::SUBSD;
     break;
   case 21:
-    reversible = !m_accurate_nans || guarded_double;
+    reversible = !m_accurate_nans;
     avxOp = packed ? &XEmitter::VADDPD : &XEmitter::VADDSD;
     sseOp = packed ? &XEmitter::ADDPD : &XEmitter::ADDSD;
     break;
   case 25:
     reversible = true;
     round_rhs = single && !js.op->fprIsSingle[c];
-    preserve_inputs = m_accurate_nans && !guarded_double;
+    preserve_inputs = m_accurate_nans;
     avxOp = packed ? &XEmitter::VMULPD : &XEmitter::VMULSD;
     sseOp = packed ? &XEmitter::MULPD : &XEmitter::MULSD;
     break;
@@ -432,7 +606,7 @@ void Jit64::fp_arith(UGeckoInstruction inst)
     }
   }
 
-  if (m_accurate_nans && !guarded_double)
+  if (m_accurate_nans)
   {
     std::optional<FixupBranch> handled_nans;
     switch (inst.SUBOP5)
@@ -448,9 +622,6 @@ void Jit64::fp_arith(UGeckoInstruction inst)
     if (handled_nans)
       SetJumpTarget(*handled_nans);
   }
-
-  if (guarded_double && inst.SUBOP5 == 25)
-    AND(32, PPCSTATE(fpscr), Imm32(~0x00060000u));
 
   if (single)
     FinalizeSingleResult(Rd, R(dest), packed, true);
@@ -526,9 +697,10 @@ void Jit64::fp_arith_single(UGeckoInstruction inst)
     }
     else
     {
-      EmitDoubleFiniteGuard(Ra_guard, false, cold_fixups, true);
+      // A zero or denormal divisor (zero under NI=1) is for the interpreter
+      EmitDoubleFiniteGuard(Ra_guard, op5 == 18 && a == b, cold_fixups, true);
       if (use_b && b != a)
-        EmitDoubleFiniteGuard(Rb_guard, false, cold_fixups, false);
+        EmitDoubleFiniteGuard(Rb_guard, op5 == 18, cold_fixups, false);
       if (use_c && c != a && c != b)
         EmitDoubleFiniteGuard(Rc_guard, false, cold_fixups, false);
     }
@@ -653,7 +825,6 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
   JITDISABLE(bJITFloatingPointOff);
   FALLBACK_IF(inst.Rc);
   FALLBACK_IF(jo.fp_exceptions);
-  FALLBACK_IF(inst.OPCD == 63 && !cpu_info.bFMA);
 
   // We would like to emulate FMA instructions accurately without rounding error if possible, but
   // unfortunately, emulating FMA in software is just too slow on CPUs that are too old to have FMA
@@ -676,26 +847,7 @@ void Jit64::fmaddXX(UGeckoInstruction inst)
   const int c = inst.FC;
   const int d = inst.FD;
 
-  const bool guarded_double = inst.OPCD == 63;
-  if (guarded_double)
-  {
-    FlushCarry();
-    Common::SmallVector<FixupBranch, 4> cold_fixups;
-    {
-      RCOpArg Ra_guard = fpr.Use(a, RCMode::Read);
-      RCOpArg Rb_guard = fpr.Use(b, RCMode::Read);
-      RCOpArg Rc_guard = fpr.Use(c, RCMode::Read);
-      RegCache::Realize(Ra_guard, Rb_guard, Rc_guard);
-      EmitDoubleFiniteGuard(Ra_guard, false, cold_fixups, true);
-      if (b != a)
-        EmitDoubleFiniteGuard(Rb_guard, false, cold_fixups, false);
-      if (c != a && c != b)
-        EmitDoubleFiniteGuard(Rc_guard, false, cold_fixups, false);
-    }
-    EmitDoubleColdFallback(inst, cold_fixups);
-  }
-
-  const bool accurate_nans = m_accurate_nans && !guarded_double;
+  const bool accurate_nans = m_accurate_nans;
   const bool subtract = inst.SUBOP5 == 28 || inst.SUBOP5 == 30;  // msub, nmsub
   const bool negate = inst.SUBOP5 == 30 || inst.SUBOP5 == 31;    // nmsub, nmadd
   const bool madds0 = inst.SUBOP5 == 14;

@@ -215,6 +215,7 @@ public:
   void reg_imm(UGeckoInstruction inst);
 
   void fp_arith(UGeckoInstruction inst);
+  void fp_arith_double(UGeckoInstruction inst);
   void fsqrtx(UGeckoInstruction inst);
   void fp_arith_single(UGeckoInstruction inst);
 
@@ -234,6 +235,7 @@ public:
   void stfiwx(UGeckoInstruction inst);
 
   void fmaddXX(UGeckoInstruction inst);
+  void fmadd_double(UGeckoInstruction inst);
   void fsign(UGeckoInstruction inst);
   void fselx(UGeckoInstruction inst);
   void stX(UGeckoInstruction inst);  // stw sth stb
@@ -277,6 +279,8 @@ private:
   void EmitDoubleFiniteGuard(const Gen::OpArg& rx, bool nonzero,
                              Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups,
                              bool load_threshold);
+  void EmitDoubleResultGuard(const u8* cold_entry, bool operands_cancel,
+                             std::span<const Gen::OpArg> zero_operands);
   void EmitSqrtInputGuard(const Gen::OpArg& rb,
                           Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
   const u8* EmitDoubleColdFallback(UGeckoInstruction inst,
