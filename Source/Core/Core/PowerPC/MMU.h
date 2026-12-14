@@ -31,6 +31,10 @@ struct TryReadInstResult
 class MMU
 {
 public:
+  // The widest guest access, in bytes (lfd, stfd). A fault at base + 2^32 + n, n < MAX_ACCESS, is a
+  // straddling access's: the JIT's fastmem filters accept it and the slow path wraps it.
+  static constexpr uintptr_t MAX_ACCESS = 8;
+
   // `ppc_state` is the state of the thread that uses this view: the accesses of the JIT's slow path
   // raise a DSI in it when the host faults.
   MMU(uintptr_t base, PowerPCState& ppc_state) : m_base(base), m_ppc_state(ppc_state) {}
@@ -43,12 +47,32 @@ public:
   PowerPCState& GetPPCState() const { return m_ppc_state; }
   u8* HostAddress(u32 address) const { return reinterpret_cast<u8*>(m_base + address); }
 
+  // The caller keeps at least one host page after base + 2^32 inaccessible (PROT_NONE), so that the
+  // JIT's inlined [base + ea] access to a straddling address faults and falls back to this wrap
+  // instead of reading or writing host memory. The interpreter and the cached core do not need it.
+  // An access that ends past 4 GiB wraps to address 0, byte by byte, as the address arithmetic does
+  // (upstream Dolphin's software path does the same). A store that wraps onto an inaccessible
+  // address 0 writes the top bytes and then raises the DSI. The bytes are accessed in ascending
+  // order, through volatile (the compiler would otherwise reorder or merge them), so the DSI's DAR
+  // is the first inaccessible byte: the access's own address when the top is inaccessible, 0 when
+  // only the low block is. Upstream continues past a faulting byte and reports the last one
+  // instead.
   template <typename T>
   T Read(u32 address) const
   {
     static_assert(std::is_unsigned_v<T>);
     T value;
-    std::memcpy(&value, HostAddress(address), sizeof(T));
+    if (u64(address) + sizeof(T) > (u64(1) << 32)) [[unlikely]]
+    {
+      u8 bytes[sizeof(T)];
+      for (size_t i = 0; i < sizeof(T); i++)
+        bytes[i] = *static_cast<volatile u8*>(HostAddress(address + u32(i)));
+      std::memcpy(&value, bytes, sizeof(T));
+    }
+    else
+    {
+      std::memcpy(&value, HostAddress(address), sizeof(T));
+    }
     return FromBigEndian(value);
   }
 
@@ -57,7 +81,17 @@ public:
   {
     static_assert(std::is_unsigned_v<T>);
     value = FromBigEndian(value);
-    std::memcpy(HostAddress(address), &value, sizeof(T));
+    if (u64(address) + sizeof(T) > (u64(1) << 32)) [[unlikely]]
+    {
+      u8 bytes[sizeof(T)];
+      std::memcpy(bytes, &value, sizeof(T));
+      for (size_t i = 0; i < sizeof(T); i++)
+        *static_cast<volatile u8*>(HostAddress(address + u32(i))) = bytes[i];
+    }
+    else
+    {
+      std::memcpy(HostAddress(address), &value, sizeof(T));
+    }
   }
 
   // The instruction at `address`. Never 0 for a fetch that worked: 0 is not a valid instruction.

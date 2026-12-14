@@ -34,6 +34,8 @@ constexpr u32 cmplwi(u32 crf, u32 ra, u32 uimm) { return D(10, crf << 2, ra, s32
 constexpr u32 lwz(u32 rd, s32 d, u32 ra) { return D(32, rd, ra, d); }
 constexpr u32 lwzu(u32 rd, s32 d, u32 ra) { return D(33, rd, ra, d); }
 constexpr u32 lbz(u32 rd, s32 d, u32 ra) { return D(34, rd, ra, d); }
+constexpr u32 lhz(u32 rd, s32 d, u32 ra) { return D(40, rd, ra, d); }
+constexpr u32 sth(u32 rs, s32 d, u32 ra) { return D(44, rs, ra, d); }
 constexpr u32 stw(u32 rs, s32 d, u32 ra) { return D(36, rs, ra, d); }
 constexpr u32 stwu(u32 rs, s32 d, u32 ra) { return D(37, rs, ra, d); }
 constexpr u32 lfd(u32 fd, s32 d, u32 ra) { return D(50, fd, ra, d); }
