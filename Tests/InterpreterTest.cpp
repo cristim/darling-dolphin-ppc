@@ -953,7 +953,8 @@ void TestArithOverflowUnderflow()
     ADD,
     SUB,
     MUL,
-    DIV
+    DIV,
+    DIVS
   };
   struct Case
   {
@@ -1037,6 +1038,12 @@ void TestArithOverflowUnderflow()
       {"denormal*1 NI UE", MUL, SMALLEST_DENORMAL, ONE, NI, UE, 0, PLUS_ZERO},
       // NI: a denormal divisor is zero
       {"1/denormal NI", DIV, ONE, SMALLEST_DENORMAL, NI, 0, INF, FX | ZX | PLUS_INF},
+      // NI: a denormal dividend is zero too, so denormal/denormal is 0/0
+      {"denormal/denormal NI", DIV, SMALLEST_DENORMAL, SMALLEST_DENORMAL, NI, 0, 0x7ff8000000000000,
+       FX | 0x20000000 | 0x00200000 | 0x11000},
+      // NI: a denormal dividend is zero when the divisor is normal too
+      {"denormal/min NI", DIV, LARGEST_DENORMAL, MIN_NORMAL, NI, 0, 0, PLUS_ZERO},
+      {"denormal/min NI single", DIVS, LARGEST_DENORMAL, MIN_NORMAL, NI, 0, 0, PLUS_ZERO},
   };
   for (const Case& c : cases)
   {
@@ -1054,6 +1061,9 @@ void TestArithOverflowUnderflow()
       break;
     case MUL:
       op = fmul(2, 1, 3);
+      break;
+    case DIVS:
+      op = fdivs(2, 1, 3);
       break;
     default:
       op = fdiv(2, 1, 3);

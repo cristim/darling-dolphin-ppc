@@ -372,7 +372,8 @@ void Jit64::fp_arith_double(UGeckoInstruction inst)
     RCOpArg Rarg2_guard = fpr.Use(arg2, RCMode::Read);
     RegCache::Realize(Ra_guard, Rarg2_guard);
     const bool is_div = op5 == 18;
-    EmitDoubleFiniteGuard(Ra_guard, is_div && a == arg2, cold_fixups, true);
+    // A zero or denormal dividend or divisor (zero under NI=1) is for the interpreter
+    EmitDoubleFiniteGuard(Ra_guard, is_div, cold_fixups, true);
     if (a != arg2)
       EmitDoubleFiniteGuard(Rarg2_guard, is_div, cold_fixups, false);
   }
@@ -562,8 +563,8 @@ void Jit64::fp_arith_single(UGeckoInstruction inst)
     }
     else
     {
-      // A zero or denormal divisor (zero under NI=1) is for the interpreter
-      EmitDoubleFiniteGuard(Ra_guard, op5 == 18 && a == b, cold_fixups, true);
+      // A zero or denormal dividend or divisor (zero under NI=1) is for the interpreter
+      EmitDoubleFiniteGuard(Ra_guard, op5 == 18, cold_fixups, true);
       if (use_b && b != a)
         EmitDoubleFiniteGuard(Rb_guard, op5 == 18, cold_fixups, false);
       if (use_c && c != a && c != b)

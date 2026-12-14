@@ -308,9 +308,15 @@ inline FPResult NI_mul(PowerPC::PowerPCState& ppc_state, double a, double b)
 
 inline FPResult NI_div(PowerPC::PowerPCState& ppc_state, double a, double b)
 {
-  // Under NI a denormal divisor is zero, as on aarch64 (FZ); x86 has no DAZ here
-  if (ppc_state.fpscr.NI && (std::bit_cast<u64>(b) & Common::DOUBLE_EXP) == 0)
-    b = std::copysign(0.0, b);
+  // Under NI a denormal operand is zero, as on the host (aarch64 FZ, x86 DAZ); flushing here keeps
+  // the ZX and VXZDZ tests below on the guest value
+  if (ppc_state.fpscr.NI)
+  {
+    if ((std::bit_cast<u64>(a) & Common::DOUBLE_EXP) == 0)
+      a = std::copysign(0.0, a);
+    if ((std::bit_cast<u64>(b) & Common::DOUBLE_EXP) == 0)
+      b = std::copysign(0.0, b);
+  }
   FPResult result{a / b};
 
   if (std::isinf(result.value))
