@@ -242,10 +242,14 @@ void Jit64::EmitDoubleFiniteGuard(const OpArg& rx, bool nonzero,
     MOV(64, R(RSCRATCH), rx);
 
   SHL(64, R(RSCRATCH), Imm8(1));
-  if (nonzero)
-    cold_fixups.push_back(J_CC(CC_Z, Jump::Near));
   CMP(64, R(RSCRATCH), R(RSCRATCH2));
   cold_fixups.push_back(J_CC(CC_AE, Jump::Near));
+  if (nonzero)
+  {
+    // A zero or denormal exponent: under FPSCR.NI=1 the host (DAZ) reads a denormal as zero too
+    SHR(64, R(RSCRATCH), Imm8(53));
+    cold_fixups.push_back(J_CC(CC_Z, Jump::Near));
+  }
 }
 
 const u8* Jit64::EmitDoubleColdFallback(UGeckoInstruction inst,
@@ -1511,9 +1515,10 @@ void Jit64::fctiwx(UGeckoInstruction inst)
   EmitUpdateFIFR(RSCRATCH, RSCRATCH2, value);
 }
 
-// Guarded fast path for frsp: zero and finite doubles whose magnitude is a normal single or larger
-// (an overflow rounds to Inf or FLT_MAX in the host's mode, as the interpreter's cast does). A NaN,
-// Inf or operand below the smallest single normal (which NI=1 flushes) falls back.
+// Guarded fast path for frsp: zero and finite doubles whose magnitude is from the smallest single
+// normal up to below 2^127, so neither OX nor UX can be raised. A NaN, Inf, an operand below the
+// smallest single normal (which NI=1 flushes, and which can raise UX) or one that can overflow
+// (OX) falls back.
 void Jit64::frspx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -1529,7 +1534,7 @@ void Jit64::frspx(UGeckoInstruction inst)
   {
     RCOpArg Rb = fpr.Use(b, RCMode::Read);
     RegCache::Realize(Rb);
-    EmitConversionGuard(Rb, 0x381, 0x7ffULL << 53, cold_fixups);
+    EmitConversionGuard(Rb, 0x381, 0x47eULL << 53, cold_fixups);
   }
   EmitDoubleColdFallback(inst, cold_fixups);
 

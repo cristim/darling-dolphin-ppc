@@ -619,7 +619,13 @@ void EmuCodeBlock::Force25BitPrecision(X64Reg output, const OpArg& input, X64Reg
 alignas(16) static const __m128i double_qnan_bit = _mm_set_epi64x(0xffffffffffffffff,
                                                                   0xfff7ffffffffffff);
 
+// 2^-149, the value of one unit of a single denormal's fraction
+alignas(16) static const u64 double_single_denormal_unit[2] = {u64(1023 - 149) << 52,
+                                                               u64(1023 - 149) << 52};
+
 // Converting single->double is a bit easier because all single denormals are double normals.
+// With MXCSR.DAZ set (FPSCR.NI=1) CVTSS2SD reads a denormal as zero, so those take a far path that
+// builds the double from the fraction, as the interpreter's bit conversion does.
 void EmuCodeBlock::ConvertSingleToDouble(X64Reg dst, X64Reg src, bool src_is_gpr)
 {
   X64Reg gprsrc = src_is_gpr ? src : RSCRATCH;
@@ -637,6 +643,12 @@ void EmuCodeBlock::ConvertSingleToDouble(X64Reg dst, X64Reg src, bool src_is_gpr
   UCOMISS(dst, R(dst));
   CVTSS2SD(dst, R(dst));
   FixupBranch nanConversion = J_CC(CC_P, Jump::Near);
+  // A zero keeps the signed zero CVTSS2SD made; only a denormal (exponent 0, fraction != 0) leaves
+  TEST(32, R(gprsrc), Imm32(0x7f800000));
+  FixupBranch notDenormalOrZero = J_CC(CC_NZ, Jump::Near);
+  TEST(32, R(gprsrc), Imm32(0x007fffff));
+  FixupBranch denormal = J_CC(CC_NZ, Jump::Near);
+  SetJumpTarget(notDenormalOrZero);
 
   SwitchToFarCode();
   SetJumpTarget(nanConversion);
@@ -644,10 +656,25 @@ void EmuCodeBlock::ConvertSingleToDouble(X64Reg dst, X64Reg src, bool src_is_gpr
   FixupBranch continue1 = J_CC(CC_NZ, Jump::Near);
   ANDPD(dst, MConst(double_qnan_bit));
   FixupBranch continue2 = J(Jump::Near);
+
+  // gprsrc is RSCRATCH, which the caller does not need afterwards
+  SetJumpTarget(denormal);
+  TEST(32, R(gprsrc), Imm32(0x80000000));
+  FixupBranch negative = J_CC(CC_NZ, Jump::Near);
+  AND(32, R(gprsrc), Imm32(0x007fffff));
+  FixupBranch converted = J(Jump::Near);
+  SetJumpTarget(negative);
+  AND(32, R(gprsrc), Imm32(0x007fffff));
+  NEG(64, R(gprsrc));
+  SetJumpTarget(converted);
+  CVTSI2SD(dst, R(gprsrc));
+  MULSD(dst, MConst(double_single_denormal_unit));
+  FixupBranch continue3 = J(Jump::Near);
   SwitchToNearCode();
 
   SetJumpTarget(continue1);
   SetJumpTarget(continue2);
+  SetJumpTarget(continue3);
   MOVDDUP(dst, R(dst));
 }
 

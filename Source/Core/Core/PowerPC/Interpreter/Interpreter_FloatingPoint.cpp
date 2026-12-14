@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 
+#include <bit>
 #include <cmath>
 #include <utility>
 
@@ -30,6 +31,40 @@ void SetFI(PowerPC::PowerPCState& ppc_state, u32 FI)
     SetFPException(ppc_state, FPSCR_XX);
   }
   ppc_state.fpscr.FI = FI;
+}
+
+// A finite nonzero double as m * 2^exponent with m in [1, 2), and m rounded to the 24 bits of a
+// single in the current rounding mode (rounded, which can reach 2). This is the result of frsp
+// with an unbounded exponent range, which Book I rounds before it checks for overflow and
+// underflow.
+struct UnboundedSingle
+{
+  double m;
+  double rounded;
+  int exponent;
+};
+
+UnboundedSingle RoundToSingleUnbounded(double value)
+{
+  const u64 bits = std::bit_cast<u64>(value);
+  const u64 sign = bits & Common::DOUBLE_SIGN;
+  u64 fraction = bits & Common::DOUBLE_FRAC;
+  const int biased = static_cast<int>((bits & Common::DOUBLE_EXP) >> Common::DOUBLE_FRAC_WIDTH);
+  int exponent = biased - 1023;
+  if (biased == 0)
+  {
+    const int top = 63 - std::countl_zero(fraction);
+    exponent = top - 1074;
+    fraction = (fraction << (Common::DOUBLE_FRAC_WIDTH - top)) & Common::DOUBLE_FRAC;
+  }
+  const double m =
+      std::bit_cast<double>(sign | (u64{1023} << Common::DOUBLE_FRAC_WIDTH) | fraction);
+  return {m, static_cast<double>(static_cast<float>(m)), exponent};
+}
+
+double ScaleByPowerOfTwo(double value, int exponent)
+{
+  return value * std::bit_cast<double>(u64(1023 + exponent) << Common::DOUBLE_FRAC_WIDTH);
 }
 
 // Round a number to an integer in the same direction as the CPU rounding mode,
@@ -331,10 +366,52 @@ void Interpreter::frspx(Interpreter& interpreter, UGeckoInstruction inst)  // ro
   }
   else
   {
-    SetFI(ppc_state, b != rounded);
-    ppc_state.fpscr.FR = fabs(rounded) > fabs(b);
-    ppc_state.UpdateFPRFSingle(rounded);
-    ppc_state.ps[inst.FD].Fill(rounded);
+    // Book I Appendix A.1 (Round to Single-Precision Model), on the result rounded with an
+    // unbounded exponent: overflow is an exponent of 128 or more, underflow is a tiny operand
+    // (below 2^-126, before rounding) that loses accuracy, or any tiny operand when UE=1.
+    // An enabled exception stores the rounded result scaled by 2^-192 (overflow) or 2^192
+    // (underflow); a disabled one stores the cast.
+    bool scaled = false;
+    int scale = 0;
+    u32 flag = 0;
+    UnboundedSingle unbounded{};
+    if (b != 0.0 && !std::isinf(b))
+    {
+      unbounded = RoundToSingleUnbounded(b);
+      const bool overflow = unbounded.exponent + (std::fabs(unbounded.rounded) >= 2.0) >= 128;
+      const bool tiny = unbounded.exponent < -126;
+      if (overflow)
+      {
+        flag = FPSCR_OX;
+        scaled = ppc_state.fpscr.OE;
+        scale = -192;
+      }
+      else if (tiny && (ppc_state.fpscr.UE || b != rounded))
+      {
+        flag = FPSCR_UX;
+        scaled = ppc_state.fpscr.UE;
+        scale = 192;
+      }
+    }
+
+    if (flag != 0)
+      SetFPException(ppc_state, flag);
+
+    if (scaled)
+    {
+      const double result = ScaleByPowerOfTwo(unbounded.rounded, unbounded.exponent + scale);
+      SetFI(ppc_state, unbounded.rounded != unbounded.m);
+      ppc_state.fpscr.FR = std::fabs(unbounded.rounded) > std::fabs(unbounded.m);
+      ppc_state.UpdateFPRFDouble(result);
+      ppc_state.ps[inst.FD].Fill(result);
+    }
+    else
+    {
+      SetFI(ppc_state, b != rounded);
+      ppc_state.fpscr.FR = fabs(rounded) > fabs(b);
+      ppc_state.UpdateFPRFSingle(rounded);
+      ppc_state.ps[inst.FD].Fill(rounded);
+    }
   }
 
   if (inst.Rc)
@@ -558,8 +635,9 @@ void Interpreter::fresx(Interpreter& interpreter, UGeckoInstruction inst)
     SetFPException(ppc_state, FPSCR_ZX);
     ppc_state.fpscr.ClearFIFR();
 
+    // Under NI a denormal compares equal to zero; the result must come from the signed zero
     if (ppc_state.fpscr.ZE == 0)
-      compute_result(b);
+      compute_result(std::copysign(0.0, b));
   }
   else if (Common::IsSNAN(b))
   {
@@ -605,8 +683,9 @@ void Interpreter::frsqrtex(Interpreter& interpreter, UGeckoInstruction inst)
     SetFPException(ppc_state, FPSCR_ZX);
     ppc_state.fpscr.ClearFIFR();
 
+    // Under NI a denormal compares equal to zero; the result must come from the signed zero
     if (ppc_state.fpscr.ZE == 0)
-      compute_result(b);
+      compute_result(std::copysign(0.0, b));
   }
   else if (Common::IsSNAN(b))
   {

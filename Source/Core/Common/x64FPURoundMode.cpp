@@ -18,6 +18,9 @@ void SetSIMDMode(RoundMode rounding_mode, bool non_ieee_mode)
   const u32 EXCEPTION_MASK = 0x1F80;
   // Flush-To-Zero (non-IEEE mode: denormal outputs are set to +/- 0)
   const u32 FTZ = 0x8000;
+  // Denormals-Are-Zero (denormal inputs are read as +/- 0); the 750CL zeroes denormal operands in
+  // non-IEEE mode, and AArch64's FZ does so too
+  const u32 DAZ = 0x0040;
   // lookup table for FPSCR.RN-to-MXCSR.RC translation
   static const u32 simd_rounding_table[] = {
       (0 << 13) | EXCEPTION_MASK,  // nearest
@@ -29,7 +32,7 @@ void SetSIMDMode(RoundMode rounding_mode, bool non_ieee_mode)
 
   if (non_ieee_mode)
   {
-    csr |= FTZ;
+    csr |= FTZ | DAZ;
   }
   _mm_setcsr(csr);
 }

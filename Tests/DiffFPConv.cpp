@@ -39,6 +39,8 @@ constexpr u32 Mtfsb1(u32 bit) { return A(bit, 0, 0, 0, 38); }
 
 constexpr u32 FPSCR_NI = 4;
 constexpr u32 FPSCR_XE = 0x08;
+constexpr u32 FPSCR_UE = 0x20;
+constexpr u32 FPSCR_OE = 0x40;
 constexpr u32 FPSCR_VE = 0x80;
 
 constexpr u64 SPECIALS[] = {
@@ -244,6 +246,8 @@ std::vector<Case> FPConvEdgeCases()
       const std::string tag = "rn" + std::to_string(rn) + "ni" + std::to_string(ni >> 2);
       modes.push_back({tag + "-clean", ni | rn});
       modes.push_back({tag + "-ve-xe", ni | rn | FPSCR_VE | FPSCR_XE});
+      modes.push_back({tag + "-oe", ni | rn | FPSCR_OE});
+      modes.push_back({tag + "-ue", ni | rn | FPSCR_UE});
       modes.push_back({tag + "-sticky", ni | rn | 0x0006f000u | 0x02000000u});
     }
   }

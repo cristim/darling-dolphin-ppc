@@ -505,9 +505,10 @@ void JitArm64::EmitUpdateFIFR(ARM64Reg x_result, ARM64Reg x_in, ARM64Reg w_fpscr
   STR(IndexType::Unsigned, w_fpscr, PPC_REG, PPCSTATE_OFF(fpscr));
 }
 
-// Guarded fast path for frsp: zero and finite doubles whose magnitude is a normal single or larger
-// (an overflow rounds to Inf or FLT_MAX in the host's mode, as the interpreter's cast does). A NaN,
-// Inf or operand below the smallest single normal (which NI=1 flushes) falls back.
+// Guarded fast path for frsp: zero and finite doubles whose magnitude is from the smallest single
+// normal up to below 2^127, so neither OX nor UX can be raised. A NaN, Inf, an operand below the
+// smallest single normal (which NI=1 flushes, and which can raise UX) or one that can overflow
+// (OX) falls back.
 void JitArm64::frspx(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -531,7 +532,7 @@ void JitArm64::frspx(UGeckoInstruction inst)
 
   m_float_emit.FMOV(XA, VB);
   LSL(XB, XA, 1);
-  EmitConversionGuard(inst, XB, XA, XC, WA, 0x381, 0x7ffULL << 53);
+  EmitConversionGuard(inst, XB, XA, XC, WA, 0x381, 0x47eULL << 53);
 
   const ARM64Reg VD = fpr.RW(d, RegType::DuplicatedSingle);
   m_float_emit.FCVT(32, 64, EncodeRegToDouble(VD), VB);

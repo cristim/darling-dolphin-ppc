@@ -163,6 +163,11 @@ public:
     // Called from inside the block of an mftb, so no poll comes between the request and the loop
     if (interrupt_on_time_base)
       context->GetInterpreter().RequestInterrupt();
+    if (invalidator)
+    {
+      context->GetMMU().Write<u32>(invalidate_word, invalidate_address);
+      invalidator->InvalidateCode(invalidate_address, 4);
+    }
     return 0x0000000123456789ull;
   }
 
@@ -179,6 +184,11 @@ public:
   u32 interrupt_target = 0;
   u32 interrupt_r3 = 0;
   bool interrupt_on_time_base = false;
+  // When set, TimeBase stores invalidate_word at invalidate_address and has this context, another
+  // thread of the process, invalidate it: the request is pending for this one from then on
+  PowerPC::CPUContext* invalidator = nullptr;
+  u32 invalidate_address = 0;
+  u32 invalidate_word = 0;
   u32 stop_pc = 0;
   int icbis = 0;
   u32 icbi_address = 0;
@@ -735,6 +745,181 @@ void TestRoundingModes()
   {
     m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), mtfsfi(7, ni), fadd(3, 1, 2), stfd(3, 16, 4)});
     CHECK_EQ(m.mmu.Read<u64>(DATA + 16), ni ? u64(0) : std::bit_cast<u64>(0.5 * min_normal));
+  }
+
+  Common::FPU::LoadDefaultSIMDState();
+}
+
+// frsp raises OX on an overflow and UX on an underflow (Book I Appendix A.1). With OE or UE
+// clear the result is the cast; with it set, the single-rounded result is scaled by 2^-192 or
+// 2^192 and FEX is set. Expected results are written out by hand, not computed with the code
+// under test.
+void TestFrspOverflowUnderflow()
+{
+  constexpr u32 FX = 0x80000000, FEX = 0x40000000, OX = 0x10000000, UX = 0x08000000;
+  constexpr u32 XX = 0x02000000, FR = 0x00040000, FI = 0x00020000;
+  constexpr u32 PLUS_INF = 5 << 12, MINUS_NORMAL = 8 << 12, PLUS_NORMAL = 4 << 12;
+  constexpr u32 PLUS_DENORMAL = 0x14 << 12, PLUS_ZERO = 2 << 12;
+  constexpr u32 OE = 4, UE = 2, NI = 4;
+  struct Case
+  {
+    const char* name;
+    u64 input;
+    u32 rn;         // FPSCR[RN], with FPSCR[NI] as bit 2
+    u32 enables;    // FPSCR[VE OE UE ZE], as the field 6 immediate
+    u64 result;
+    u32 fpscr;      // everything but RN, NI and the enable bits
+  };
+  const Case cases[] = {
+      {"2^128 RN", 0x47f0000000000000, 0, 0, 0x7ff0000000000000, FX | OX | XX | FR | FI | PLUS_INF},
+      {"2^128 RZ", 0x47f0000000000000, 1, 0, 0x47efffffe0000000, FX | OX | XX | FI | PLUS_NORMAL},
+      {"-2^128 RP", 0xc7f0000000000000, 2, 0, 0xc7efffffe0000000, FX | OX | XX | FI | MINUS_NORMAL},
+      {"FLT_MAX", 0x47efffffe0000000, 0, 0, 0x47efffffe0000000, PLUS_NORMAL},
+      {"below the tie", 0x47efffffefffffff, 0, 0, 0x47efffffe0000000, FX | XX | FI | PLUS_NORMAL},
+      {"the tie", 0x47effffff0000000, 0, 0, 0x7ff0000000000000, FX | OX | XX | FR | FI | PLUS_INF},
+      {"2^128 OE", 0x47f0000000000000, 0, OE, 0x3bf0000000000000, FX | FEX | OX | PLUS_NORMAL},
+      {"inexact OE", 0x47f0000000000001, 0, OE, 0x3bf0000000000000,
+       FX | FEX | OX | XX | FI | PLUS_NORMAL},
+      {"2^-127+ UE=0", 0x3800000000000001, 0, 0, 0x3800000000000000,
+       FX | UX | XX | FI | PLUS_DENORMAL},
+      {"2^-127 UE=0", 0x3800000000000000, 0, 0, 0x3800000000000000, PLUS_DENORMAL},
+      {"2^-127 NI", 0x3800000000000000, NI, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"2^-1074 UE=0", 0x0000000000000001, 0, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
+      {"2^-127 UE", 0x3800000000000000, 0, UE, 0x4400000000000000, FX | FEX | UX | PLUS_NORMAL},
+      {"2^-127+ UE", 0x3800000000000001, 0, UE, 0x4400000000000000,
+       FX | FEX | UX | XX | FI | PLUS_NORMAL},
+      {"2^-1074 UE", 0x0000000000000001, 0, UE, 0x08d0000000000000, FX | FEX | UX | PLUS_NORMAL},
+      {"2^-126 UE", 0x3810000000000000, 0, UE, 0x3810000000000000, PLUS_NORMAL},
+  };
+  for (const Case& c : cases)
+  {
+    Machine m;
+    m.mmu.Write<u64>(c.input, DATA);
+    m.Run({li(4, DATA), lfd(1, 0, 4), mtfsfi(6, c.enables), mtfsfi(7, c.rn), frsp(2, 1), mffs(3),
+           stfd(2, 16, 4), stfd(3, 24, 4)});
+    const int failures = s_failures;
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 16), c.result);
+    CHECK_EQ(u32(m.mmu.Read<u64>(DATA + 24)) & ~0xffu, c.fpscr);
+    if (s_failures != failures)
+      std::printf("frsp case \"%s\"\n", c.name);
+  }
+  Common::FPU::LoadDefaultSIMDState();
+}
+
+// Non-IEEE mode treats a denormal operand as zero (750CL manual, Table 2-24), so the host must
+// flush denormal inputs as well as outputs; AArch64's FZ does and x86's MXCSR needs DAZ for it.
+void TestNonIeeeDenormalInputs()
+{
+  constexpr u32 FSEL = (63u << 26) | (23 << 1);
+  constexpr u32 FMUL = (63u << 26) | (25 << 1);
+  const u64 denormal = 1;  // 2^-1074
+  const double two60 = std::bit_cast<double>(u64(1023 + 60) << 52);
+
+  Machine m;
+  m.mmu.Write<u64>(denormal, DATA);
+  m.mmu.Write<u64>(denormal | (u64(1) << 63), DATA + 8);
+  m.mmu.Write<u64>(std::bit_cast<u64>(0.0), DATA + 16);
+  m.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA + 24);
+  m.mmu.Write<u64>(std::bit_cast<u64>(2.0), DATA + 32);
+  m.mmu.Write<u64>(std::bit_cast<u64>(two60), DATA + 40);
+  for (const u32 ni : {0u, 4u})
+  {
+    // f1 = denormal, f2 = -denormal, f3 = 0.0, f4 = 1.0, f5 = 2.0, f6 = 2^60
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), lfd(3, 16, 4), lfd(4, 24, 4), lfd(5, 32, 4),
+           lfd(6, 40, 4), mtfsfi(7, ni), fcmpu(0, 1, 3), mffs(9), stfd(9, 48, 4),
+           FSEL | (7u << 21) | (2u << 16) | (4u << 11) | (5u << 6), stfd(7, 56, 4),
+           FMUL | (8u << 21) | (1u << 16) | (6u << 6), stfd(8, 64, 4)});
+    // The compare is EQ (2) when the denormal reads as zero, else GT (4)
+    CHECK_EQ((u32(m.mmu.Read<u64>(DATA + 48)) >> 12) & 0xf, (ni ? 2u : 4u));
+    // fsel takes frC when the selector is >= -0.0, which -denormal is only once flushed
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 56), (std::bit_cast<u64>(ni ? 2.0 : 1.0)));
+    // 2^-1074 * 2^60 is a normal number unless the denormal operand is zero
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 64), (ni ? u64(0) : u64(9) << 52));
+  }
+
+  // Loads, stores and moves are not arithmetic: NI=1 must not flush a denormal through them
+  constexpr u32 LFS = 48u << 26;
+  constexpr u32 STFS = 52u << 26;
+  constexpr u32 FMR = (63u << 26) | (72 << 1);
+  m.mmu.Write<u32>(0x00400000, DATA);                          // a denormal single
+  m.mmu.Write<u64>(std::bit_cast<u64>(0x1p-130), DATA + 8);  // converts to a denormal single
+  m.Run({li(4, DATA), mtfsfi(7, 4), LFS | (1u << 21) | (4u << 16) | 0, FMR | (2u << 21) | (1u << 11),
+         stfd(2, 16, 4), STFS | (2u << 21) | (4u << 16) | 24, lfd(3, 8, 4),
+         STFS | (3u << 21) | (4u << 16) | 28});
+  CHECK_EQ(m.mmu.Read<u64>(DATA + 16), 0x3800000000000000ull);  // lfs then fmr, exact
+  CHECK_EQ(m.mmu.Read<u32>(DATA + 24), 0x00400000u);            // stfs of the denormal double
+  CHECK_EQ(m.mmu.Read<u32>(DATA + 28), 0x00080000u);            // stfs denormalises 2^-130
+
+  // fres and frsqrte of a denormal under NI=1 read it as a signed zero: ZX and an infinity, with
+  // FPRF +inf (0x5) or -inf (0x9), and no VXSQRT for a negative one
+  constexpr u32 FRES = (59u << 26) | (24 << 1);
+  constexpr u32 FRSQRTE = (63u << 26) | (26 << 1);
+  constexpr u32 FPSCR_ZX_BIT = 1u << (31 - 5);
+  constexpr u32 FPSCR_VXSQRT = 1u << (31 - 22);
+  constexpr u64 INF_BITS = 0x7ff0000000000000ull;
+  constexpr u64 NINF_BITS = 0xfff0000000000000ull;
+  Machine r;
+  r.mmu.Write<u64>(denormal, DATA);
+  r.mmu.Write<u64>(denormal | (u64(1) << 63), DATA + 8);
+  // ZX and VXSQRT are sticky, so each case clears them first (fields 1 and 5)
+  const std::vector<u32> clear = {mtfsfi(1, 0), mtfsfi(5, 0)};
+  std::vector<u32> code = {li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), mtfsfi(7, 4)};
+  u32 offset = 16;
+  for (const u32 op : {FRES, FRSQRTE})
+  {
+    for (const u32 src : {1u, 2u})
+    {
+      code.insert(code.end(), clear.begin(), clear.end());
+      code.insert(code.end(), {op | (3u << 21) | (src << 11), mffs(9), stfd(9, s32(offset), 4),
+                               stfd(3, s32(offset + 8), 4)});
+      offset += 16;
+    }
+  }
+  r.Run(code);
+  const u32 fres_fpscrs[] = {u32(r.mmu.Read<u64>(DATA + 16)), u32(r.mmu.Read<u64>(DATA + 32)),
+                             u32(r.mmu.Read<u64>(DATA + 48)), u32(r.mmu.Read<u64>(DATA + 64))};
+  const u32 expected_fprf[] = {0x5, 0x9, 0x5, 0x9};
+  for (int i = 0; i < 4; i++)
+  {
+    CHECK_EQ(((fres_fpscrs[i] & FPSCR_ZX_BIT) != 0), true);
+    CHECK_EQ(((fres_fpscrs[i] >> 12) & 0x1f), expected_fprf[i]);
+    CHECK_EQ(((fres_fpscrs[i] & FPSCR_VXSQRT) != 0), false);
+  }
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 24), INF_BITS);
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 40), NINF_BITS);
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 56), INF_BITS);
+  CHECK_EQ(r.mmu.Read<u64>(DATA + 72), NINF_BITS);
+
+  // lfs of a negative denormal single and of -0.0f is exact under NI=1, so the sign survives
+  Machine l;
+  l.mmu.Write<u32>(0x80400000, DATA);
+  l.mmu.Write<u32>(0x80000000, DATA + 4);
+  l.Run({li(4, DATA), mtfsfi(7, 4), LFS | (1u << 21) | (4u << 16) | 0, stfd(1, 16, 4),
+         LFS | (2u << 21) | (4u << 16) | 4, stfd(2, 24, 4)});
+  CHECK_EQ(l.mmu.Read<u64>(DATA + 16), 0xB800000000000000ull);
+  CHECK_EQ(l.mmu.Read<u64>(DATA + 24), 0x8000000000000000ull);
+
+  // A denormal divisor is zero under NI=1: x / denormal raises ZX, denormal / denormal is 0 / 0
+  // (VXZDZ, default NaN). Jit64 must not run these natively, where the flags would be lost.
+  constexpr u32 FDIV = (63u << 26) | (18 << 1);
+  constexpr u32 FPSCR_ZX = 1u << (31 - 5);
+  constexpr u32 FPSCR_VXZDZ = 1u << (31 - 10);
+  Machine d;
+  d.mmu.Write<u64>(std::bit_cast<u64>(1.0), DATA);
+  d.mmu.Write<u64>(denormal, DATA + 8);
+  d.mmu.Write<u64>(denormal | (u64(1) << 63), DATA + 16);
+  for (const u32 ni : {0u, 4u})
+  {
+    d.Run({li(4, DATA), lfd(1, 0, 4), lfd(2, 8, 4), lfd(3, 16, 4), mtfsfi(7, ni),
+           FDIV | (5u << 21) | (1u << 16) | (2u << 11), mffs(9), stfd(9, 32, 4),
+           stfd(5, 40, 4), mtfsfi(7, ni),
+           FDIV | (6u << 21) | (2u << 16) | (3u << 11), mffs(10), stfd(10, 48, 4), stfd(6, 56, 4)});
+    const u32 zero_divide_fpscr = u32(d.mmu.Read<u64>(DATA + 32));
+    CHECK_EQ(((zero_divide_fpscr & FPSCR_ZX) != 0), (ni != 0));
+    CHECK_EQ(d.mmu.Read<u64>(DATA + 40), 0x7ff0000000000000ull);
+    const u32 zero_by_zero_fpscr = u32(d.mmu.Read<u64>(DATA + 48));
+    CHECK_EQ(((zero_by_zero_fpscr & FPSCR_VXZDZ) != 0), (ni != 0));
+    CHECK_EQ(d.mmu.Read<u64>(DATA + 56), (ni ? 0x7ff8000000000000ull : std::bit_cast<u64>(-1.0)));
   }
 
   Common::FPU::LoadDefaultSIMDState();
@@ -2132,6 +2317,84 @@ ChildResult RunInChild(void (*function)())
   return result;
 }
 
+#ifdef _M_ARM_64
+// Counts system calls and stops the run at the last of `limit`; at each one, notes the code
+// regions of the JIT that have no free byte left
+class CountHost final : public PowerPC::Host
+{
+public:
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    for (const auto& [name, free_bytes] : context->GetFreeCodeBytes())
+    {
+      bool& full = name.substr(0, 4) == "near" ? near_full : far_full;
+      if (free_bytes != 0 || full)
+        continue;
+      // At once: the run may crash in the block that follows
+      std::fprintf(stderr, "%s full, code space size %zu\n", name.data(), code_size);
+      full = true;
+    }
+    if (++syscalls == limit)
+      context->Stop();
+  }
+  void Exception(PowerPC::PowerPCState& ppc_state) override {}
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  int syscalls = 0;
+  int limit = 0;
+  size_t code_size = 0;
+  bool near_full = false;
+  bool far_full = false;
+};
+
+// Many identical blocks fill the code regions: when a block ends exactly at the end of a region,
+// that region has no free range left, and the next block must go to another one (or clear the
+// cache) instead of reading the empty range. The sweep moves the region ends by 4 bytes per step,
+// and the sweep ends once a near and a far region were seen full (the block sizes, which vary with
+// the address space layout, decide which of them are). The child reports each to stderr as it sees
+// it, and the parent requires one: a change to the emitted code that no longer fills a region
+// exactly must fail the test, not pass it.
+void FillRegionsExactly()
+{
+  constexpr int BLOCKS = 3000;
+  bool near_full = false, far_full = false;
+  for (size_t size = 128 * 1024; size < 128 * 1024 + 256 * 16 && !(near_full && far_full);
+       size += 16)
+  {
+    Machine m(MEMORY_SIZE, CODE, size);
+    for (u32 i = 0; i < u32(BLOCKS); i++)
+    {
+      m.mmu.Write<u32>(isync(), CODE + i * 8);
+      m.mmu.Write<u32>(SC, CODE + i * 8 + 4);
+    }
+    CountHost host;
+    host.context = &m.context;
+    host.limit = BLOCKS;
+    host.code_size = size;
+    m.state.pc = CODE;
+    m.context.Run(host, 100000);
+    if (host.syscalls != BLOCKS)
+      std::abort();
+    near_full |= host.near_full;
+    far_full |= host.far_full;
+  }
+}
+
+// The JIT that translates at once is the one with regions
+void TestFullCodeRegion()
+{
+  if (g_core != PowerPC::CoreType::JIT || g_interpreted_hits != 0)
+    return;
+  const ChildResult result = RunInChild(FillRegionsExactly);
+  CHECK_EQ(result.signal, 0);
+  const bool filled = result.output.find(" full, code space size ") != std::string::npos;
+  if (!filled)
+    std::fputs(result.output.c_str(), stdout);
+  CHECK_EQ(filled, true);
+}
+#endif
+
 // What a host does in TimeBase, which a block-based core calls from inside a block (mftb)
 enum class TimeBaseAction
 {
@@ -3054,7 +3317,6 @@ void TestCollidingBlocks()
   context.SetHost(&host);
   PowerPC::PowerPCState& state = context.GetPPCState();
   PowerPC::MMU& mmu = context.GetMMU();
-  constexpr u32 BCTR = 0x4e800420;
   // A and B jump to each other through CTR, so that each is a block of its own
   mmu.Write<u32>(addi(3, 3, 1), A);
   mmu.Write<u32>(mtspr(SPR_CTR, 5), A + 4);
@@ -3309,6 +3571,306 @@ void TestLinkedIsyncDrain()
   PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
 }
 
+// The tests below run code through bctrl and blr, whose exits a JIT gives a cache of their own
+// target. A site fills its cache from the second call on, so each test calls more than once first.
+
+// A bctrl site that called a function again and again runs the function's new words after the host
+// invalidates it, or, where nothing was reported for its page, after the block's own check fails.
+void TestIndirectCacheInvalidate()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  for (const int prot : {-1, PROT_READ | PROT_EXEC})
+  {
+    if (prot >= 0)
+      PowerPC::ProtectCode(CODE, 0x1000, prot);
+    Machine m;
+    m.mmu.Write<u32>(li(3, 1), FUNCTION);
+    m.mmu.Write<u32>(BLR, FUNCTION + 4);
+    m.Load({mtspr(SPR_CTR, 7), BCTRL});
+    m.state.gpr[7] = FUNCTION;
+    for (u32 result = 1; result <= 4; result++)
+    {
+      for (int i = 0; i < 3; i++)
+      {
+        m.state.gpr[3] = 0;
+        CHECK_EQ(m.RunLoaded(2, 1000), CODE + 8);
+        CHECK_EQ(m.state.gpr[3], result);
+      }
+      m.mmu.Write<u32>(li(3, result + 1), FUNCTION);
+      if (prot >= 0)
+        m.context.InvalidateCode(FUNCTION, 4);
+    }
+    PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+  }
+}
+
+// A function that the guest rewrites and icbis before each call, from the loop that calls it through
+// bctrl, runs the word that was stored last. r10 sums the results 0 to 4.
+void TestIndirectCacheIcbiLoop()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  m.mmu.Write<u32>(li(3, 100), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  m.Run({li(6, FUNCTION), li(5, 0), addis(4, 0, 0x3860), add(4, 4, 5), stw(4, 0, 6), icbi(0, 6),
+         mtspr(SPR_CTR, 6), BCTRL, add(10, 10, 3), addi(5, 5, 1), cmpwi(0, 5, 5), bne(-36)});
+  CHECK_EQ(m.state.gpr[10], 10u);
+}
+
+// A bctrl whose target changes at every call (cycling through five functions, so no call finds the
+// last one's target), and a blr that returns now to the word after its call and now to the one after
+// that, as a function that adjusts LR does: each exit follows its register each time.
+void TestIndirectCachePolymorphic()
+{
+  constexpr u32 TABLE = DATA;
+  constexpr u32 FUNCTIONS = CODE + 0x100;
+  constexpr int COUNT = 5;
+  Machine m;
+  for (int i = 0; i < COUNT; i++)
+  {
+    m.mmu.Write<u32>(FUNCTIONS + 8 * i, TABLE + 4 * i);
+    m.mmu.Write<u32>(addi(4, 4, i + 1), FUNCTIONS + 8 * i);
+    m.mmu.Write<u32>(BLR, FUNCTIONS + 8 * i + 4);
+  }
+  // r5 is the table offset of the function to call, r3 counts the 23 calls down
+  m.state.gpr[3] = 23;
+  m.state.gpr[8] = TABLE;
+  m.Run({lwzx(10, 8, 5), mtspr(SPR_CTR, 10), BCTRL, addi(5, 5, 4), cmpwi(0, 5, 20), bne(8),
+         li(5, 0), addi(3, 3, -1), cmpwi(0, 3, 0), bne(-36)});
+  u32 expected = 0;
+  for (int i = 0, k = 0; i < 23; i++, k = (k + 1) % COUNT)
+    expected += k + 1;
+  CHECK_EQ(m.state.gpr[4], expected);
+}
+
+// A bctrl site that calls three functions in turn keeps getting the right one, and a JIT stops giving
+// it a cache after its target changed JitBaseBlockCache::INDIRECT_MEGAMORPHIC_CHANGES times.
+void TestIndirectCacheMegamorphic()
+{
+  constexpr u32 TABLE = DATA;
+  constexpr u32 FUNCTIONS = CODE + 0x100;
+  constexpr int COUNT = 3;
+  constexpr int CALLS = 40;
+  Machine m;
+  for (int i = 0; i < COUNT; i++)
+  {
+    m.mmu.Write<u32>(FUNCTIONS + 8 * i, TABLE + 4 * i);
+    m.mmu.Write<u32>(addi(4, 4, 1 << i), FUNCTIONS + 8 * i);
+    m.mmu.Write<u32>(BLR, FUNCTIONS + 8 * i + 4);
+  }
+  m.state.gpr[3] = CALLS;
+  m.state.gpr[8] = TABLE;
+  m.Run({lwzx(10, 8, 5), mtspr(SPR_CTR, 10), BCTRL, addi(5, 5, 4), cmpwi(0, 5, 4 * COUNT), bne(8),
+         li(5, 0), addi(3, 3, -1), cmpwi(0, 3, 0), bne(-36)});
+  u32 expected = 0;
+  for (int i = 0; i < CALLS; i++)
+    expected += 1 << (i % COUNT);
+  CHECK_EQ(m.state.gpr[4], expected);
+  const bool jit = g_core == PowerPC::CoreType::JIT;
+  CHECK_EQ(m.context.GetTranslationCounts().megamorphic_exits, jit ? 1u : 0u);
+}
+
+// A site that calls one function eight times, then another, and again, hits often enough to stay
+// cached: only misses in a row count against a slot.
+void TestIndirectCacheMostlyOneTarget()
+{
+  constexpr u32 TABLE = DATA;
+  constexpr u32 FUNCTIONS = CODE + 0x100;
+  constexpr int COUNT = 9;
+  constexpr int SWEEPS = 7;
+  Machine m;
+  m.mmu.Write<u32>(addi(4, 4, 1), FUNCTIONS);
+  m.mmu.Write<u32>(BLR, FUNCTIONS + 4);
+  m.mmu.Write<u32>(addi(4, 4, 100), FUNCTIONS + 8);
+  m.mmu.Write<u32>(BLR, FUNCTIONS + 12);
+  for (int i = 0; i < COUNT; i++)
+    m.mmu.Write<u32>(FUNCTIONS + (i == COUNT - 1 ? 8 : 0), TABLE + 4 * i);
+  m.state.gpr[3] = SWEEPS * COUNT;
+  m.state.gpr[8] = TABLE;
+  m.Run({lwzx(10, 8, 5), mtspr(SPR_CTR, 10), BCTRL, addi(5, 5, 4), cmpwi(0, 5, 4 * COUNT), bne(8),
+         li(5, 0), addi(3, 3, -1), cmpwi(0, 3, 0), bne(-36)});
+  CHECK_EQ(m.state.gpr[4], u32(SWEEPS * (COUNT - 1 + 100)));
+  CHECK_EQ(m.context.GetTranslationCounts().megamorphic_exits, 0u);
+}
+
+// A site whose function is invalidated again and again changes no target: the slot it fills anew each
+// time is never counted against it.
+void TestIndirectCacheInvalidatedNotMegamorphic()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_READ | PROT_EXEC);
+  Machine m;
+  m.mmu.Write<u32>(li(3, 1), FUNCTION);
+  m.mmu.Write<u32>(BLR, FUNCTION + 4);
+  m.Load({mtspr(SPR_CTR, 7), BCTRL});
+  m.state.gpr[7] = FUNCTION;
+  for (int i = 0; i < 4 * int(JitBaseBlockCache::INDIRECT_MEGAMORPHIC_CHANGES); i++)
+  {
+    m.state.gpr[3] = 0;
+    CHECK_EQ(m.RunLoaded(2, 1000), CODE + 8);
+    CHECK_EQ(m.state.gpr[3], 1u);
+    m.context.InvalidateCode(FUNCTION, 4);
+  }
+  CHECK_EQ(m.context.GetTranslationCounts().megamorphic_exits, 0u);
+  PowerPC::ProtectCode(CODE, 0x1000, PROT_NONE);
+}
+
+void TestIndirectCacheReturnsElsewhere()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  Machine m;
+  // Returns to the call's next word, or, when r6 is odd, to the one after it
+  m.mmu.Write<u32>(mfspr(0, SPR_LR), FUNCTION);
+  m.mmu.Write<u32>(rlwinm(9, 6, 2, 29, 29), FUNCTION + 4);
+  m.mmu.Write<u32>(add(0, 0, 9), FUNCTION + 8);
+  m.mmu.Write<u32>(mtspr(SPR_LR, 0), FUNCTION + 12);
+  m.mmu.Write<u32>(BLR, FUNCTION + 16);
+  m.Run({bl(FUNCTION - CODE), addi(5, 5, 1), addi(6, 6, 1), cmpwi(0, 6, 8), bne(-16)});
+  CHECK_EQ(m.state.gpr[5], 4u);
+  CHECK_EQ(m.state.gpr[6], 8u);
+}
+
+// The nested run rewrites and icbis a function that the outer run's bctrl site called three times:
+// the outer run calls it again, from the same site, and runs the new word. The outer run's registers
+// are its own, as the nested run restores them.
+void TestIndirectCacheNested()
+{
+  constexpr u32 FUNCTION = NestedHost::NESTED_CODE + 0x40;
+  const u32 word = addi(4, 4, 10);
+  NestedHost host;
+  std::vector<u32> nested = {addis(11, 0, s32(word >> 16)), addi(11, 11, s32(word & 0xffff)),
+                             li(12, FUNCTION), stw(11, 0, 12), icbi(0, 12), SC};
+  nested.resize(0x40 / 4, ori(0, 0, 0));
+  nested.push_back(addi(4, 4, 1));
+  nested.push_back(BLR);
+  const PowerPC::PowerPCState state = RunNested(
+      host,
+      {li(8, FUNCTION), mtspr(SPR_CTR, 8), BCTRL, addi(5, 5, 1), cmpwi(0, 5, 3), bne(-16), SC,
+       li(5, 2), b(-28)},
+      nested);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(state.gpr[4], 13u);
+  CHECK_EQ(state.gpr[5], 3u);
+}
+
+class IndirectClearHost final : public PowerPC::Host
+{
+public:
+  static constexpr u32 FUNCTION = CODE + 0x100;
+
+  // The first two system calls clear the cache, and rewrite the function without invalidating it:
+  // after a clear nothing may run a block that was translated before it
+  void SystemCall(PowerPC::PowerPCState& ppc_state, u32 inst) override
+  {
+    if (++syscalls > 2)
+    {
+      context->Stop();
+      return;
+    }
+    context->ClearCache();
+    mmu->Write<u32>(li(7, 1 + syscalls), FUNCTION);
+  }
+
+  void Exception(PowerPC::PowerPCState& ppc_state) override { exceptions++; }
+  u64 TimeBase() override { return 0; }
+
+  PowerPC::CPUContext* context = nullptr;
+  PowerPC::MMU* mmu = nullptr;
+  int syscalls = 0;
+  int exceptions = 0;
+};
+
+// A loop that calls a function through bctrl runs the function's new word after the host cleared the
+// cache: the clear leaves no block, and no slot that remembers one, for the call to jump to.
+void TestIndirectCacheClear()
+{
+  Machine m;
+  m.Load({li(8, IndirectClearHost::FUNCTION), mtspr(SPR_CTR, 8), BCTRL, addi(5, 5, 1),
+          cmpwi(0, 5, 3), bne(-16), SC, li(5, 2), b(-28)});
+  m.mmu.Write<u32>(li(7, 1), IndirectClearHost::FUNCTION);
+  m.mmu.Write<u32>(BLR, IndirectClearHost::FUNCTION + 4);
+  IndirectClearHost host;
+  host.context = &m.context;
+  host.mmu = &m.mmu;
+  m.state.pc = CODE;
+  CHECK_EQ(m.context.Run(host, 1000000) == PowerPC::RunEnd::Stop, true);
+  CHECK_EQ(host.syscalls, 3);
+  CHECK_EQ(host.exceptions, 0);
+  CHECK_EQ(m.state.gpr[7], 3u);
+}
+
+// The reader calls a function through bctrl until it returns 2, and the writer, running meanwhile,
+// rewrites the function and invalidates it. The reader's hits skip the poll of its dispatcher, so
+// it sees the invalidation at the poll of its downcount, and must end.
+void TestIndirectCacheCrossThread()
+{
+  constexpr u32 FUNCTION = CODE + 0x100;
+  constexpr u32 READER = 0x2000;
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_READ | PROT_EXEC);
+  Machine writer;
+  Machine reader(writer);
+  reader.code_start = READER;
+  writer.mmu.Write<u32>(li(3, 1), FUNCTION);
+  writer.mmu.Write<u32>(BLR, FUNCTION + 4);
+  reader.Load({mtspr(SPR_CTR, 7), BCTRL, cmpwi(0, 3, 2), bne(-12)});
+  reader.state.gpr[7] = FUNCTION;
+
+  std::atomic<bool> done = false;
+  u32 reader_end = 0;
+  std::thread reader_thread([&] {
+    reader_end = reader.RunLoaded(4, 1 << 30);
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  writer.mmu.Write<u32>(li(3, 2), FUNCTION);
+  writer.context.InvalidateCode(FUNCTION, 4);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  if (!done)
+  {
+    std::printf("%s:%d: the reader never saw the invalidation\n", __FILE__, __LINE__);
+    std::fflush(stdout);
+    _exit(1);
+  }
+  reader_thread.join();
+  CHECK_EQ(reader_end, READER + 16);
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_NONE);
+}
+
+// An invalidation that another thread queued while a block runs is applied before a missed indirect
+// exit jumps to a block: the target is a block the reader has translated and the writer then
+// rewrote (mftb makes the request from inside the block, so no poll comes before the bctrl).
+void TestIndirectCacheMissWithPendingInvalidation()
+{
+  constexpr u32 FIRST = CODE + 0x100;
+  constexpr u32 SECOND = CODE + 0x180;
+  constexpr u32 READER = 0x2000;
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_READ | PROT_EXEC);
+  Machine writer;
+  Machine reader(writer);
+  reader.code_start = READER;
+  for (const u32 function : {FIRST, SECOND})
+  {
+    writer.mmu.Write<u32>(li(3, function == FIRST ? 1 : 2), function);
+    writer.mmu.Write<u32>(BLR, function + 4);
+  }
+  reader.Load({mftb(9, SPR_TL), mtspr(SPR_CTR, 7), BCTRL});
+  // The exit remembers FIRST, after SECOND has been translated
+  for (const u32 function : {SECOND, FIRST, FIRST, FIRST})
+  {
+    reader.state.gpr[7] = function;
+    CHECK_EQ(reader.RunLoaded(3, 1000), READER + 12);
+  }
+  reader.host.invalidator = &writer.context;
+  reader.host.invalidate_address = SECOND;
+  reader.host.invalidate_word = li(3, 3);
+  reader.state.gpr[7] = SECOND;
+  CHECK_EQ(reader.RunLoaded(3, 1000), READER + 12);
+  CHECK_EQ(reader.state.gpr[3], 3u);
+  PowerPC::ProtectCode(CODE, READER + 0x1000 - CODE, PROT_NONE);
+}
+
 // Blocks at the top of the address space are dropped by an invalidation that reaches 4 GiB: the
 // last page (the commpage is at 0xffff8000) and a block whose last word is 0xfffffffc.
 void TestTopOfAddressSpace()
@@ -3490,6 +4052,8 @@ int main()
       {"SquareRoot", TestSquareRoot},
       {"FloatCompareReplacesFpcc", TestFloatCompareReplacesFpcc},
       {"RoundingModes", TestRoundingModes},
+      {"FrspOverflowUnderflow", TestFrspOverflowUnderflow},
+      {"NonIeeeDenormalInputs", TestNonIeeeDenormalInputs},
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
       {"DsiInBlock", TestDsiInBlock},
@@ -3504,6 +4068,9 @@ int main()
       {"NestedSharedBlock", TestNestedSharedBlock},
       {"NestedRunStack", TestNestedRunStack},
       {"TinyCodeSpace", TestTinyCodeSpace},
+#ifdef _M_ARM_64
+      {"FullCodeRegion", TestFullCodeRegion},
+#endif
       {"SignalStack", TestSignalStack},
       {"ClearCacheInNestedRun", TestClearCacheInNestedRun},
       {"FaultAfterNestedRun", TestFaultAfterNestedRun},
@@ -3516,6 +4083,17 @@ int main()
       {"TimeBaseInBlock", TestTimeBaseInBlock},
       {"CollidingBlocks", TestCollidingBlocks},
       {"TopOfAddressSpace", TestTopOfAddressSpace},
+      {"IndirectCacheInvalidate", TestIndirectCacheInvalidate},
+      {"IndirectCacheIcbiLoop", TestIndirectCacheIcbiLoop},
+      {"IndirectCachePolymorphic", TestIndirectCachePolymorphic},
+      {"IndirectCacheMegamorphic", TestIndirectCacheMegamorphic},
+      {"IndirectCacheMostlyOneTarget", TestIndirectCacheMostlyOneTarget},
+      {"IndirectCacheInvalidatedNotMegamorphic", TestIndirectCacheInvalidatedNotMegamorphic},
+      {"IndirectCacheReturnsElsewhere", TestIndirectCacheReturnsElsewhere},
+      {"IndirectCacheNested", TestIndirectCacheNested},
+      {"IndirectCacheClear", TestIndirectCacheClear},
+      {"IndirectCacheCrossThread", TestIndirectCacheCrossThread},
+      {"IndirectCacheMissWithPending", TestIndirectCacheMissWithPendingInvalidation},
       {"Icbi", TestIcbi},
       {"IcbiSelf", TestIcbiSelf},
       {"HostInvalidateCode", TestHostInvalidateCode},
