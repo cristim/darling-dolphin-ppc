@@ -101,6 +101,8 @@ set_target_properties(dolphin-ppc PROPERTIES
 )
 # A guest fmul and fadd each round; the compiler must not fuse them into one rounding.
 target_compile_options(dolphin-ppc PRIVATE -ffp-contract=off)
+# BitField writes through `this`; with type-based aliasing GCC keeps stale FPSCR words. Public so consumers match.
+target_compile_options(dolphin-ppc PUBLIC -fno-strict-aliasing)
 target_link_libraries(dolphin-ppc PUBLIC fmt::fmt)
 target_include_directories(dolphin-ppc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Source/Core)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86[-_]64|AMD64|amd64")
