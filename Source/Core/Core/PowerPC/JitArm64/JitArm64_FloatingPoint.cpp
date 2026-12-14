@@ -196,13 +196,37 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
   }
 
   // Conditional branches cannot reach far code, so each guard hops over an unconditional branch.
-  Common::SmallVector<FixupBranch, 4> slow;
+  Common::SmallVector<FixupBranch, 8> slow;
   const auto slow_unless = [&](CCFlags pass) {
     FixupBranch skip = B(pass);
     slow.push_back(B());
     SetJumpTarget(skip);
   };
   slow_unless(CCFlags::CC_LO);
+
+  // Falls back unless a zero result is exact, in XA after the result was shifted left
+  const auto check_zero_operands = [&] {
+    m_float_emit.FMOV(XA, VA);
+    LSL(XA, XA, 1);
+    if (op5 == 18)
+    {
+      CMP(XA, ARM64Reg::ZR);
+    }
+    else if (op5 == 20 || op5 == 21)
+    {
+      m_float_emit.FMOV(XB, VB);
+      LSL(XB, XB, 1);
+      CMP(XA, XB);
+    }
+    else
+    {
+      m_float_emit.FMOV(XB, VC);
+      LSL(XB, XB, 1);
+      CMP(XA, ARM64Reg::ZR);
+      CCMP(XB, 0, 0b0100, CCFlags::CC_NEQ);
+    }
+    slow_unless(CCFlags::CC_EQ);
+  };
 
   if (single)
   {
@@ -260,15 +284,23 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
       slow_unless(CCFlags::CC_NEQ);
     }
 
+    // Native results are strictly between 2^-126 and 2^127: 2^-126 itself can be a tiny result
+    // that rounded up (UX). A zero is native only when it is exact: for add and sub when the
+    // operands cancel (any other zero sum is an NI flush), for mul, div and fma when an operand is
+    // zero.
     constexpr u64 min_exp = u64{1023 - 126} << 53;
     constexpr u64 max_exp = u64{1023 + 127} << 53;
     LSL(XA, XA, 1);
-    MOVI2R(XB, min_exp);
+    MOVI2R(XB, min_exp + 1);
     SUB(XB, XA, XB);
-    MOVI2R(XC, max_exp - min_exp);
+    MOVI2R(XC, max_exp - min_exp - 1);
     CMP(XB, XC);
-    CCMP(XA, ARM64Reg::ZR, 0b0100, CCFlags::CC_HS);
+    FixupBranch in_range = B(CCFlags::CC_LO);
+    CMP(XA, ARM64Reg::ZR);
     slow_unless(CCFlags::CC_EQ);
+    if (!is_fsqrt)
+      check_zero_operands();
+    SetJumpTarget(in_range);
   }
 
   if (!single && !is_fsqrt)
@@ -309,28 +341,7 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
     LSL(XA, XA, 1);
     CMP(XA, ARM64Reg::ZR);
     slow_unless(CCFlags::CC_EQ);
-    {
-      m_float_emit.FMOV(XA, VA);
-      LSL(XA, XA, 1);
-      if (op5 == 18)
-      {
-        CMP(XA, ARM64Reg::ZR);
-      }
-      else if (op5 == 20 || op5 == 21)
-      {
-        m_float_emit.FMOV(XB, VB);
-        LSL(XB, XB, 1);
-        CMP(XA, XB);
-      }
-      else
-      {
-        m_float_emit.FMOV(XB, VC);
-        LSL(XB, XB, 1);
-        CMP(XA, ARM64Reg::ZR);
-        CCMP(XB, 0, 0b0100, CCFlags::CC_NEQ);
-      }
-      slow_unless(CCFlags::CC_EQ);
-    }
+    check_zero_operands();
     SetJumpTarget(in_range);
   }
 

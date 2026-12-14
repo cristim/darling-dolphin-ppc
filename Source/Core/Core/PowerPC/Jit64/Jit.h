@@ -273,6 +273,8 @@ private:
                              bool load_threshold);
   void EmitDoubleResultGuard(const u8* cold_entry, bool operands_cancel,
                              std::span<const Gen::OpArg> zero_operands);
+  void EmitZeroResultGuard(const u8* cold_entry, bool operands_cancel,
+                           std::span<const Gen::OpArg> zero_operands);
   void EmitSqrtInputGuard(const Gen::OpArg& rb,
                           Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
   const u8* EmitDoubleColdFallback(UGeckoInstruction inst,

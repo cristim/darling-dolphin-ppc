@@ -161,6 +161,15 @@ void Jit64::EmitDoubleResultGuard(const u8* cold_entry, bool operands_cancel,
   FixupBranch zero = J_CC(CC_Z);
   JMP(cold_entry, true);
   SetJumpTarget(zero);
+  EmitZeroResultGuard(cold_entry, operands_cancel, zero_operands);
+  SetJumpTarget(in_range);
+}
+
+// Falls back unless the zero result is exact: operands that cancel (add, sub; any other zero sum is
+// an NI flush) or one of the operands is zero (mul, div, fma).
+void Jit64::EmitZeroResultGuard(const u8* cold_entry, bool operands_cancel,
+                                std::span<const OpArg> zero_operands)
+{
   Common::SmallVector<FixupBranch, 3> exact;
   const auto load_shifted = [&](X64Reg reg, const OpArg& operand) {
     if (operand.IsSimpleReg())
@@ -187,7 +196,6 @@ void Jit64::EmitDoubleResultGuard(const u8* cold_entry, bool operands_cancel,
   JMP(cold_entry, true);
   for (const FixupBranch& fixup : exact)
     SetJumpTarget(fixup);
-  SetJumpTarget(in_range);
 }
 
 // fadd, fsub, fmul and fdiv. The result is computed into XMM0 and range-checked before fD or FPSCR
@@ -477,26 +485,36 @@ void Jit64::fp_arith_single(UGeckoInstruction inst)
       VFMADD213SD(XMM0, XMM1, Rb);
       break;
     }
-  }
 
-  MOVQ_xmm(R(RSCRATCH), XMM0);
-  if (fma)
-  {
-    MOV(32, R(RSCRATCH2), R(RSCRATCH));
-    AND(32, R(RSCRATCH2), Imm32(0x1FFFFFFF));
-    CMP(32, R(RSCRATCH2), Imm32(0x10000000));
-    J_CC(CC_E, cold_entry);
+    MOVQ_xmm(R(RSCRATCH), XMM0);
+    if (fma)
+    {
+      MOV(32, R(RSCRATCH2), R(RSCRATCH));
+      AND(32, R(RSCRATCH2), Imm32(0x1FFFFFFF));
+      CMP(32, R(RSCRATCH2), Imm32(0x10000000));
+      J_CC(CC_E, cold_entry);
+    }
+    // Native results are strictly between 2^-126 and 2^127: 2^-126 itself can be a tiny result
+    // that rounded up (UX), and a zero is native only when it is exact
+    constexpr u64 min_exp = u64{1023 - 126} << 53;
+    constexpr u64 max_exp = u64{1023 + 127} << 53;
+    SHL(64, R(RSCRATCH), Imm8(1));
+    FixupBranch zero = J_CC(CC_Z);
+    MOV(64, R(RSCRATCH2), Imm64(min_exp + 1));
+    SUB(64, R(RSCRATCH), R(RSCRATCH2));
+    MOV(64, R(RSCRATCH2), Imm64(max_exp - min_exp - 1));
+    CMP(64, R(RSCRATCH), R(RSCRATCH2));
+    J_CC(CC_AE, cold_entry);
+    FixupBranch in_range = J(Jump::Near);
+    SetJumpTarget(zero);
+    if (!is_sqrt)
+    {
+      const std::array<OpArg, 2> zero_operands{Ra, use_c ? Rc : Rb};
+      EmitZeroResultGuard(cold_entry, op5 == 20 || op5 == 21,
+                          std::span(zero_operands).first(op5 == 18 ? 1 : 2));
+    }
+    SetJumpTarget(in_range);
   }
-  constexpr u64 min_exp = u64{1023 - 126} << 53;
-  constexpr u64 max_exp = u64{1023 + 127} << 53;
-  SHL(64, R(RSCRATCH), Imm8(1));
-  FixupBranch zero = J_CC(CC_Z);
-  MOV(64, R(RSCRATCH2), Imm64(min_exp));
-  SUB(64, R(RSCRATCH), R(RSCRATCH2));
-  MOV(64, R(RSCRATCH2), Imm64(max_exp - min_exp));
-  CMP(64, R(RSCRATCH), R(RSCRATCH2));
-  J_CC(CC_AE, cold_entry);
-  SetJumpTarget(zero);
 
   // Bind after the last jump to cold_entry: Bind can evict a dirty register, and the cold path
   // stores the FPR state forked before it.
