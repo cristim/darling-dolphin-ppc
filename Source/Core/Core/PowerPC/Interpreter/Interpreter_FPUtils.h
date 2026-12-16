@@ -4,10 +4,12 @@
 #pragma once
 
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <limits>
 
 #include "Common/CommonTypes.h"
+#include "Common/FPURoundMode.h"
 #include "Common/FloatUtils.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
@@ -115,6 +117,223 @@ inline double Force25Bit(double d)
   return std::bit_cast<double>(integral);
 }
 
+enum class ArithOp
+{
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Madd,  // a * b + addend, with one rounding
+  Msub,  // a * b - addend
+};
+
+// A finite nonzero double as m * 2^exponent with m in [1, 2), and m rounded to the 24 bits of a
+// single in the current rounding mode (rounded, which can reach 2). This is the result of frsp
+// with an unbounded exponent range, which Book I rounds before it checks for overflow and
+// underflow.
+struct UnboundedSingle
+{
+  double m;
+  double rounded;
+  int exponent;
+};
+
+inline UnboundedSingle RoundToSingleUnbounded(double value)
+{
+  const u64 bits = std::bit_cast<u64>(value);
+  const u64 sign = bits & Common::DOUBLE_SIGN;
+  u64 fraction = bits & Common::DOUBLE_FRAC;
+  const int biased = static_cast<int>((bits & Common::DOUBLE_EXP) >> Common::DOUBLE_FRAC_WIDTH);
+  int exponent = biased - 1023;
+  if (biased == 0)
+  {
+    const int top = 63 - std::countl_zero(fraction);
+    exponent = top - 1074;
+    fraction = (fraction << (Common::DOUBLE_FRAC_WIDTH - top)) & Common::DOUBLE_FRAC;
+  }
+  const double m =
+      std::bit_cast<double>(sign | (u64{1023} << Common::DOUBLE_FRAC_WIDTH) | fraction);
+  return {m, static_cast<double>(static_cast<float>(m)), exponent};
+}
+
+// The magnitude as an integer, for comparing without the host's FZ: under NI=1, aarch64 compares a
+// denormal as zero.
+inline u64 Magnitude(double v)
+{
+  return std::bit_cast<u64>(v) & ~Common::DOUBLE_SIGN;
+}
+
+constexpr u64 kMinNormal = u64{1} << Common::DOUBLE_FRAC_WIDTH;
+
+// The host op on operands and a result that the compiler cannot see through: the tree has no
+// FENV_ACCESS, so a plain expression could be folded or moved across the rounding mode changes.
+inline double RunArithOp(ArithOp op, double a, double b, double addend)
+{
+  volatile double x = a;
+  volatile double y = b;
+  volatile double z = addend;
+  volatile double r;
+  switch (op)
+  {
+  case ArithOp::Add:
+    r = x + y;
+    break;
+  case ArithOp::Sub:
+    r = x - y;
+    break;
+  case ArithOp::Mul:
+    r = x * y;
+    break;
+  case ArithOp::Div:
+    r = x / y;
+    break;
+  case ArithOp::Madd:
+    r = std::fma(x, y, z);
+    break;
+  case ArithOp::Msub:
+    r = std::fma(x, y, -z);
+    break;
+  }
+  return r;
+}
+
+// Book I 4.4: overflow and underflow are judged on the result rounded with an unbounded exponent,
+// and tininess before rounding. The host judges tininess after rounding (x86) and has no unbounded
+// mode, so this re-runs the op in the guest mode (overflow, inexact) and toward zero (tininess,
+// and whether the guest result was rounded away from zero). FTZ, DAZ and FZ are cleared for the
+// runs and NI is applied in software.
+//
+// Only OX, UX, XX, FI and FR change, and only when overflow or underflow fires. With OE=1 or UE=1
+// the exception is raised but the stored result is not scaled by 2^-1536 or 2^1536 yet; that needs
+// exact per-op rules and is not done.
+//
+// With `single`, the result is the one the caller then converts with ForceSingle: tininess is
+// judged against 2^-126, overflow on the result rounded to 24 bits with an unbounded exponent (a
+// clamp is FLT_MAX or inf), and the result is inexact if the double op was or float(d) != d.
+//
+// `d` is the host result. Returns the value to store. For fmadd and fmsub the result is the one
+// before the negation that fnmadd and fnmsub apply, which is done after rounding.
+[[gnu::cold]] [[gnu::noinline]] inline double ResolveOverUnderflow(
+    PowerPC::PowerPCState& ppc_state, ArithOp op, double a, double b, double d,
+    double addend = 0.0, bool single = false)
+{
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(addend) || std::isnan(d))
+    return d;
+
+  const UReg_FPSCR fpscr = ppc_state.fpscr;
+  const auto flush_denormal = [](double v) {
+    return (std::bit_cast<u64>(v) & Common::DOUBLE_EXP) == 0 ?
+               std::bit_cast<double>(std::bit_cast<u64>(v) & Common::DOUBLE_SIGN) :
+               v;
+  };
+  bool flushed_input = false;
+  if (fpscr.NI)
+  {
+    const auto flush = [&flushed_input, &flush_denormal](double& v) {
+      const double flushed = flush_denormal(v);
+      flushed_input |= std::bit_cast<u64>(flushed) != std::bit_cast<u64>(v);
+      v = flushed;
+    };
+    flush(a);
+    flush(b);
+    flush(addend);
+  }
+
+  // The saved state is local: guest threads run their own interpreters at once. The environment
+  // holds MXCSR (rounding, FTZ, DAZ) on x86 and FPCR (rounding, FZ) on aarch64.
+  std::fenv_t host_env;
+  std::fegetenv(&host_env);
+  Common::FPU::SetSIMDMode(static_cast<Common::FPU::RoundMode>(fpscr.RN), false);
+  std::feclearexcept(FE_ALL_EXCEPT);
+  const double guest = RunArithOp(op, a, b, addend);
+  const int guest_flags = std::fetestexcept(FE_ALL_EXCEPT);
+  Common::FPU::SetSIMDMode(Common::FPU::ROUND_CHOP, false);
+  std::feclearexcept(FE_ALL_EXCEPT);
+  const double chopped = RunArithOp(op, a, b, addend);
+  const int chopped_flags = std::fetestexcept(FE_ALL_EXCEPT);
+  std::fesetenv(&host_env);
+
+  // The single FMA's tie fix is in d, not in the plain rerun, so keep d unless NI changed an input
+  const double base = single && !flushed_input ? d : guest;
+  const bool negative = std::signbit(guest);
+  // Single: judge `base`, the value that is stored (the plain `guest` fma lacks the tie fix and can
+  // sit on a tie that `base` is just below). A host double overflow still implies a single one.
+  bool overflow = (guest_flags & FE_OVERFLOW) != 0;
+  if (single && !overflow && base != 0.0)
+  {
+    const UnboundedSingle unbounded = RoundToSingleUnbounded(base);
+    overflow = unbounded.exponent + (std::fabs(unbounded.rounded) >= 2.0) >= 128;
+  }
+  if (overflow)
+  {
+    SetFPException(ppc_state, FPSCR_OX | (fpscr.OE ? 0 : FPSCR_XX));
+    if (fpscr.OE)
+      return base;
+
+    ppc_state.fpscr.FI = 1;
+    ppc_state.fpscr.FR = 0;
+    const u32 rn = fpscr.RN;
+    const bool to_infinity =
+        rn == Common::FPU::ROUND_NEAR || (rn == Common::FPU::ROUND_UP && !negative) ||
+        (rn == Common::FPU::ROUND_DOWN && negative);
+    const double largest = single ? static_cast<double>(std::numeric_limits<float>::max()) :
+                                    std::numeric_limits<double>::max();
+    const double magnitude = to_infinity ? std::numeric_limits<double>::infinity() : largest;
+    return negative ? -magnitude : magnitude;
+  }
+
+  // An exact zero (x - x) is not tiny
+  const u64 min_normal = single ? Magnitude(std::numeric_limits<float>::min()) : kMinNormal;
+  const bool tiny = Magnitude(chopped) < min_normal &&
+                    (Magnitude(chopped) != 0 || (chopped_flags & FE_INEXACT) != 0);
+  double result = base;
+  double stored = single ? static_cast<double>(static_cast<float>(base)) : base;
+  bool inexact = (guest_flags & FE_INEXACT) != 0 || stored != base;
+  if (fpscr.NI && tiny)
+  {
+    // Like ForceSingle: a result tiny before rounding is flushed even if it rounds up to normal
+    result = stored = std::copysign(0.0, guest);
+    inexact = true;
+  }
+  if (tiny && (fpscr.UE || inexact))
+  {
+    SetFPException(ppc_state, FPSCR_UX | (inexact ? FPSCR_XX : 0));
+    ppc_state.fpscr.FI = inexact;
+    ppc_state.fpscr.FR = inexact && Magnitude(stored) > Magnitude(chopped);
+  }
+  return result;
+}
+
+// The result of fadd/fsub/fmul/fdiv/fmadd/fmsub that can be an overflow or underflow, and so goes
+// to the resolver: a result with an exponent field of 0 (tiny; a zero only when it is not exact:
+// from a mul or div of non-zero operands, an add or sub of different magnitudes, which only NI
+// flushing makes zero, or an fma whose product operands are non-zero, which includes an exact
+// cancellation that the resolver finds is not tiny), 1 (can round up from tiny), 0x7FE (DBL_MAX,
+// an overflow toward zero) or 0x7FF.
+// For a single op the result is the one before ForceSingle: 2^-126 or less (a tiny result can round
+// up to 2^-126, which is normal, and 2^-126 itself can come from a tiny one), or 2^127 or more.
+inline double CheckOverUnderflow(PowerPC::PowerPCState& ppc_state, ArithOp op, double a, double b,
+                                 double d, double addend = 0.0, bool single = false)
+{
+  const u64 magnitude = std::bit_cast<u64>(d) & ~Common::DOUBLE_SIGN;
+  const u64 exponent = magnitude >> Common::DOUBLE_FRAC_WIDTH;
+  const bool zero_underflows = (op != ArithOp::Add && op != ArithOp::Sub) ?
+                                   Magnitude(a) != 0 && Magnitude(b) != 0 :
+                                   Magnitude(a) != Magnitude(b);
+  if (single)
+  {
+    constexpr u64 kSingleMinNormal = u64{1023 - 126} << Common::DOUBLE_FRAC_WIDTH;
+    constexpr u64 kSingleOverflow = u64{1023 + 127} << Common::DOUBLE_FRAC_WIDTH;
+    if (magnitude <= kSingleMinNormal ? (magnitude != 0 || zero_underflows) :
+                                        magnitude >= kSingleOverflow)
+      return ResolveOverUnderflow(ppc_state, op, a, b, d, addend, true);
+    return d;
+  }
+  if (exponent < 2 ? (magnitude != 0 || zero_underflows) : exponent >= 0x7fe)
+    return ResolveOverUnderflow(ppc_state, op, a, b, d, addend);
+  return d;
+}
+
 // these functions allow globally modify operations behaviour
 // also, these may be used to set flags like FR, FI, OX, UX
 
@@ -166,6 +385,15 @@ inline FPResult NI_mul(PowerPC::PowerPCState& ppc_state, double a, double b)
 
 inline FPResult NI_div(PowerPC::PowerPCState& ppc_state, double a, double b)
 {
+  // Under NI a denormal operand is zero, as on the host (aarch64 FZ, x86 DAZ); flushing here keeps
+  // the ZX and VXZDZ tests below on the guest value
+  if (ppc_state.fpscr.NI)
+  {
+    if ((std::bit_cast<u64>(a) & Common::DOUBLE_EXP) == 0)
+      a = std::copysign(0.0, a);
+    if ((std::bit_cast<u64>(b) & Common::DOUBLE_EXP) == 0)
+      b = std::copysign(0.0, b);
+  }
   FPResult result{a / b};
 
   if (std::isinf(result.value))

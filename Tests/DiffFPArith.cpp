@@ -342,6 +342,69 @@ std::vector<Case> FPArithEdgeCases()
   add_single("fmadd-nan-order-abc", A(63, 20, 7, 18, 19, 29, 1), 0);
   add_single("fmadd-nan-order-bc", A(63, 20, 3, 18, 19, 29, 1), 0);
 
+  // Overflow and underflow boundaries with FPSCR[OE] or FPSCR[UE] set alone (the random streams
+  // reach the boundary operands only by chance), for RN=0..3 and NI=0/1. Every op reads f21 (a),
+  // f22 (b) and f30 (c) so one vector probes each op that can reach the boundary. Rc=0, as the JITs
+  // interpret Rc=1.
+  struct Boundary
+  {
+    const char* tag;
+    u64 a, b, c;
+  };
+  constexpr Boundary boundaries[] = {
+      {"dblmax-2", 0x7fefffffffffffffull, 0x7fefffffffffffffull, 0x4000000000000000ull},
+      {"dblmax-half", 0x7fefffffffffffffull, 0x3fe0000000000000ull, 0x4000000000000000ull},
+      {"dblmax-tie", 0x7fefffffffffffffull, 0x7c90000000000000ull, 0x3ff0000000000000ull},
+      {"dblmax-cancel", 0x7fefffffffffffffull, 0xffefffffffffffffull, 0x4000000000000000ull},
+      {"fltmax-2", 0x47efffffe0000000ull, 0x47efffffe0000000ull, 0x4000000000000000ull},
+      {"fltmax-half", 0x47efffffe0000000ull, 0x3fe0000000000000ull, 0x4000000000000000ull},
+      {"fltmax-tie", 0x47efffffe0000000ull, 0x4660000000000000ull, 0x3ff0000000000000ull},
+      {"dblmin-below", 0x0010000000000000ull, 0x8000000000000001ull, 0x3ff0000000000000ull},
+      {"dblmin-half", 0x0010000000000000ull, 0x4000000000000000ull, 0x3fe0000000000000ull},
+      {"dblmin-roundup", 0x000fffffffffffffull, 0x3fefffffffffffffull, 0x3ff0000000000001ull},
+      {"fltmin-exact", 0x3810000000000000ull, 0x3800000000000000ull, 0x3fe0000000000000ull},
+      {"fltmin-below", 0x380fffffe0000000ull, 0x36a0000000000000ull, 0x3ff0000000000000ull},
+      {"fltmin-roundup", 0x380fffffffffffffull, 0x0000000000000000ull, 0x3ff0000000000000ull},
+      {"fltmin-roundup-one", 0x380fffffffffffffull, 0x3ff0000000000000ull, 0x3ff0000000000000ull},
+      {"fltmin-roundup-tiny", 0x3810000000000000ull, 0xb370000000000000ull, 0x3ff0000000000000ull},
+      // Operand exponents just inside and just outside the JIT arithmetic windows
+      // (FPArithWindow.h); the "out" vectors overflow or underflow if the window is widened by 1.
+      {"add-hi-in", 0x7fdfffffffffffffull, 0x7fdfffffffffffffull, 0x3ff0000000000000ull},
+      {"add-hi-out", 0x7fe0000000000000ull, 0x7fe0000000000000ull, 0x3ff0000000000000ull},
+      {"add-lo-in", 0x0350000000000001ull, 0x8350000000000000ull, 0x3ff0000000000000ull},
+      {"add-lo-out", 0x0340000000000001ull, 0x8340000000000000ull, 0x3ff0000000000000ull},
+      {"sub-lo-in", 0x0350000000000001ull, 0x0350000000000000ull, 0x3ff0000000000000ull},
+      {"sub-lo-out", 0x0340000000000001ull, 0x0340000000000000ull, 0x3ff0000000000000ull},
+      {"mul-hi-in", 0x5fefffffffffffffull, 0x3ff0000000000000ull, 0x5fefffffffffffffull},
+      {"mul-hi-out", 0x5fffffffffffffffull, 0x3ff0000000000000ull, 0x5fffffffffffffffull},
+      {"mul-lo-in", 0x2000000000000000ull, 0x3ff0000000000000ull, 0x2000000000000000ull},
+      {"mul-lo-out", 0x1fffffffffffffffull, 0x3ff0000000000000ull, 0x2000000000000000ull},
+      {"div-in", 0x2000000000000000ull, 0x5fdfffffffffffffull, 0x3ff0000000000000ull},
+      {"div-dividend-lo-out", 0x1ff0000000000000ull, 0x5fdfffffffffffffull, 0x3ff0000000000000ull},
+      {"div-divisor-hi-out", 0x2000000000000000ull, 0x5fefffffffffffffull, 0x3ff0000000000000ull},
+      {"div-dividend-hi-in", 0x5fdfffffffffffffull, 0x2000000000000000ull, 0x3ff0000000000000ull},
+  };
+  for (const Op& op : OPS)
+  {
+    for (const Boundary& bd : boundaries)
+    {
+      for (u32 ni : {0u, 4u})
+      {
+        for (u32 rm = 0; rm < 4; rm++)
+        {
+          for (const auto& [enable, enable_tag] :
+               {std::pair<u32, const char*>{0x40u, "oe"}, {0x20u, "ue"}})
+          {
+            add_single(std::string(op.name) + "-" + bd.tag + "-" + enable_tag + "-rm" +
+                           std::to_string(rm) + "-ni" + std::to_string(ni >> 2),
+                       EmitOp(op, 20, 21, 22, 30, 0), enable | ni | rm,
+                       {{21, bd.a}, {22, bd.b}, {30, bd.c}});
+          }
+        }
+      }
+    }
+  }
+
   // Exception-enable preservation: VE=1 (0x80), ZE=1 (0x10), OE=1 (0x40), UE=1 (0x20), XE=1 (0x08),
   // plus preset FI=1, FR=1 (0x60000) and non-zero FPRF (0x4000) to verify ClearFIFR and FPRF preservation.
   const u32 clear_fif_base = 0x00064000u;

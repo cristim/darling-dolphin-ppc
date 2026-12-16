@@ -15,6 +15,7 @@
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
+#include "Core/PowerPC/JitCommon/FPArithWindow.h"
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
 
@@ -138,18 +139,30 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
   const ARM64Reg XA = EncodeRegTo64(WA);
   const ARM64Reg XB = EncodeRegTo64(WB);
 
+  // Double arithmetic computes straight into fD: its operands are range-checked beforehand (see
+  // the input guard below). Singles compute into a scratch register, as they round afterwards.
+  const bool range_guard = !single && !is_fsqrt;
   Arm64GPRCache::ScopedARM64Reg WC;
   Arm64FPRCache::ScopedARM64Reg VT;
   Arm64FPRCache::ScopedARM64Reg VT2;
+  if (single || range_guard)
+    WC = gpr.GetScopedReg();
   if (single)
   {
-    WC = gpr.GetScopedReg();
     VT = fpr.GetScopedReg();
     if (op5 == 29)
       VT2 = fpr.GetScopedReg();
   }
-  const ARM64Reg XC = single ? EncodeRegTo64(WC) : ARM64Reg::INVALID_REG;
+  const ARM64Reg XC = (single || range_guard) ? EncodeRegTo64(WC) : ARM64Reg::INVALID_REG;
   const ARM64Reg DT = single ? EncodeRegToDouble(VT) : ARM64Reg::INVALID_REG;
+
+  // Conditional branches cannot reach far code, so each guard hops over an unconditional branch.
+  Common::SmallVector<FixupBranch, 8> slow;
+  const auto slow_unless = [&](CCFlags pass) {
+    FixupBranch skip = B(pass);
+    slow.push_back(B());
+    SetJumpTarget(skip);
+  };
 
   // Pre-operation guard: fall back before mutating fD or FPSCR on any non-finite input,
   // fdiv non-normal divisor (+-0.0 or denormal, which flushes to 0.0 under FPSCR.NI=1),
@@ -159,6 +172,71 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
     m_float_emit.FMOV(XA, VB);
     MOVI2R(XB, Common::DOUBLE_EXP);
     CMP(XA, XB);
+    slow_unless(CCFlags::CC_LO);
+  }
+  else if (range_guard)
+  {
+    // Operands in the window of FPArithWindow.h cannot overflow or underflow the result, so the
+    // interpreter's OX and UX are not needed. A zero operand is let through by the cold recheck.
+    const JitCommon::FPArithWindow win = JitCommon::GetFPArithWindow(op5);
+    struct Operand
+    {
+      ARM64Reg reg;
+      bool zero_ok;  // not for a divisor
+    };
+    Common::SmallVector<Operand, 3> operands;
+    operands.push_back({VA, true});
+    if (op5 == 25)
+      operands.push_back({VC, true});
+    else
+      operands.push_back({VB, !is_fdiv});
+    if (use_a && use_b && use_c)
+      operands.push_back({VC, true});
+
+    // (bits << 1) + bias is below limit exactly when the exponent field is in the window: the
+    // sign is shifted out, and zero lands on bias, which is not.
+    const u64 limit = u64{win.hi - win.lo + 1} << 53;
+    const u64 bias = u64{0} - (u64{win.lo} << 53);
+    MOVI2R(XB, limit);
+    MOVI2R(XC, bias);
+    bool first = true;
+    for (const Operand& op : operands)
+    {
+      m_float_emit.FMOV(XA, op.reg);
+      ADD(XA, XC, XA, ArithOption(XA, ShiftType::LSL, 1));
+      if (first)
+        CMP(XA, XB);
+      else
+        CCMP(XA, XB, 0b0010, CCFlags::CC_LO);
+      first = false;
+    }
+    FixupBranch in_window = B(CCFlags::CC_LO);
+    FixupBranch recheck = B();
+    SetJumpTarget(in_window);
+    const u8* resume = GetCodePtr();
+
+    // Cold recheck: a zero operand is exact, so it passes in place of the window.
+    SwitchToFarCode();
+    SetJumpTarget(recheck);
+    for (const Operand& op : operands)
+    {
+      m_float_emit.FMOV(XA, op.reg);
+      ADD(XA, XC, XA, ArithOption(XA, ShiftType::LSL, 1));
+      CMP(XA, XB);
+      if (op.zero_ok)
+      {
+        FixupBranch ok = B(CCFlags::CC_LO);
+        CMP(XA, XC);
+        slow.push_back(B(CCFlags::CC_NEQ));
+        SetJumpTarget(ok);
+      }
+      else
+      {
+        slow.push_back(B(CCFlags::CC_HS));
+      }
+    }
+    B(resume);
+    SwitchToNearCode();
   }
   else
   {
@@ -189,16 +267,32 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
       LSL(XA, XA, 1);
       CCMP(XA, XB, 0b0010, CCFlags::CC_LO);
     }
+    slow_unless(CCFlags::CC_LO);
   }
 
-  // Conditional branches cannot reach far code, so each guard hops over an unconditional branch.
-  Common::SmallVector<FixupBranch, 4> slow;
-  const auto slow_unless = [&](CCFlags pass) {
-    FixupBranch skip = B(pass);
-    slow.push_back(B());
-    SetJumpTarget(skip);
+  // Falls back unless a zero result is exact, in XA after the result was shifted left
+  const auto check_zero_operands = [&] {
+    m_float_emit.FMOV(XA, VA);
+    LSL(XA, XA, 1);
+    if (op5 == 18)
+    {
+      CMP(XA, ARM64Reg::ZR);
+    }
+    else if (op5 == 20 || op5 == 21)
+    {
+      m_float_emit.FMOV(XB, VB);
+      LSL(XB, XB, 1);
+      CMP(XA, XB);
+    }
+    else
+    {
+      m_float_emit.FMOV(XB, VC);
+      LSL(XB, XB, 1);
+      CMP(XA, ARM64Reg::ZR);
+      CCMP(XB, 0, 0b0100, CCFlags::CC_NEQ);
+    }
+    slow_unless(CCFlags::CC_EQ);
   };
-  slow_unless(CCFlags::CC_LO);
 
   if (single)
   {
@@ -256,15 +350,23 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
       slow_unless(CCFlags::CC_NEQ);
     }
 
+    // Native results are strictly between 2^-126 and 2^127: 2^-126 itself can be a tiny result
+    // that rounded up (UX). A zero is native only when it is exact: for add and sub when the
+    // operands cancel (any other zero sum is an NI flush), for mul, div and fma when an operand is
+    // zero.
     constexpr u64 min_exp = u64{1023 - 126} << 53;
     constexpr u64 max_exp = u64{1023 + 127} << 53;
     LSL(XA, XA, 1);
-    MOVI2R(XB, min_exp);
+    MOVI2R(XB, min_exp + 1);
     SUB(XB, XA, XB);
-    MOVI2R(XC, max_exp - min_exp);
+    MOVI2R(XC, max_exp - min_exp - 1);
     CMP(XB, XC);
-    CCMP(XA, ARM64Reg::ZR, 0b0100, CCFlags::CC_HS);
+    FixupBranch in_range = B(CCFlags::CC_LO);
+    CMP(XA, ARM64Reg::ZR);
     slow_unless(CCFlags::CC_EQ);
+    if (!is_fsqrt)
+      check_zero_operands();
+    SetJumpTarget(in_range);
   }
 
   EmitInterpreterFallback(inst, slow, WA);
@@ -317,34 +419,31 @@ void JitArm64::EmitFPArith(UGeckoInstruction inst)
     m_float_emit.FSQRT(VD, VB);
     break;
   case 25:
-  {
     m_float_emit.FMUL(VD, VA, VC);
+    break;
+  case 28:  // fmsub: D = A*C - B
+  case 30:  // fnmsub: D = -(A*C - B), rounded before negation
+    m_float_emit.FNMSUB(VD, VA, VC, VB);
+    break;
+  default:  // fmadd, fnmadd
+    m_float_emit.FMADD(VD, VA, VC, VB);
+    break;
+  }
+
+  if (op5 == 25)
+  {
     // Interpreter::fmulx clears FPSCR.FI and FPSCR.FR unconditionally.
     constexpr u32 fpscr_fi_fr = (1U << 17) | (1U << 18);
     LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
     AND(WA, WA, LogicalImm(~fpscr_fi_fr, GPRSize::B32));
     STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(fpscr));
-    break;
   }
-  case 28:  // fmsub: D = A*C - B
-    m_float_emit.FNMSUB(VD, VA, VC, VB);
-    break;
-  case 29:  // fmadd: D = A*C + B
-    m_float_emit.FMADD(VD, VA, VC, VB);
-    break;
-  case 30:  // fnmsub: D = -(A*C - B), rounded before negation
-    m_float_emit.FNMSUB(VD, VA, VC, VB);
+  else if (op5 >= 30)
+  {
     m_float_emit.FNEG(VD, VD);
-    break;
-  case 31:  // fnmadd: D = -(A*C + B), rounded before negation
-    m_float_emit.FMADD(VD, VA, VC, VB);
-    m_float_emit.FNEG(VD, VD);
-    break;
-  default:
-    ASSERT_MSG(DYNA_REC, 0, "EmitFPArith");
-    break;
   }
 
+  WC.Unlock();
   WB.Unlock();
   WA.Unlock();
 

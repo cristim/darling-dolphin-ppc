@@ -34,6 +34,7 @@
 #include "Core/PowerPC/Jit64Common/Jit64AsmCommon.h"
 #include "Core/PowerPC/Jit64Common/TrampolineCache.h"
 #include "Core/PowerPC/JitCommon/ConstantPropagation.h"
+#include "Core/PowerPC/JitCommon/FPArithWindow.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 
@@ -145,13 +146,7 @@ public:
   void EmitConversionGuard(const Gen::OpArg& rx, u64 first_exponent, u64 exclusive_limit,
                            Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
   void EmitUpdateFIFR(Gen::X64Reg x_result, Gen::X64Reg x_in, Gen::X64Reg fpscr);
-  void FinalizeSingleResult(Gen::X64Reg output, const Gen::OpArg& input, bool packed = true,
-                            bool duplicate = false);
   void FinalizeDoubleResult(Gen::X64Reg output, const Gen::OpArg& input);
-  [[nodiscard]] Gen::FixupBranch HandleNaNs(UGeckoInstruction inst, Gen::X64Reg xmm,
-                                            Gen::X64Reg clobber, std::optional<Gen::OpArg> Ra,
-                                            std::optional<Gen::OpArg> Rb,
-                                            std::optional<Gen::OpArg> Rc);
 
   void MultiplyImmediate(u32 imm, int a, int d, bool overflow);
 
@@ -214,7 +209,7 @@ public:
 
   void reg_imm(UGeckoInstruction inst);
 
-  void fp_arith(UGeckoInstruction inst);
+  void fp_arith_double(UGeckoInstruction inst);
   void fsqrtx(UGeckoInstruction inst);
   void fp_arith_single(UGeckoInstruction inst);
 
@@ -233,7 +228,7 @@ public:
   void stfXXX(UGeckoInstruction inst);
   void stfiwx(UGeckoInstruction inst);
 
-  void fmaddXX(UGeckoInstruction inst);
+  void fmadd_double(UGeckoInstruction inst);
   void fsign(UGeckoInstruction inst);
   void fselx(UGeckoInstruction inst);
   void stX(UGeckoInstruction inst);  // stw sth stb
@@ -277,6 +272,10 @@ private:
   void EmitDoubleFiniteGuard(const Gen::OpArg& rx, bool nonzero,
                              Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups,
                              bool load_threshold);
+  void EmitDoubleRangeGuard(const Gen::OpArg& rx, bool zero_ok, JitCommon::FPArithWindow window,
+                            Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
+  void EmitZeroResultGuard(const u8* cold_entry, bool operands_cancel,
+                           std::span<const Gen::OpArg> zero_operands);
   void EmitSqrtInputGuard(const Gen::OpArg& rb,
                           Common::SmallVector<Gen::FixupBranch, 4>& cold_fixups);
   const u8* EmitDoubleColdFallback(UGeckoInstruction inst,

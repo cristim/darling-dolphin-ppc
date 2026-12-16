@@ -238,16 +238,16 @@ constexpr std::array<Jit64OpTemplate, 15> s_table63{{
 // or -0.0 for fsqrt, FMA support required for FMA ops) and falls back to the interpreter otherwise.
 // frsqrte stays on fallback for exact FPSCR and VE=1/ZE=1 fD parity.
 constexpr std::array<Jit64OpTemplate, 10> s_table63_2{{
-    {18, &Jit64::fp_arith},  // fdivx
-    {20, &Jit64::fp_arith},  // fsubx
-    {21, &Jit64::fp_arith},  // faddx
-    {22, &Jit64::fsqrtx},    // fsqrtx
-    {23, &Jit64::fselx},     // fselx
-    {25, &Jit64::fp_arith},  // fmulx
-    {28, &Jit64::fmaddXX},   // fmsubx
-    {29, &Jit64::fmaddXX},   // fmaddx
-    {30, &Jit64::fmaddXX},   // fnmsubx
-    {31, &Jit64::fmaddXX},   // fnmaddx
+    {18, &Jit64::fp_arith_double},  // fdivx
+    {20, &Jit64::fp_arith_double},  // fsubx
+    {21, &Jit64::fp_arith_double},  // faddx
+    {22, &Jit64::fsqrtx},           // fsqrtx
+    {23, &Jit64::fselx},            // fselx
+    {25, &Jit64::fp_arith_double},  // fmulx
+    {28, &Jit64::fmadd_double},     // fmsubx
+    {29, &Jit64::fmadd_double},     // fmaddx
+    {30, &Jit64::fmadd_double},     // fnmsubx
+    {31, &Jit64::fmadd_double},     // fnmaddx
 }};
 
 constexpr std::array<Jit64::Instruction, 64> s_dyna_op_table = []() consteval {
