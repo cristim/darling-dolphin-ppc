@@ -929,8 +929,8 @@ void TestNonIeeeDenormalInputs()
 // stores +-Inf or +-DBL_MAX by the rounding mode with FR=0; a disabled underflow stores the
 // rounded result and raises UX only when it is inexact. Expected values are worked out by hand.
 // With OE or UE the double ops store the result scaled by 2^-1536 or 2^1536 (Book I 4.4.3, 4.4.4),
-// rounded with an unbounded exponent; XX, FI and FR describe that rounding. The single ops do not
-// scale yet, so their enabled rows check the flags only.
+// rounded with an unbounded exponent; XX, FI and FR describe that rounding. The single ops scale
+// by 2^-192 or 2^192 and round to 24 bits.
 void TestArithOverflowUnderflow()
 {
   constexpr u32 FX = 0x80000000, FEX = 0x40000000, OX = 0x10000000, UX = 0x08000000;
@@ -939,7 +939,6 @@ void TestArithOverflowUnderflow()
   constexpr u32 MINUS_NORMAL = 8 << 12, PLUS_DENORMAL = 0x14 << 12, MINUS_DENORMAL = 0x18 << 12;
   constexpr u32 PLUS_ZERO = 2 << 12, MINUS_ZERO = 0x12 << 12;
   constexpr u32 OE = 4, UE = 2, NI = 4;
-  constexpr u64 ANY = ~u64{0};
   constexpr u64 MAX = 0x7fefffffffffffff, MIN_NORMAL = 0x0010000000000000;
   constexpr u64 INF = 0x7ff0000000000000, MINUS = 0x8000000000000000;
   constexpr u64 QUARTER_ULP = 0x7c80000000000000;        // 2^969, a quarter of an ulp of DBL_MAX
@@ -1091,7 +1090,8 @@ void TestArithOverflowUnderflow()
       {"fmuls 2^200 RZ", MULS, TWO_100, TWO_100, 1, 0, FLT_MAX_BITS, FX | OX | XX | FI | PLUS_NORMAL},
       {"fdivs 2^200 RP", DIVS, TWO_100, TWO_M100, 2, 0, INF, FX | OX | XX | FI | PLUS_INF},
       {"fdivs 2^200 RZ", DIVS, TWO_100, TWO_M100, 1, 0, FLT_MAX_BITS, FX | OX | XX | FI | PLUS_NORMAL},
-      {"fmuls 2^200 OE", MULS, TWO_100, TWO_100, 0, OE, ANY, FX | FEX | OX | PLUS_INF},
+      {"fmuls 2^200 OE", MULS, TWO_100, TWO_100, 0, OE, 0x4070000000000000,
+       FX | FEX | OX | PLUS_NORMAL},
       {"fmadds 2max RN", FMADDS, FLT_MAX_BITS, TWO, 0, 0, INF, FX | OX | XX | FI | PLUS_INF},
       {"fmadds 2max RZ", FMADDS, FLT_MAX_BITS, TWO, 1, 0, FLT_MAX_BITS,
        FX | OX | XX | FI | PLUS_NORMAL},
@@ -1116,7 +1116,8 @@ void TestArithOverflowUnderflow()
       {"fmuls 2^-200 RP", MULS, TWO_M100, TWO_M100, 2, 0, TWO_M149,
        FX | UX | XX | FI | FR | PLUS_DENORMAL},
       {"fmuls 2^-200 RM", MULS, TWO_M100, TWO_M100, 3, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
-      {"fmuls 2^-200 UE", MULS, TWO_M100, TWO_M100, 0, UE, ANY, FX | FEX | UX | XX | FI | PLUS_ZERO},
+      {"fmuls 2^-200 UE", MULS, TWO_M100, TWO_M100, 0, UE, 0x3f70000000000000,
+       FX | FEX | UX | PLUS_NORMAL},
       {"fdivs 2^-200 RP", DIVS, TWO_M100, TWO_100, 2, 0, TWO_M149,
        FX | UX | XX | FI | FR | PLUS_DENORMAL},
       {"fmadds 2^-200 RN", FMADDS, TWO_M100, TWO_M100, 0, 0, 0, FX | UX | XX | FI | PLUS_ZERO},
@@ -1150,8 +1151,8 @@ void TestArithOverflowUnderflow()
        FX | UX | XX | FI | FR | PLUS_NORMAL},
       {"fmuls round up to min RM", MULS, ONE_LESS_2_M24, TWO_M126, 3, 0, LARGEST_SINGLE_DENORMAL,
        FX | UX | XX | FI | PLUS_DENORMAL},
-      {"fmuls round up to min UE", MULS, ONE_LESS_2_M24, TWO_M126, 0, UE, TWO_M126,
-       FX | FEX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"fmuls round up to min UE", MULS, ONE_LESS_2_M24, TWO_M126, 0, UE, 0x440fffffe0000000,
+       FX | FEX | UX | PLUS_NORMAL},
       {"fmadds round up to min RN", FMADDS, ONE_LESS_2_M24, TWO_M126, 0, 0, TWO_M126,
        FX | UX | XX | FI | FR | PLUS_NORMAL},
       // 2^-126 - 2^-180 is below 2^-126, but the double sum is a tie that rounds to 2^-126
@@ -1162,12 +1163,13 @@ void TestArithOverflowUnderflow()
        FX | UX | XX | FI | FR | PLUS_NORMAL},
       {"fadds 2^-126-2^-180 RZ", ADDS, TWO_M126, MINUS | TWO_M180, 1, 0, LARGEST_SINGLE_DENORMAL,
        FX | UX | XX | FI | PLUS_DENORMAL},
-      {"fadds 2^-126-2^-180 UE", ADDS, TWO_M126, MINUS | TWO_M180, 0, UE, TWO_M126,
+      {"fadds 2^-126-2^-180 UE", ADDS, TWO_M126, MINUS | TWO_M180, 0, UE, 0x4410000000000000,
        FX | FEX | UX | XX | FI | FR | PLUS_NORMAL},
       // An exact tiny sum: no UX with UE=0, UX and no XX with UE=1
       {"fadds exact tiny", ADDS, TWO_M126, MINUS | TWO_M149, 0, 0, LARGEST_SINGLE_DENORMAL,
        PLUS_DENORMAL},
-      {"fsubs exact tiny UE", SUBS, TWO_M126, TWO_M149, 0, UE, ANY, FX | FEX | UX | PLUS_DENORMAL},
+      {"fsubs exact tiny UE", SUBS, TWO_M126, TWO_M149, 0, UE, 0x440fffffc0000000,
+       FX | FEX | UX | PLUS_NORMAL},
       // x - x is an exact zero, not tiny
       {"fsubs x-x UE", SUBS, TWO_M126, TWO_M126, 0, UE, 0, PLUS_ZERO},
       // NI=1: a tiny result is flushed, even when it rounds up to 2^-126 (in the double or the
@@ -1336,6 +1338,40 @@ void TestArithOverflowUnderflow()
       // NI=1: a tiny result stays flushed to zero, it is not scaled
       {"fmul 2^-1200 NI UE", MUL, TWO_M600, TWO_M600, NI, UE, 0,
        FX | FEX | UX | XX | FI | PLUS_ZERO},
+      // Single ops: 2^-192 / 2^192, rounded to 24 bits. The tie row needs the bit-28 tie fix.
+      {"fmuls S1 2^100^2 RN", MULS, 0x4630000020000000, 0x4630000020000000, 0, OE,
+       0x4070000040000000, FX | FEX | OX | XX | FI | PLUS_NORMAL},
+      {"fmuls S1 2^100^2 RP", MULS, 0x4630000020000000, 0x4630000020000000, 2, OE,
+       0x4070000060000000, FX | FEX | OX | XX | FI | FR | PLUS_NORMAL},
+      {"fdivs 2^100/2^-149 RN", DIVS, 0x4630000000000000, 0x36a0000000000000, 0, OE,
+       0x4380000000000000, FX | FEX | OX | PLUS_NORMAL},
+      {"fadds FLT_MAX+2^-100 RN", ADDS, 0x47efffffe0000000, 0x39b0000000000000, 0, OE,
+       0x47efffffe0000000, PLUS_NORMAL},
+      {"fadds FLT_MAX+2^-100 RP", ADDS, 0x47efffffe0000000, 0x39b0000000000000, 2, OE,
+       0x3bf0000000000000, FX | FEX | OX | XX | FI | FR | PLUS_NORMAL},
+      {"fadds FLT_MAX*2 RN", ADDS, 0x47efffffe0000000, 0x47efffffe0000000, 0, OE,
+       0x3bffffffe0000000, FX | FEX | OX | PLUS_NORMAL},
+      {"fmadds FLT_MAX*2+0 RN", FMADDS, 0x47efffffe0000000, 0x4000000000000000, 0, OE,
+       0x3bffffffe0000000, FX | FEX | OX | PLUS_NORMAL, 0x0000000000000000},
+      {"fmadds FLT_MAX*2+0 RZ", FMADDS, 0x47efffffe0000000, 0x4000000000000000, 1, OE,
+       0x3bffffffe0000000, FX | FEX | OX | PLUS_NORMAL, 0x0000000000000000},
+      {"fmuls S1 2^-100^2 RM", MULS, 0x39b0000020000000, 0x39b0000020000000, 3, UE,
+       0x3f70000040000000, FX | FEX | UX | XX | FI | PLUS_NORMAL},
+      {"fmuls S1 2^-100^2 RP", MULS, 0x39b0000020000000, 0x39b0000020000000, 2, UE,
+       0x3f70000060000000, FX | FEX | UX | XX | FI | FR | PLUS_NORMAL},
+      {"fmadds 2^-100^2+2^-149 RN", FMADDS, 0x39b0000000000000, 0x39b0000000000000, 0, UE,
+       0x42a0000000000000, FX | FEX | UX | XX | FI | PLUS_NORMAL, 0x36a0000000000000},
+      {"fmadds 2^-100^2+2^-149 RP", FMADDS, 0x39b0000000000000, 0x39b0000000000000, 2, UE,
+       0x42a0000020000000, FX | FEX | UX | XX | FI | FR | PLUS_NORMAL, 0x36a0000000000000},
+      {"fmadds tie RN", FMADDS, 0x3b3ffe0820000000, 0x3b3000fc00000000, 0, UE,
+       0x4400181ca0000000, FX | FEX | UX | XX | FI | FR | PLUS_NORMAL, 0x3800181c80000000},
+      // A zero product leaves the addend as the sum, which is still rounded to 24 bits
+      {"fmadds 0+c UE", FMADDS, 0, 0x36ae039020000000, 0, UE, 0x42a0000020000000,
+       FX | FEX | UX | XX | FI | FR | PLUS_NORMAL, 0x36a0000010000001},
+      {"fadds 0+(1+2^-52)2^-140 UE", ADDS, 0, 0x3730000000000001, 0, UE, 0x4330000000000000,
+       FX | FEX | UX | XX | FI | PLUS_NORMAL},
+      {"fmsubs 0-c OE", FMSUBS, 0, ONE, 0, OE, 0xbbf0000000000000,
+       FX | FEX | OX | XX | FI | FR | MINUS_NORMAL, 0x47efffffffffff26},
       // The JIT runs these ops natively only for operands that are zero or have an exponent field
       // in a window per op (FPArithWindow.h): add and sub [53, 0x7FD], mul and fma [512, 1534], div
       // [512, 1533]. Each pair of rows is just inside, and just outside, an edge of a window.
@@ -1459,8 +1495,7 @@ void TestArithOverflowUnderflow()
     m.Run({li(4, DATA), lfd(1, 0, 4), lfd(3, 8, 4), lfd(5, 32, 4), mtfsfi(6, c.enables),
            mtfsfi(7, c.rn), op, mffs(4), stfd(2, 16, 4), stfd(4, 24, 4)});
     const int failures = s_failures;
-    if (c.result != ANY)
-      CHECK_EQ(m.mmu.Read<u64>(DATA + 16), c.result);
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 16), c.result);
     CHECK_EQ(u32(m.mmu.Read<u64>(DATA + 24)) & ~0xffu, c.fpscr);
     if (s_failures != failures)
       std::printf("arith case \"%s\"\n", c.name);
