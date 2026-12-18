@@ -401,6 +401,14 @@ std::vector<Case> FPArithEdgeCases()
       {"div-dividend-lo-out", 0x1ff0000000000000ull, 0x5fdfffffffffffffull, 0x3ff0000000000000ull},
       {"div-divisor-hi-out", 0x2000000000000000ull, 0x5fefffffffffffffull, 0x3ff0000000000000ull},
       {"div-dividend-hi-in", 0x5fdfffffffffffffull, 0x2000000000000000ull, 0x3ff0000000000000ull},
+      // Scaled OE and UE results (Book I 4.4.3-4.4.5): a sticky addend, an fma sum rounded only by
+      // a distant addend, an inexact product pair at the unbounded exponent, a denormal divisor
+      // and an exact tiny result
+      {"max-plus-tiny", 0x7fefffffffffffffull, 0x0170000000000000ull, 0x3ff0000000000000ull},
+      {"fma-sticky", 0x7e70000000000000ull, 0x8170000000000000ull, 0x4170000000000000ull},
+      {"mul-ue-pair", 0x1a70000000000001ull, 0x3ff0000000000000ull, 0x1a70000000000001ull},
+      {"div-denormal-ovf", 0x7e70000000000000ull, 0x0000000000000001ull, 0x3ff0000000000000ull},
+      {"div-denormal-ue", 0x0000000000000001ull, 0x3ff0000000000000ull, 0x3ff0000000000000ull},
   };
   for (const Op& op : OPS)
   {

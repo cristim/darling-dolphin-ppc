@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cfenv>
 #include <cmath>
@@ -138,7 +139,14 @@ struct UnboundedSingle
   int exponent;
 };
 
-inline UnboundedSingle RoundToSingleUnbounded(double value)
+// A finite nonzero double as m * 2^exponent with the sign on m and |m| in [1, 2); denormals too.
+struct Normalized
+{
+  double m;
+  int exponent;
+};
+
+inline Normalized Normalize(double value)
 {
   const u64 bits = std::bit_cast<u64>(value);
   const u64 sign = bits & Common::DOUBLE_SIGN;
@@ -151,9 +159,14 @@ inline UnboundedSingle RoundToSingleUnbounded(double value)
     exponent = top - 1074;
     fraction = (fraction << (Common::DOUBLE_FRAC_WIDTH - top)) & Common::DOUBLE_FRAC;
   }
-  const double m =
-      std::bit_cast<double>(sign | (u64{1023} << Common::DOUBLE_FRAC_WIDTH) | fraction);
-  return {m, static_cast<double>(static_cast<float>(m)), exponent};
+  return {std::bit_cast<double>(sign | (u64{1023} << Common::DOUBLE_FRAC_WIDTH) | fraction),
+          exponent};
+}
+
+inline UnboundedSingle RoundToSingleUnbounded(double value)
+{
+  const Normalized n = Normalize(value);
+  return {n.m, static_cast<double>(static_cast<float>(n.m)), n.exponent};
 }
 
 // The magnitude as an integer, for comparing without the host's FZ: under NI=1, aarch64 compares a
@@ -197,6 +210,131 @@ inline double RunArithOp(ArithOp op, double a, double b, double addend)
   return r;
 }
 
+// The result of an op rounded with an unbounded exponent range (Book I 4.4.3.2, 4.4.4.2), as
+// value * 2^adjust, with whether that rounding was inexact and whether it rounded away from zero.
+// With `single` the 53-bit result is then rounded to the 24 bits of a single.
+// Operands are scaled into the normal range so the host never overflows, flushes or denormalizes,
+// and one host fma computes every op but div. The addend sits at most 64 bits above the product,
+// and at least 110 bits below it: the product has bits down to 2^-104, so the clamped addend stays
+// below them and only acts as a sticky bit. A scaled operand tiny enough to flush would lose it.
+struct ScaledResult
+{
+  double value;
+  bool inexact;
+  bool away;
+};
+
+inline ScaledResult ScaledArith(ArithOp op, u32 rn, double a, double b, double addend, int adjust,
+                                bool single)
+{
+  const bool add_like = op == ArithOp::Add || op == ArithOp::Sub;
+  double c = 0.0;
+  switch (op)
+  {
+  case ArithOp::Add:
+    c = b;
+    break;
+  case ArithOp::Sub:
+    c = -b;
+    break;
+  case ArithOp::Madd:
+    c = addend;
+    break;
+  case ArithOp::Msub:
+    c = -addend;
+    break;
+  default:
+    break;
+  }
+
+  // A zero product leaves the addend as the sum; it is non-zero here, as no zero result is tiny
+  if (op != ArithOp::Div && (a == 0.0 || (!add_like && b == 0.0)) && c != 0.0)
+  {
+    if (!single)
+    {
+      const Normalized nc = Normalize(c);
+      return {std::ldexp(nc.m, nc.exponent + adjust), false, false};
+    }
+
+    // Rounded to 24 bits in the guest mode, like the non-zero path
+    std::fenv_t zero_env;
+    std::fegetenv(&zero_env);
+    Common::FPU::SetSIMDMode(static_cast<Common::FPU::RoundMode>(rn), false);
+    const UnboundedSingle u = RoundToSingleUnbounded(c);
+    std::fesetenv(&zero_env);
+    return {std::ldexp(u.rounded, u.exponent + adjust), u.rounded != u.m,
+            std::fabs(u.rounded) > std::fabs(u.m)};
+  }
+
+  const Normalized na = Normalize(a);
+  const Normalized nb = add_like ? Normalized{1.0, 0} : Normalize(b);
+  int exponent = op == ArithOp::Div ? na.exponent - nb.exponent : na.exponent + nb.exponent;
+  double x = 0.0;
+  if (c != 0.0)
+  {
+    const Normalized nc = Normalize(c);
+    int d = nc.exponent - exponent;
+    if (d > 64)
+    {
+      exponent = nc.exponent - 64;
+      d = 64;
+    }
+    else
+    {
+      d = std::max(d, -110);
+    }
+    x = std::ldexp(nc.m, d);
+  }
+
+  const ArithOp host_op = op == ArithOp::Div ? ArithOp::Div : ArithOp::Madd;
+  std::fenv_t host_env;
+  std::fegetenv(&host_env);
+  Common::FPU::SetSIMDMode(static_cast<Common::FPU::RoundMode>(rn), false);
+  std::feclearexcept(FE_ALL_EXCEPT);
+  double rounded = RunArithOp(host_op, na.m, nb.m, x);
+  bool inexact = std::fetestexcept(FE_INEXACT) != 0;
+
+  if (single && rn == Common::FPU::ROUND_NEAR && host_op == ArithOp::Madd &&
+      (std::bit_cast<u64>(rounded) & 0x1fffffff) == 0x10000000)
+  {
+    // An even tie at the 24th bit may hide an error of the 53-bit fma that decides the single
+    // rounding, as in NI_madd_msub, which has the same error-free transformation
+    const double a_prime = RunArithOp(ArithOp::Sub, x, rounded, 0.0);
+    const double b_prime = RunArithOp(ArithOp::Add, rounded, a_prime, 0.0);
+    const double delta_a = RunArithOp(ArithOp::Madd, na.m, nb.m, a_prime);
+    const double delta_b = RunArithOp(ArithOp::Sub, x, b_prime, 0.0);
+    const double error = RunArithOp(ArithOp::Add, delta_a, delta_b, 0.0);
+    if (error != 0.0)
+    {
+      const u64 bits = std::bit_cast<u64>(rounded);
+      rounded = std::bit_cast<double>((error > 0.0) == (rounded > 0.0) ? bits + 1 : bits - 1);
+    }
+  }
+
+  // Unbounded-exponent rounding to 24 bits, in the guest mode
+  double single_rounded = 0.0;
+  int single_exponent = 0;
+  if (single)
+  {
+    const UnboundedSingle u = RoundToSingleUnbounded(rounded);
+    single_rounded = u.rounded;
+    single_exponent = u.exponent;
+    inexact |= u.rounded != u.m;
+  }
+
+  Common::FPU::SetSIMDMode(Common::FPU::ROUND_CHOP, false);
+  const double chopped = RunArithOp(host_op, na.m, nb.m, x);
+  std::fesetenv(&host_env);
+  if (single)
+  {
+    const double value = std::ldexp(single_rounded, single_exponent);
+    return {std::ldexp(single_rounded, single_exponent + exponent + adjust), inexact,
+            std::fabs(value) > std::fabs(chopped)};
+  }
+  return {std::ldexp(rounded, exponent + adjust), inexact,
+          std::fabs(rounded) > std::fabs(chopped)};
+}
+
 // Book I 4.4: overflow and underflow are judged on the result rounded with an unbounded exponent,
 // and tininess before rounding. The host judges tininess after rounding (x86) and has no unbounded
 // mode, so this re-runs the op in the guest mode (overflow, inexact) and toward zero (tininess,
@@ -204,8 +342,8 @@ inline double RunArithOp(ArithOp op, double a, double b, double addend)
 // runs and NI is applied in software.
 //
 // Only OX, UX, XX, FI and FR change, and only when overflow or underflow fires. With OE=1 or UE=1
-// the exception is raised but the stored result is not scaled by 2^-1536 or 2^1536 yet; that needs
-// exact per-op rules and is not done.
+// the stored result is the ScaledArith one (exponent -1536 / +1536, or -192 / +192 for a single
+// op), and XX and FI describe that rounding.
 //
 // With `single`, the result is the one the caller then converts with ForceSingle: tininess is
 // judged against 2^-126, overflow on the result rounded to 24 bits with an unbounded exponent (a
@@ -264,12 +402,18 @@ inline double RunArithOp(ArithOp op, double a, double b, double addend)
     const UnboundedSingle unbounded = RoundToSingleUnbounded(base);
     overflow = unbounded.exponent + (std::fabs(unbounded.rounded) >= 2.0) >= 128;
   }
+  if (overflow && fpscr.OE)
+  {
+    const ScaledResult scaled =
+        ScaledArith(op, fpscr.RN, a, b, addend, single ? -192 : -1536, single);
+    SetFPException(ppc_state, FPSCR_OX | (scaled.inexact ? FPSCR_XX : 0));
+    ppc_state.fpscr.FI = scaled.inexact;
+    ppc_state.fpscr.FR = scaled.away;
+    return scaled.value;
+  }
   if (overflow)
   {
-    SetFPException(ppc_state, FPSCR_OX | (fpscr.OE ? 0 : FPSCR_XX));
-    if (fpscr.OE)
-      return base;
-
+    SetFPException(ppc_state, FPSCR_OX | FPSCR_XX);
     ppc_state.fpscr.FI = 1;
     ppc_state.fpscr.FR = 0;
     const u32 rn = fpscr.RN;
@@ -286,6 +430,15 @@ inline double RunArithOp(ArithOp op, double a, double b, double addend)
   const u64 min_normal = single ? Magnitude(std::numeric_limits<float>::min()) : kMinNormal;
   const bool tiny = Magnitude(chopped) < min_normal &&
                     (Magnitude(chopped) != 0 || (chopped_flags & FE_INEXACT) != 0);
+  if (tiny && fpscr.UE && !fpscr.NI)
+  {
+    const ScaledResult scaled =
+        ScaledArith(op, fpscr.RN, a, b, addend, single ? 192 : 1536, single);
+    SetFPException(ppc_state, FPSCR_UX | (scaled.inexact ? FPSCR_XX : 0));
+    ppc_state.fpscr.FI = scaled.inexact;
+    ppc_state.fpscr.FR = scaled.away;
+    return scaled.value;
+  }
   double result = base;
   double stored = single ? static_cast<double>(static_cast<float>(base)) : base;
   bool inexact = (guest_flags & FE_INEXACT) != 0 || stored != base;
