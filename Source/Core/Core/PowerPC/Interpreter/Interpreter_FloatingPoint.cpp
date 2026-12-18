@@ -487,6 +487,8 @@ void Interpreter::fmaddsx(Interpreter& interpreter, UGeckoInstruction inst)
     ppc_state.UpdateCR1();
 }
 
+// An ordinary inexact result never sets XX or FR (as upstream, on every core): fadd, fsub, fdiv
+// and fmadd leave FI and FR alone, fmul and fmuls clear them, fmadds sets FI. See the pinning test.
 void Interpreter::faddx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;

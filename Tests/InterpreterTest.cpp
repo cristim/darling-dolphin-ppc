@@ -1543,6 +1543,115 @@ void TestArithOverflowUnderflow()
   Common::FPU::LoadDefaultSIMDState();
 }
 
+// Pins a documented deviation from Book I 4.4.5: an ordinary inexact result (no overflow, no
+// underflow) never sets XX or FR, on any core, as upstream Dolphin. fadd, fdiv, fmadd and fadds
+// leave FI and FR alone; fmul and fmuls always clear them. (fmadds sets FI on an inexact single
+// rounding; it has no row here.) Setting them per operation would cost the JIT FP kernels an
+// estimated 1.5 to 2.2 times (decision D1 in the inexact-fi-fr plan). A future change that
+// maintains them must update these rows on purpose. The operands sit inside the JIT native
+// windows, so the "jit" core runs them natively (jit-cold runs each block once, in the
+// interpreter). Results are correctly rounded values from an exact reference (Python floats,
+// math.fma, Fractions); the fmadd row does not tell a fused from an unfused multiply-add.
+void TestInexactLeavesFlagsAlone()
+{
+  constexpr u32 XX = 0x02000000, FR_FI = 0x00060000, PLUS_NORMAL = 4 << 12;
+  enum Op
+  {
+    ADD,
+    MUL,
+    DIV,
+    FMADD,
+    ADDS,
+    MULS
+  };
+  struct Case
+  {
+    const char* name;
+    Op op;
+    u64 a;
+    u64 b;
+    u64 addend;
+    u64 result;
+    bool xx_first;    // XX is already set, and must stay set
+    bool fifr_first;  // FI and FR are already set: fmul and fmuls clear them, the rest keep them
+  };
+  const Case cases[] = {
+      {"fadd 1+0.1", ADD, 0x3ff0000000000000, 0x3fb999999999999a, 0, 0x3ff199999999999a, false,
+       false},
+      {"fmul 0.1*0.3", MUL, 0x3fb999999999999a, 0x3fd3333333333333, 0, 0x3f9eb851eb851eb8, false,
+       false},
+      {"fdiv 1/3", DIV, 0x3ff0000000000000, 0x4008000000000000, 0, 0x3fd5555555555555, false,
+       false},
+      {"fmadd 0.1*0.3+0.7", FMADD, 0x3fb999999999999a, 0x3fd3333333333333, 0x3fe6666666666666,
+       0x3fe75c28f5c28f5c, false, false},
+      {"fadds 0.1f+0.3f", ADDS, 0x3fb99999a0000000, 0x3fd3333340000000, 0, 0x3fd99999a0000000,
+       false, false},
+      {"fmuls 0.1f*0.3f", MULS, 0x3fb99999a0000000, 0x3fd3333340000000, 0, 0x3f9eb85200000000,
+       false, false},
+      {"fadd XX stays", ADD, 0x3ff0000000000000, 0x3fb999999999999a, 0, 0x3ff199999999999a, true,
+       false},
+      {"fmul XX stays", MUL, 0x3fb999999999999a, 0x3fd3333333333333, 0, 0x3f9eb851eb851eb8, true,
+       false},
+      {"fadd FI FR stay", ADD, 0x3ff0000000000000, 0x3fb999999999999a, 0, 0x3ff199999999999a,
+       false, true},
+      {"fdiv FI FR stay", DIV, 0x3ff0000000000000, 0x4008000000000000, 0, 0x3fd5555555555555,
+       false, true},
+      {"fmul FI FR cleared", MUL, 0x3fb999999999999a, 0x3fd3333333333333, 0, 0x3f9eb851eb851eb8,
+       false, true},
+      {"fmuls FI FR cleared", MULS, 0x3fb99999a0000000, 0x3fd3333340000000, 0, 0x3f9eb85200000000,
+       false, true},
+  };
+  for (const Case& c : cases)
+  {
+    Machine m;
+    m.mmu.Write<u64>(c.a, DATA);
+    m.mmu.Write<u64>(c.b, DATA + 8);
+    m.mmu.Write<u64>(c.addend, DATA + 32);
+    u32 op;
+    switch (c.op)
+    {
+    case ADD:
+      op = fadd(2, 1, 3);
+      break;
+    case MUL:
+      op = fmul(2, 1, 3);
+      break;
+    case DIV:
+      op = fdiv(2, 1, 3);
+      break;
+    case FMADD:
+      op = fmadd(2, 1, 3, 5);
+      break;
+    case ADDS:
+      op = fadds(2, 1, 3);
+      break;
+    default:
+      op = fmuls(2, 1, 3);
+      break;
+    }
+    // mtfsfi 1, 2 sets XX (field 1 holds UX ZX XX VXSNAN); mtfsfi 3, 6 sets FR and FI (field 3
+    // holds VXVC FR FI FPRF.C); mffs before and after the op
+    m.Run({li(4, DATA), lfd(1, 0, 4), lfd(3, 8, 4), lfd(5, 32, 4),
+           c.xx_first ? mtfsfi(1, 2) : mtfsfi(7, 0), mtfsfi(3, c.fifr_first ? 6 : 0), mffs(6), op,
+           mffs(4), stfd(2, 16, 4), stfd(4, 24, 4), stfd(6, 40, 4)});
+    const int failures = s_failures;
+    const u32 before = u32(m.mmu.Read<u64>(DATA + 40));
+    const u32 after = u32(m.mmu.Read<u64>(DATA + 24));
+    const bool clears = c.op == MUL || c.op == MULS;
+    CHECK_EQ(m.mmu.Read<u64>(DATA + 16), c.result);
+    CHECK_EQ(before & XX, c.xx_first ? XX : 0u);
+    CHECK_EQ(before & FR_FI, c.fifr_first ? FR_FI : 0u);
+    // Only FPRF changes, and FI and FR when the op clears them; XX is what the preset left it
+    const u32 changes = 0x1f000u | (clears ? FR_FI : 0u);
+    CHECK_EQ(after & ~changes, before & ~changes);
+    CHECK_EQ(after & FR_FI, clears ? 0u : before & FR_FI);
+    CHECK_EQ(after & 0x1f000u, PLUS_NORMAL);
+    if (s_failures != failures)
+      std::printf("inexact case \"%s\"\n", c.name);
+  }
+  Common::FPU::LoadDefaultSIMDState();
+}
+
 // The guest idiom lwz; cmpw; bne; isync; lwz is an acquire: a guest thread that reads a flag and
 // then, after the isync, the data the flag guards, must not see data older than the flag. A branch
 // does not order loads on aarch64, so the interpreter's isync has to be a real fence. The writer
@@ -4679,6 +4788,7 @@ int main()
       {"FrspOverflowUnderflow", TestFrspOverflowUnderflow},
       {"NonIeeeDenormalInputs", TestNonIeeeDenormalInputs},
       {"ArithOverflowUnderflow", TestArithOverflowUnderflow},
+      {"InexactLeavesFlagsAlone", TestInexactLeavesFlagsAlone},
       {"HostFault", TestHostFault},
       {"SlowPathAccess", TestSlowPathAccess},
       {"DsiInBlock", TestDsiInBlock},
