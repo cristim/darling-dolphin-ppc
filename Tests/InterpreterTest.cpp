@@ -4597,8 +4597,14 @@ void RunWithoutCodeSpace()
   if (setrlimit(RLIMIT_AS, &address_space) != 0)
     std::abort();
 
+  // qemu-user ignores RLIMIT_AS, so the limit above would not stop the mapping. A code space that
+  // no address space can hold fails the same way.
+  rlimit applied;
+  const bool honoured =
+      getrlimit(RLIMIT_AS, &applied) == 0 && applied.rlim_cur == limit && applied.rlim_max == limit;
+
   g_core = g_fallback_core;
-  Machine m;
+  Machine m(MEMORY_SIZE, CODE, honoured ? PowerPC::CPUContext::DEFAULT_CODE_SIZE : size_t(1) << 48);
   if (m.context.GetCoreType() != PowerPC::CoreType::Interpreter)
     std::abort();
   m.Run({li(3, 42)});
