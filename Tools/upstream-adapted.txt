@@ -44,3 +44,4 @@ Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.h 0caf134eb061f113dd3302a27
 Source/Core/Core/PowerPC/Jit64Common/TrampolineInfo.h c230abe992f0540a748ab34e24b91142f552d247
 Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.h 88132bdd6ab5a11fd1fb77d5dd8c99240a279a9a
 Source/Core/Common/x64FPURoundMode.cpp fdd13d9cf440dc1a1f033dedc17cf7bd25eed59b
+Source/Core/Core/PowerPC/Interpreter/Interpreter_FPUtils.h d01087fe1df48357e44f9b7d60238d5bc6be2390

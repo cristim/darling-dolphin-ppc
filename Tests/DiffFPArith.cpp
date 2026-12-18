@@ -329,6 +329,24 @@ std::vector<Case> FPArithEdgeCases()
     add_single("fma-s-tie-neg-" + std::to_string(xo), A(59, 20, 21, 22, 3, xo, 0), 0,
                {{21, 0x3ff0000020000000ull}, {22, 0xbe6fffffffffffffull}});
   }
+  // Single denormal results where the double fma lands on a single tie: the JIT hands these to
+  // the interpreter, so this pins that fallback path, in every rounding mode and with NI
+  struct DenormTie
+  {
+    const char* tag;
+    u64 a, c, b;
+  };
+  constexpr DenormTie denorm_ties[] = {
+      {"e130", 0x3b40000020000000ull, 0x3b3fffffc0000000ull, 0x37d0000200000000ull},
+      {"e127", 0x3b40000020000000ull, 0x3b3fffffc0000000ull, 0x3800000040000000ull},
+      {"e150", 0x39b0000000000000ull, 0x3910000000000000ull, 0x3690000000000000ull},
+  };
+  for (const DenormTie& t : denorm_ties)
+    for (u32 xo : {28u, 29u, 30u, 31u})
+      for (u32 fpscr : {0u, 1u, 2u, 3u, 4u})
+        add_single(std::string("fma-s-denorm-tie-") + t.tag + "-" + std::to_string(xo) + "-" +
+                       std::to_string(fpscr),
+                   A(59, 20, 21, 22, 30, xo, 0), fpscr, {{21, t.a}, {22, t.b}, {30, t.c}});
   // Force25Bit rounding-up (bit 27 == 1) and double-subnormal Force25Bit
   add_single("fmuls-force25-roundup-rc0", A(59, 20, 3, 0, 21, 25, 0), 0,
              {{21, 0x3ff0000008000000ull}});

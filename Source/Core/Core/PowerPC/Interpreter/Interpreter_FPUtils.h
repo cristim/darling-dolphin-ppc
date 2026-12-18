@@ -666,17 +666,18 @@ inline FPResult NI_madd_msub(PowerPC::PowerPCState& ppc_state, double a, double 
     // We then check if we're currently tying in rounding direction
     const u64 result_bits = std::bit_cast<u64>(result.value);
 
-    // The mask of the `d` bits as shown in the above comments
-    const u64 D_MASK = 0x000000001fffffff;
-    // The mask of `d` which would force a tie to even, which is the only case where there
-    // can be potentially be differences compared to just casting to an f32 directly.
-    const u64 EVEN_TIE = 0x0000000010000000;
+    // The tie to even is at bit 28 of `d`'s significand for a normal single result. A single
+    // denormal result keeps fewer bits, so its tie sits `extra` bits higher (extra is 24 for
+    // d == 2^-150; below that d rounds to 0 or 2^-149 without a tie).
+    // 897 = 1023 - 126 is the biased double exponent of the smallest normal single.
+    const u64 exponent = (result_bits >> 52) & 0x7ff;
+    const u64 extra = exponent >= 897 ? 0 : 897 - exponent;
+    const u64 significand = (result_bits & 0x000fffffffffffff) | (u64{1} << 52);
 
-    // Because we check this entire mask which includes a 1 bit, we can be sure that
-    // if this result passes, the input is not an infinity that would become a NaN.
-    // If we had only checked for a subset of these bits (e.g. only checking if the last
-    // one was 0), we would have needed to also check if the exponent was all ones.
-    if ((result_bits & D_MASK) == EVEN_TIE)
+    // An infinity or NaN has extra == 0, so it matches only with the tie bit set and the 28
+    // bits below it clear in its mantissa, which an infinity (mantissa 0) never does.
+    // The bound on `extra` keeps the shifts defined for zero and tiny results.
+    if (extra <= 24 && (significand & ((u64{1} << (29 + extra)) - 1)) == (u64{1} << (28 + extra)))
     {
       // Because we have a tie, we now compute any error in the FMA calculation
       // via an error-free transformation (Ole Møller's 2Sum algorithm)

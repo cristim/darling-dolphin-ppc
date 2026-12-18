@@ -957,6 +957,16 @@ void TestArithOverflowUnderflow()
   constexpr u64 TWO_M40_PLUS = 0x3d70000020000000;      // 2^-40 * (1 + 2^-23)
   constexpr u64 ONE_LESS_2_M24 = 0x3fefffffe0000000;    // 1 - 2^-24
   constexpr u64 LARGEST_SINGLE_DENORMAL = 0x380fffffc0000000;  // 2^-126 - 2^-149
+  // The single FMA tie cases: a * c = 2^-150 - 2^-196 and b = 0x00080001 (2^-130 + 2^-149), so the
+  // exact sum is just below the tie 0x80001.5 * 2^-149, which the double fma rounds onto
+  constexpr u64 TIE_A = 0x3b40000020000000, TIE_C = 0x3b3fffffc0000000;  // 2^-75 * (1 +- 2^-23)
+  constexpr u64 TIE_B = 0x37d0000200000000;                              // 0x80001 * 2^-149
+  constexpr u64 TIE_B_UP = 0x37d0000400000000;                           // 0x80002 * 2^-149
+  constexpr u64 TIE_B127 = 0x3800000040000000;                           // 0x400001 * 2^-149
+  constexpr u64 TWO_M110 = 0x3910000000000000, TWO_M150 = 0x3690000000000000;
+  // 2^-100 * (1 + 2^-23) * 2^-26 + (2^-150 - 2^-203): a tie of the normal single result
+  constexpr u64 NORM_A = 0x39b0000020000000, NORM_C = 0x3e50000000000000;
+  constexpr u64 NORM_B = 0x368fffffffffffff, NORM_RESULT = 0x3810000020000000;
   constexpr u64 A_18631 = 0x40d231c000000000;  // 18631
   constexpr u64 C_1801_2_103 = 0x470c240000000000;  // 1801 * 2^103
   enum Op
@@ -1138,6 +1148,36 @@ void TestArithOverflowUnderflow()
        FX | UX | XX | FI | PLUS_DENORMAL},
       {"fnmsubs inexact in single RN", FNMSUBS, TWO_M100, TWO_M40_PLUS, 0, 0, MINUS | TWO_M140,
        FX | UX | XX | FI | MINUS_DENORMAL},
+      // Double rounding on a single denormal result: the double fma lands on a tie of the single
+      // denormal grid, which only the exact sum resolves
+      {"fmadds denormal tie below RN", FMADDS, TIE_A, TIE_C, 0, 0, TIE_B,
+       FX | UX | XX | FI | PLUS_DENORMAL, TIE_B},
+      {"fmsubs denormal tie above RN", FMSUBS, TIE_A, TIE_C, 0, 0, MINUS | TIE_B,
+       FX | UX | XX | FI | FR | MINUS_DENORMAL, TIE_B},
+      {"fnmadds denormal tie below RN", FNMADDS, TIE_A, TIE_C, 0, 0, MINUS | TIE_B,
+       FX | UX | XX | FI | MINUS_DENORMAL, TIE_B},
+      {"fnmsubs denormal tie above RN", FNMSUBS, TIE_A, TIE_C, 0, 0, TIE_B,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL, TIE_B},
+      {"fmadds denormal tie 2^-127 RN", FMADDS, TIE_A, TIE_C, 0, 0, TIE_B127,
+       FX | UX | XX | FI | PLUS_DENORMAL, TIE_B127},
+      {"fmsubs denormal tie 2^-127 RN", FMSUBS, TIE_A, TIE_C, 0, 0, MINUS | TIE_B127,
+       FX | UX | XX | FI | FR | MINUS_DENORMAL, TIE_B127},
+      // 2^-150 + 2^-210 is above the tie between 0 and 2^-149; the double fma gives 2^-150 itself
+      {"fmadds denormal tie 2^-150 RN", FMADDS, TWO_M100, TWO_M110, 0, 0, TWO_M149,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL, TWO_M150},
+      // The directed modes never double round
+      {"fmadds denormal tie RZ", FMADDS, TIE_A, TIE_C, 1, 0, TIE_B,
+       FX | UX | XX | FI | PLUS_DENORMAL, TIE_B},
+      {"fmadds denormal tie RP", FMADDS, TIE_A, TIE_C, 2, 0, TIE_B_UP,
+       FX | UX | XX | FI | FR | PLUS_DENORMAL, TIE_B},
+      {"fmadds denormal tie RM", FMADDS, TIE_A, TIE_C, 3, 0, TIE_B,
+       FX | UX | XX | FI | PLUS_DENORMAL, TIE_B},
+      // NI=1 flushes the tiny result either way
+      {"fmadds denormal tie NI", FMADDS, TIE_A, TIE_C, NI, 0, 0, FX | UX | XX | FI | PLUS_ZERO,
+       TIE_B},
+      // A tie of a normal result: the fix for it must stay as it was
+      {"fmadds normal tie above 2^-126 RN", FMADDS, NORM_A, NORM_C, 0, 0, NORM_RESULT,
+       FI | PLUS_NORMAL, NORM_B},
       // (1 - 2^-24) * 2^-126 is a tie between the largest denormal and 2^-126, which RN and RP
       // round up to the smallest normal
       {"fmuls round up to min RN", MULS, ONE_LESS_2_M24, TWO_M126, 0, 0, TWO_M126,
