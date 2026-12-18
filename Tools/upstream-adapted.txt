@@ -44,4 +44,17 @@ Source/Core/Core/PowerPC/Jit64Common/TrampolineCache.h 0caf134eb061f113dd3302a27
 Source/Core/Core/PowerPC/Jit64Common/TrampolineInfo.h c230abe992f0540a748ab34e24b91142f552d247
 Source/Core/Core/PowerPC/JitCommon/JitAsmCommon.h 88132bdd6ab5a11fd1fb77d5dd8c99240a279a9a
 Source/Core/Common/x64FPURoundMode.cpp fdd13d9cf440dc1a1f033dedc17cf7bd25eed59b
+# The PowerPC interpreter and CPU state below were imported unchanged in 3b14fd7 at this base
+# and adapted later. Interpreter_FPUtils.h is listed by its own change. MMU.cpp and MMU.h were
+# written here (9301096, e3f1898), not imported, so they are not listed.
+Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp affdc43936a8d77bf4db0b9bc5ac5c415a482786
+Source/Core/Core/PowerPC/Interpreter/Interpreter.h d051ae960c515a47e323899bd29dfe7ad5b106da
+Source/Core/Core/PowerPC/Interpreter/Interpreter_Branch.cpp e64de461ccebd0b4d79d15fce735ef3df212f680
+Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp 641a2330b9bbe2ee2c2bb369e7baafc8bf3a99b1
+Source/Core/Core/PowerPC/Interpreter/Interpreter_Integer.cpp d85a54169c3b018e8622e2575389bde93a0b334d
+Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStore.cpp b237ba22c99995f200d2e1f606e80664379fcb85
+Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp 8f30be84f4fb20ca76cc8fb1543f033cb2eb879a
+Source/Core/Core/PowerPC/Interpreter/Interpreter_Tables.cpp a167384171128c894e6f6029aaf690f9557d418b
+Source/Core/Core/PowerPC/PowerPC.cpp f6d09356f682af22b427593ddb171c58d68a8bc8
+Source/Core/Core/PowerPC/PowerPC.h 8d84ed1a3036c9382af05f4bb0abbd48eabd30dc
 Source/Core/Core/PowerPC/Interpreter/Interpreter_FPUtils.h d01087fe1df48357e44f9b7d60238d5bc6be2390
